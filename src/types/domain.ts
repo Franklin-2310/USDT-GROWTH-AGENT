@@ -1,0 +1,420 @@
+export type ReferenceCurrency = 'USDT' | 'USD' | 'EUR';
+export type CapitalProvenance = 'MANUAL' | 'EXCHANGE' | 'IMPORT';
+export type WalletMode = 'MANUAL' | 'EXCHANGE' | 'NON_CUSTODIAL_WALLET' | 'HYBRID';
+export type ScanFrequency = 'DAILY' | 'EVERY_12H' | 'EVERY_6H';
+export type LanguageCode = 'fr' | 'en' | 'es' | 'pt' | 'ar';
+
+export type EligibilityStatus =
+  | 'CONFIRMED'
+  | 'NOT_ELIGIBLE'
+  | 'UNKNOWN'
+  | 'EXPIRED'
+  | 'NEEDS_MANUAL_REVIEW';
+
+export type ExchangeProviderId =
+  | 'okx'
+  | 'binance'
+  | 'coinbase'
+  | 'kraken'
+  | 'bybit'
+  | 'kucoin'
+  | 'bitget';
+
+export type ExchangeConnectionStatus =
+  | 'CONNECTED'
+  | 'PERMISSION_MISMATCH'
+  | 'REVOKED'
+  | 'RATE_LIMITED'
+  | 'ERROR';
+
+export type TransferDirection = 'DEPOSIT_TO_WALLET' | 'WITHDRAW_TO_EXCHANGE';
+export type TransferState =
+  | 'DRAFT'
+  | 'AWAITING_SIGNATURE'
+  | 'SUBMITTED'
+  | 'PENDING'
+  | 'CONFIRMED'
+  | 'FAILED'
+  | 'REJECTED'
+  | 'REPLACED';
+
+export type LedgerEventType =
+  | 'INITIAL_CAPITAL'
+  | 'DEPOSIT'
+  | 'WITHDRAWAL'
+  | 'REWARD'
+  | 'FEE'
+  | 'CONVERSION'
+  | 'ADJUSTMENT'
+  | 'INTERNAL_TRANSFER'
+  | 'PAPER_PNL_IGNORED';
+
+export type LedgerSource = 'MANUAL' | 'EXCHANGE' | 'WALLET' | 'SYSTEM';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  isDemo: boolean;
+  emailVerified: boolean;
+  onboardingCompleted: boolean;
+  referenceCurrency: ReferenceCurrency;
+  initialCapital: number;
+  initialCapitalProvenance: CapitalProvenance;
+  targetCapital: number;
+  country: string; // ISO alpha-2 or 'UNKNOWN'
+  kycVerified: boolean;
+  walletMode: WalletMode;
+  timezone: string; // default 'Africa/Porto-Novo'
+  scanFrequency: ScanFrequency;
+  riskTolerance: 'CONSERVATIVE' | 'MODERATE' | 'DYNAMIC';
+  language: LanguageCode;
+  telegramHandle: string;
+  telegramEnabled: boolean;
+  mfaEnabled: boolean;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface SessionInfo {
+  id: string;
+  userAgent: string;
+  createdAtUtc: string;
+  lastActiveAtUtc: string;
+  isCurrent: boolean;
+}
+
+export interface ExchangeConnection {
+  id: string;
+  userId: string;
+  provider: ExchangeProviderId;
+  providerName: string;
+  label: string;
+  maskedAccount: string;
+  authMethod: 'API_KEY_READ_ONLY' | 'OAUTH_READ_ONLY';
+  scopes: string[];
+  ipWhitelist: string | null;
+  status: ExchangeConnectionStatus;
+  errorMessage: string | null;
+  syncedCapitalUsdt: number;
+  lastValidatedAtUtc: string | null;
+  lastSyncAtUtc: string | null;
+  isDemo: boolean;
+  assets: Array<{
+    asset: string;
+    amount: number;
+    valueUsdt: number;
+    priceTimestampUtc: string;
+  }>;
+}
+
+export interface WalletConnection {
+  id: string;
+  userId: string;
+  connectorType: 'EVM_INJECTED' | 'WALLETCONNECT_DEMO' | 'WATCH_ONLY';
+  label: string;
+  address: string;
+  network: string;
+  chainId: number;
+  allowlistedAddresses: Array<{
+    address: string;
+    network: string;
+    label: string;
+    addedAtUtc: string;
+    unlocksAtUtc: string;
+  }>;
+  balanceUsdt: number;
+  isDemo: boolean;
+  connectedAtUtc: string;
+}
+
+export interface TransferIntent {
+  id: string;
+  userId: string;
+  direction: TransferDirection;
+  asset: string;
+  network: string;
+  fromAddress: string;
+  toAddress: string;
+  memoTag: string | null;
+  memoRequired: boolean;
+  grossAmount: number;
+  estimatedFee: number;
+  netAmount: number;
+  feeSource: string;
+  feeTimestampUtc: string;
+  state: TransferState;
+  txHash: string | null;
+  confirmations: number;
+  requiredConfirmations: number;
+  isInternalTransfer: boolean;
+  isDemo: boolean;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface LedgerEvent {
+  id: string;
+  userId: string;
+  idempotencyKey: string;
+  type: LedgerEventType;
+  source: LedgerSource;
+  sourceDetail: string;
+  proofOrHash: string | null;
+  timestampUtc: string;
+  asset: string;
+  grossAmount: number;
+  fee: number;
+  netAmount: number;
+  status: 'CONFIRMED' | 'PENDING' | 'FAILED' | 'RECONCILED';
+  reference: string;
+  note: string;
+  isDemo: boolean;
+}
+
+export interface RewardRecord {
+  id: string;
+  userId: string;
+  opportunityId: string;
+  title: string;
+  asset: string;
+  grossAmountUsdt: number;
+  feeUsdt: number;
+  netAmountUsdt: number;
+  status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+  proofHashOrUrl: string | null;
+  receivedAtUtc: string | null;
+  expectedAtUtc: string | null;
+  isDemo: boolean;
+}
+
+export interface EvidenceSnapshot {
+  id: string;
+  officialUrl: string;
+  sourceName: string;
+  capturedAtUtc: string;
+  excerpt: string;
+  version: number;
+  changeDetected: boolean;
+  distributionProof: string | null;
+}
+
+export interface OpportunityScoreBreakdown {
+  total: number; // /100
+  eligibility: number; // /25
+  noDeposit: number; // /20
+  fees: number; // /15
+  reliability: number; // /15
+  netValue: number; // /10
+  effort: number; // /10
+  deadline: number; // /5
+}
+
+export interface Opportunity {
+  id: string;
+  title: string;
+  protocolOrPlatform: string;
+  category: 'LEARN_EARN' | 'AIRDROP' | 'BOUNTY' | 'QUEST' | 'STAKING_PROMO' | 'EXCHANGE_EVENT';
+  network: string;
+  requiresDeposit: boolean;
+  minDepositUsdt: number;
+  requiresKyc: boolean;
+  excludedCountries: string[];
+  grossRewardUsdt: number;
+  estimatedNetworkFeeUsdt: number;
+  estimatedWithdrawFeeUsdt: number;
+  estimatedConversionCostUsdt: number;
+  netEstimatedUsdt: number;
+  effortMinutes: number;
+  effortLevel: 'LOW' | 'MEDIUM' | 'HIGH';
+  deadlineUtc: string;
+  withdrawalConditions: string;
+  fullConditions: string;
+  steps: string[];
+  riskFlags: string[];
+  evidence: EvidenceSnapshot;
+  isDemo: boolean;
+  // Computed per-user dynamically on server:
+  eligibility?: EligibilityStatus;
+  eligibilityReason?: string;
+  score?: OpportunityScoreBreakdown;
+  userAction?: 'FOLLOWING' | 'IGNORED' | 'REPORTED' | null;
+}
+
+export interface MissionTask {
+  id: string;
+  userId: string;
+  opportunityId: string;
+  title: string;
+  protocolOrPlatform: string;
+  deadlineUtc: string;
+  steps: Array<{
+    id: string;
+    label: string;
+    completed: boolean;
+  }>;
+  proofNote: string;
+  proofUrl: string;
+  status: 'IN_PROGRESS' | 'COMPLETED' | 'OVERDUE' | 'CANCELLED';
+  reminderEnabled: boolean;
+  updatedAtUtc: string;
+  isDemo: boolean;
+}
+
+export interface PortfolioSummary {
+  referenceCurrency: ReferenceCurrency;
+  conversionRateFromUsdt: number;
+  priceSource: string;
+  priceTimestampUtc: string;
+  priceStale: boolean;
+  initialCapitalUsdt: number;
+  initialCapitalProvenance: CapitalProvenance;
+  targetCapitalUsdt: number;
+  confirmedCapitalUsdt: number;
+  confirmedAssetsUsdt: number;
+  confirmedRewardsUsdt: number;
+  accountableFeesUsdt: number;
+  pendingRewardsUsdt: number;
+  pendingTransfersNetUsdt: number;
+  progressRatio: number; // raw ratio
+  progressPercentClamped: number; // 0..100 for bar display
+  syncedExchangeCapitalUsdt: number;
+  walletCapitalUsdt: number;
+  manualCapitalUsdt: number;
+  lastExchangeSyncUtc: string | null;
+}
+
+export interface MarketCandle {
+  timestampUtc: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface MarketAssetData {
+  symbol: string; // e.g. 'BTC/USDT'
+  name: string;
+  coingeckoId: string;
+  priceUsdt: number;
+  change24hPct: number;
+  volume24hUsdt: number;
+  high24h: number;
+  low24h: number;
+  source: string;
+  fetchedAtUtc: string;
+  isStale: boolean;
+  isDemoFallback: boolean;
+  candles: MarketCandle[];
+  indicators: {
+    ema20: number;
+    ema50: number;
+    ema200: number;
+    rsi14: number;
+    macd: number;
+    macdSignal: number;
+    macdHistogram: number;
+    atr14: number;
+    vwap: number;
+    relativeVolume: number;
+    support: number;
+    resistance: number;
+    signals: Array<{
+      name: string;
+      bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'NEUTRALIZED_STALE';
+      explanation: string;
+    }>;
+  };
+}
+
+export interface BacktestRun {
+  id: string;
+  userId: string;
+  strategyName: 'EMA_CROSS_20_50' | 'RSI_MEAN_REVERSION' | 'MACD_MOMENTUM' | 'GRID_RANGE';
+  symbol: string;
+  timeframe: '1h' | '4h' | '1d';
+  periodDays: number;
+  virtualCapitalUsdt: number;
+  feePct: number;
+  slippagePct: number;
+  finalEquityUsdt: number;
+  netPnlUsdt: number;
+  netPnlPct: number;
+  maxDrawdownPct: number;
+  profitFactor: number;
+  expectancyUsdt: number;
+  winRatePct: number;
+  tradesCount: number;
+  equityCurve: Array<{ index: number; timestampUtc: string; equity: number }>;
+  createdAtUtc: string;
+  isSimulationOnly: true;
+}
+
+export interface PaperOrder {
+  id: string;
+  userId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  entryPrice: number;
+  feeUsdt: number;
+  realizedPnlUsdt: number;
+  status: 'FILLED_PAPER' | 'CLOSED_PAPER';
+  createdAtUtc: string;
+  isSimulationOnly: true;
+}
+
+export interface AlertItem {
+  id: string;
+  userId: string;
+  type:
+    | 'NEW_OPPORTUNITY'
+    | 'ELIGIBILITY_CHANGE'
+    | 'DEADLINE_SOON'
+    | 'REWARD_RECEIVED'
+    | 'SYNC_FAILED'
+    | 'DAILY_SUMMARY';
+  title: string;
+  message: string;
+  severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED';
+  read: boolean;
+  createdAtUtc: string;
+  isDemo: boolean;
+}
+
+export interface JobRunReport {
+  id: string;
+  jobName: string;
+  startedAtUtc: string;
+  finishedAtUtc: string;
+  durationMs: number;
+  status: 'SUCCESS' | 'PARTIAL' | 'FAILED';
+  sourcesSucceeded: string[];
+  sourcesFailed: Array<{ source: string; error: string }>;
+  opportunitiesVerifiedCount: number;
+  summaryText: string;
+  isDemo: boolean;
+}
+
+export interface AuditEvent {
+  id: string;
+  userId: string;
+  actorMasked: string;
+  action: string;
+  result: 'SUCCESS' | 'REJECTED' | 'ERROR';
+  detail: string;
+  timestampUtc: string;
+}
+
+export interface RiskScanResult {
+  riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  findings: Array<{
+    code: string;
+    severity: 'INFO' | 'WARNING' | 'CRITICAL';
+    title: string;
+    detail: string;
+  }>;
+  disclaimer: string;
+  analyzedAtUtc: string;
+}

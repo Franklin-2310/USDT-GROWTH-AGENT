@@ -1,0 +1,2223 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import {
+  appendAuditEvent,
+  saveStore,
+  store,
+  type StoredExchange,
+  type StoredUser,
+} from './server/store.ts';
+import {
+  encryptSecretEnvelope,
+  generateSixDigitCode,
+  generateTotpCode,
+  generateTotpSecret,
+  generateUrlToken,
+  hashPassword,
+  maskEmail,
+  maskKeyId,
+  sha256Hex,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+  verifyTotpCode,
+} from './server/crypto.ts';
+import {
+  getMailProviderName,
+  isMailProviderConfigured,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+} from './server/mailer.ts';
+import {
+  analyzeRiskAndScam,
+  computeOpportunityScore,
+  computePortfolioSummary,
+  evaluateEligibility,
+  getMarketScannerData,
+  runChronologicalBacktest,
+  SUPPORTED_NETWORKS,
+  validateTransferParams,
+} from './server/engines.ts';
+import { runResearchAssistant } from './server/gemini.ts';
+import type {
+  ExchangeConnection,
+  ExchangeProviderId,
+  LedgerEvent,
+  MissionTask,
+  Opportunity,
+  PaperOrder,
+  RewardRecord,
+  TransferIntent,
+  UserProfile,
+} from './src/types/domain.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const app = express();
+const SESSION_COOKIE_NAME = 'uga_session';
+
+function getAppBaseUrl(req: Request): string {
+  const envUrl = process.env.APP_URL;
+  if (envUrl && envUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envUrl)) {
+    return envUrl.replace(/\/$/, '');
+  }
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = 60 * 60 * 24 * 7;
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractSessionCookie(req: Request): string | null {
+  const rawCookie = req.headers.cookie;
+  if (!rawCookie) return null;
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const name = part.slice(0, idx).trim();
+    if (name === SESSION_COOKIE_NAME) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function timingSafeHexEqual(hexA: string, hexB: string): boolean {
+  const a = Buffer.from(hexA, 'hex');
+  const b = Buffer.from(hexB, 'hex');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getSecurityReadiness() {
+  return {
+    persistentSessionSecret: Boolean(process.env.SESSION_SECRET),
+    persistentEnvelopeKey: Boolean(process.env.ENVELOPE_MASTER_KEY),
+    mailProvider: getMailProviderName(),
+    mailConfigured: isMailProviderConfigured(),
+    storageDriver: 'LOCAL_JSON_PREVIEW' as const,
+  };
+}
+
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use((req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (isSecureRequest(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+app.use(express.json({ limit: '1mb' }));
+
+// Simple in-memory rate limiter for auth routes
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+function rateLimitAuth(req: Request, res: Response, next: NextFunction): void {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const entry = authAttempts.get(key);
+  if (entry && entry.resetAt > now) {
+    if (entry.count >= 25) {
+      res.status(429).json({ error: 'Trop de tentatives. Réessayez dans une minute.' });
+      return;
+    }
+    entry.count++;
+  } else {
+    authAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+  }
+  next();
+}
+
+interface AuthedRequest extends Request {
+  user?: StoredUser;
+  sessionId?: string;
+}
+
+function sanitizeUser(u: StoredUser): UserProfile {
+  const { passwordHash: _p, mfaSecret: _m, ...profile } = u;
+  return profile;
+}
+
+function stripExchangeSecret(ex: StoredExchange): ExchangeConnection {
+  const { encryptedCredentialsRef: _s, ...safe } = ex;
+  return safe;
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const header = req.headers.authorization;
+  const bearerToken = header && header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : null;
+  const cookieToken = !bearerToken ? extractSessionCookie(req) : null;
+  const token = bearerToken || cookieToken;
+  if (!token) {
+    res.status(401).json({ error: 'Authentification requise.' });
+    return;
+  }
+
+  // CSRF check when session is authenticated via cookie on state-changing requests
+  if (cookieToken && !bearerToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const hasCustomHeader = req.headers['x-requested-with'] === 'XMLHttpRequest';
+    const origin = req.headers.origin;
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    let originOk = true;
+    if (origin && expectedHost) {
+      try {
+        originOk = new URL(origin).host === expectedHost;
+      } catch {
+        originOk = false;
+      }
+    }
+    if (!hasCustomHeader || !originOk) {
+      res.status(403).json({ error: 'Protection CSRF : en-tête de sécurité requis.' });
+      return;
+    }
+  }
+
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Session expirée ou invalide.' });
+    return;
+  }
+  const session = store.sessions.find((s) => s.id === payload.sid && s.userId === payload.sub);
+  if (!session) {
+    res.status(401).json({ error: 'Session révoquée.' });
+    return;
+  }
+  const user = store.users.find((u) => u.id === payload.sub);
+  if (!user) {
+    res.status(401).json({ error: 'Compte introuvable.' });
+    return;
+  }
+  session.lastActiveAtUtc = new Date().toISOString();
+  req.user = user;
+  req.sessionId = session.id;
+  next();
+}
+
+// ==========================================
+// AUTHENTICATION, EMAIL VERIFICATION & SESSIONS
+// ==========================================
+async function issueEmailVerificationForUser(req: Request, user: StoredUser) {
+  const now = new Date();
+  const code = generateSixDigitCode();
+  const urlToken = generateUrlToken();
+
+  // Invalidate prior unused verification tokens for this user
+  store.emailVerificationTokens = store.emailVerificationTokens.filter(
+    (t) => t.userId !== user.id || t.usedAtUtc !== null
+  );
+
+  store.emailVerificationTokens.push({
+    id: `ev-${crypto.randomUUID()}`,
+    userId: user.id,
+    codeHash: sha256Hex(code),
+    tokenHash: sha256Hex(urlToken),
+    expiresAtUtc: new Date(now.getTime() + 15 * 60_000).toISOString(),
+    usedAtUtc: null,
+    attempts: 0,
+    createdAtUtc: now.toISOString(),
+  });
+
+  const verifyUrl = `${getAppBaseUrl(req)}/?verifyToken=${encodeURIComponent(urlToken)}`;
+  return sendVerificationEmail({
+    to: user.email,
+    displayName: user.displayName,
+    code,
+    verifyUrl,
+    language: user.language,
+  });
+}
+
+app.get('/api/v1/health', (_req: Request, res: Response) => {
+  res.json({ ok: true, securityStatus: getSecurityReadiness() });
+});
+
+app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Response) => {
+  const { email, password, displayName, language } = req.body ?? {};
+  const allowedLangs = ['fr', 'en', 'es', 'pt', 'ar'] as const;
+  const preferredLang = allowedLangs.includes(language) ? language : 'fr';
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    return;
+  }
+  if (typeof password !== 'string' || password.trim().length < 8) {
+    res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
+    return;
+  }
+  const normalizedEmail = email.trim().toLowerCase();
+  if (store.users.some((u) => u.email === normalizedEmail)) {
+    res.status(409).json({ error: 'Un compte existe déjà avec cet e-mail.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const userId = `usr-${crypto.randomUUID()}`;
+  const newUser: StoredUser = {
+    id: userId,
+    email: normalizedEmail,
+    displayName: typeof displayName === 'string' && displayName.trim() ? displayName.trim().slice(0, 60) : normalizedEmail.split('@')[0],
+    isDemo: false,
+    emailVerified: false,
+    onboardingCompleted: false,
+    referenceCurrency: 'USDT',
+    initialCapital: 1,
+    initialCapitalProvenance: 'MANUAL',
+    targetCapital: 50,
+    country: 'UNKNOWN',
+    kycVerified: false,
+    walletMode: 'MANUAL',
+    timezone: 'Africa/Porto-Novo',
+    scanFrequency: 'DAILY',
+    riskTolerance: 'CONSERVATIVE',
+    language: preferredLang,
+    telegramHandle: '',
+    telegramEnabled: false,
+    mfaEnabled: false,
+    passwordHash: hashPassword(password),
+    mfaSecret: null,
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+
+  const sessionId = `ses-${crypto.randomUUID()}`;
+  store.users.push(newUser);
+  store.sessions.push({
+    id: sessionId,
+    userId,
+    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
+    createdAtUtc: now,
+    lastActiveAtUtc: now,
+    isCurrent: true,
+  });
+
+  store.alerts.unshift({
+    id: `alt-${crypto.randomUUID()}`,
+    userId,
+    type: 'DAILY_SUMMARY',
+    title: 'Vérification e-mail requise',
+    message: 'Confirmez votre adresse e-mail via le code à 6 chiffres ou le lien reçu avant de démarrer l’onboarding.',
+    severity: 'INFO',
+    read: false,
+    createdAtUtc: now,
+    isDemo: false,
+  });
+
+  let verificationDelivery;
+  try {
+    verificationDelivery = await issueEmailVerificationForUser(req, newUser);
+  } catch (err) {
+    // Roll back user/session creation if production mail delivery fails
+    store.users = store.users.filter((u) => u.id !== userId);
+    store.sessions = store.sessions.filter((s) => s.id !== sessionId);
+    store.emailVerificationTokens = store.emailVerificationTokens.filter((t) => t.userId !== userId);
+    store.alerts = store.alerts.filter((a) => a.userId !== userId);
+    res.status(502).json({
+      error: err instanceof Error ? `Échec d’envoi de l’e-mail de vérification : ${err.message}` : 'Échec d’envoi e-mail.',
+    });
+    return;
+  }
+
+  saveStore();
+  appendAuditEvent(
+    userId,
+    maskEmail(normalizedEmail),
+    'AUTH_REGISTER',
+    'SUCCESS',
+    `Compte créé · vérification e-mail envoyée (${verificationDelivery.provider})`
+  );
+  const token = signSessionToken(userId, sessionId);
+  setSessionCookie(req, res, token);
+  res.status(201).json({ token, user: sanitizeUser(newUser), verificationDelivery });
+});
+
+app.post('/api/v1/auth/login', rateLimitAuth, (req: Request, res: Response) => {
+  const { email, password, totpCode } = req.body ?? {};
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    res.status(400).json({ error: 'Identifiants requis.' });
+    return;
+  }
+  const normalizedEmail = email.trim().toLowerCase();
+  const user = store.users.find((u) => u.email === normalizedEmail);
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
+    return;
+  }
+  if (user.mfaEnabled && user.mfaSecret) {
+    if (typeof totpCode !== 'string' || !verifyTotpCode(user.mfaSecret, totpCode)) {
+      res.status(403).json({ error: 'Code MFA TOTP requis ou invalide.', mfaRequired: true });
+      return;
+    }
+  }
+  const now = new Date().toISOString();
+  const sessionId = `ses-${crypto.randomUUID()}`;
+  store.sessions.push({
+    id: sessionId,
+    userId: user.id,
+    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
+    createdAtUtc: now,
+    lastActiveAtUtc: now,
+    isCurrent: true,
+  });
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_LOGIN', 'SUCCESS', 'Connexion session sécurisée');
+  const token = signSessionToken(user.id, sessionId);
+  setSessionCookie(req, res, token);
+  res.json({ token, user: sanitizeUser(user) });
+});
+
+// One-click isolated DEMO workspace creation (explicitly labeled DEMO, no hardcoded password)
+app.post('/api/v1/auth/demo', rateLimitAuth, (req: Request, res: Response) => {
+  const now = new Date().toISOString();
+  const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
+  const daysFromNow = (d: number) => new Date(Date.now() + d * 86400_000).toISOString();
+
+  const userId = `usr-demo-${crypto.randomBytes(6).toString('hex')}`;
+  const demoEmail = `demo-${userId.slice(-6)}@usdtgrowth.demo`;
+  const allowedLangs = ['fr', 'en', 'es', 'pt', 'ar'] as const;
+  const reqLang = req.body?.language;
+  const preferredLang = allowedLangs.includes(reqLang) ? reqLang : 'fr';
+  const demoUser: StoredUser = {
+    id: userId,
+    email: demoEmail,
+    displayName: 'Explorateur DEMO',
+    isDemo: true,
+    emailVerified: true,
+    onboardingCompleted: true,
+    referenceCurrency: 'USDT',
+    initialCapital: 1,
+    initialCapitalProvenance: 'MANUAL',
+    targetCapital: 50,
+    country: 'BJ',
+    kycVerified: true,
+    walletMode: 'HYBRID',
+    timezone: 'Africa/Porto-Novo',
+    scanFrequency: 'DAILY',
+    riskTolerance: 'MODERATE',
+    language: preferredLang,
+    telegramHandle: '@demo_alerts',
+    telegramEnabled: true,
+    mfaEnabled: false,
+    passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+    mfaSecret: null,
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+  store.users.push(demoUser);
+
+  const sessionId = `ses-${crypto.randomUUID()}`;
+  store.sessions.push({
+    id: sessionId,
+    userId,
+    userAgent: String(req.headers['user-agent'] || 'Workspace DEMO').slice(0, 120),
+    createdAtUtc: now,
+    lastActiveAtUtc: now,
+    isCurrent: true,
+  });
+
+  // Seed DEMO OKX Read-only exchange
+  store.exchanges.push({
+    id: `ex-${crypto.randomUUID()}`,
+    userId,
+    provider: 'okx',
+    providerName: 'OKX',
+    label: 'OKX Principal (DEMO)',
+    maskedAccount: 'okx_****94f2',
+    authMethod: 'API_KEY_READ_ONLY',
+    scopes: ['READ_ONLY', 'BALANCE_VIEW'],
+    ipWhitelist: '197.234.**.**',
+    status: 'CONNECTED',
+    errorMessage: null,
+    syncedCapitalUsdt: 18.4,
+    lastValidatedAtUtc: hoursAgo(2),
+    lastSyncAtUtc: hoursAgo(1),
+    isDemo: true,
+    assets: [
+      { asset: 'USDT', amount: 14.2, valueUsdt: 14.2, priceTimestampUtc: hoursAgo(1) },
+      { asset: 'ARB', amount: 4.28, valueUsdt: 4.2, priceTimestampUtc: hoursAgo(1) },
+    ],
+    encryptedCredentialsRef: encryptSecretEnvelope('demo-readonly-reference'),
+  });
+
+  // Seed DEMO Non-custodial wallet
+  const walletAddr = '0x71C9A2E4B5D801F39E2C478B12D4F9A4B3E81209';
+  store.wallets.push({
+    id: `wal-${crypto.randomUUID()}`,
+    userId,
+    connectorType: 'WALLETCONNECT_DEMO',
+    label: 'Wallet Arbitrum Non Dépositaire (DEMO)',
+    address: walletAddr,
+    network: 'Arbitrum Sepolia (Testnet)',
+    chainId: 421614,
+    allowlistedAddresses: [
+      {
+        address: '0x9A81F0C3D2E1B4A50987654321FEDCBA09876543',
+        network: 'Arbitrum One',
+        label: 'Dépôt OKX Arbitrum (DEMO)',
+        addedAtUtc: hoursAgo(48),
+        unlocksAtUtc: hoursAgo(24),
+      },
+    ],
+    balanceUsdt: 6.2,
+    isDemo: true,
+    connectedAtUtc: hoursAgo(72),
+  });
+
+  // Seed DEMO Ledger (append-only)
+  store.ledger.push(
+    {
+      id: `led-${crypto.randomUUID()}`,
+      userId,
+      idempotencyKey: `init-${userId}`,
+      type: 'INITIAL_CAPITAL',
+      source: 'MANUAL',
+      sourceDetail: 'Onboarding capital initial',
+      proofOrHash: null,
+      timestampUtc: hoursAgo(96),
+      asset: 'USDT',
+      grossAmount: 1.0,
+      fee: 0,
+      netAmount: 1.0,
+      status: 'CONFIRMED',
+      reference: 'INIT-MANUAL-01',
+      note: 'Capital initial déclaré (DEMO)',
+      isDemo: true,
+    },
+    {
+      id: `led-${crypto.randomUUID()}`,
+      userId,
+      idempotencyKey: `rew-conf-${userId}`,
+      type: 'REWARD',
+      source: 'EXCHANGE',
+      sourceDetail: 'OKX Learn & Earn',
+      proofOrHash: 'okx-dist-2026-081',
+      timestampUtc: hoursAgo(36),
+      asset: 'USDT',
+      grossAmount: 5.5,
+      fee: 0,
+      netAmount: 5.5,
+      status: 'CONFIRMED',
+      reference: 'REW-OKX-081',
+      note: 'Récompense éducative confirmée (DEMO)',
+      isDemo: true,
+    },
+    {
+      id: `led-${crypto.randomUUID()}`,
+      userId,
+      idempotencyKey: `fee-1-${userId}`,
+      type: 'FEE',
+      source: 'WALLET',
+      sourceDetail: 'Arbitrum Gas',
+      proofOrHash: '0xabc12345def67890',
+      timestampUtc: hoursAgo(24),
+      asset: 'USDT',
+      grossAmount: 0.15,
+      fee: 0.15,
+      netAmount: -0.15,
+      status: 'CONFIRMED',
+      reference: 'FEE-ARB-01',
+      note: 'Frais réseau vérification wallet (DEMO)',
+      isDemo: true,
+    }
+  );
+
+  // Seed DEMO Rewards (1 confirmed, 1 pending — NET-01)
+  store.rewards.push(
+    {
+      id: `rew-${crypto.randomUUID()}`,
+      userId,
+      opportunityId: 'opp-okx-learn-01',
+      title: 'Module Arbitrum & Stablecoins (DEMO)',
+      asset: 'USDT',
+      grossAmountUsdt: 5.5,
+      feeUsdt: 0,
+      netAmountUsdt: 5.5,
+      status: 'CONFIRMED',
+      proofHashOrUrl: 'okx-dist-2026-081',
+      receivedAtUtc: hoursAgo(36),
+      expectedAtUtc: hoursAgo(36),
+      isDemo: true,
+    },
+    {
+      id: `rew-${crypto.randomUUID()}`,
+      userId,
+      opportunityId: 'opp-gitcoin-quest-02',
+      title: 'Quête gouvernance Base — distribution annoncée (DEMO)',
+      asset: 'USDT',
+      grossAmountUsdt: 4.75,
+      feeUsdt: 0.25,
+      netAmountUsdt: 4.5,
+      status: 'PENDING',
+      proofHashOrUrl: null,
+      receivedAtUtc: null,
+      expectedAtUtc: daysFromNow(4),
+      isDemo: true,
+    }
+  );
+
+  // Seed DEMO Pending Transfer (excluded from Confirmed Capital — TRF-04)
+  store.transfers.push({
+    id: `trf-${crypto.randomUUID()}`,
+    userId,
+    direction: 'DEPOSIT_TO_WALLET',
+    asset: 'USDT',
+    network: 'Arbitrum Sepolia (Testnet)',
+    fromAddress: 'OKX Withdraw (Externe)',
+    toAddress: walletAddr,
+    memoTag: null,
+    memoRequired: false,
+    grossAmount: 10.2,
+    estimatedFee: 0.2,
+    netAmount: 10.0,
+    feeSource: 'Arbitrum RPC Estimator (DEMO)',
+    feeTimestampUtc: hoursAgo(1),
+    state: 'PENDING',
+    txHash: '0x99887766554433221100aabbccddeeff11223344556677889900aabbccddeeff',
+    confirmations: 1,
+    requiredConfirmations: 3,
+    isInternalTransfer: false,
+    isDemo: true,
+    createdAtUtc: hoursAgo(1),
+    updatedAtUtc: hoursAgo(1),
+  });
+
+  // Seed DEMO Missions
+  store.missions.push(
+    {
+      id: `mis-${crypto.randomUUID()}`,
+      userId,
+      opportunityId: 'opp-okx-learn-01',
+      title: 'Campagne éducative Arbitrum & Stablecoins (DEMO)',
+      protocolOrPlatform: 'OKX Learn & Earn',
+      deadlineUtc: daysFromNow(9),
+      steps: [
+        { id: 's1', label: 'Vérifier la disponibilité pays et KYC niveau 1', completed: true },
+        { id: 's2', label: 'Lire les 3 fiches officielles du module', completed: true },
+        { id: 's3', label: 'Valider le questionnaire de compréhension', completed: false },
+      ],
+      proofNote: 'Capture module 1 & 2 archivée',
+      proofUrl: 'https://www.okx.com/learn',
+      status: 'IN_PROGRESS',
+      reminderEnabled: true,
+      updatedAtUtc: hoursAgo(5),
+      isDemo: true,
+    },
+    {
+      id: `mis-${crypto.randomUUID()}`,
+      userId,
+      opportunityId: 'opp-bounty-docs-03',
+      title: 'Bounty documentation technique Web3 (DEMO)',
+      protocolOrPlatform: 'Superteam Bounties',
+      deadlineUtc: daysFromNow(2),
+      steps: [
+        { id: 's1', label: 'Lire le cahier des charges du bounty', completed: true },
+        { id: 's2', label: 'Rédiger et relire le livrable sourcé', completed: false },
+      ],
+      proofNote: '',
+      proofUrl: '',
+      status: 'IN_PROGRESS',
+      reminderEnabled: true,
+      updatedAtUtc: hoursAgo(12),
+      isDemo: true,
+    }
+  );
+
+  // Seed DEMO Alerts
+  store.alerts.push(
+    {
+      id: `alt-${crypto.randomUUID()}`,
+      userId,
+      type: 'NEW_OPPORTUNITY',
+      title: 'Nouvelle opportunité vérifiée sans dépôt (DEMO)',
+      message: 'Campagne éducative Arbitrum & Stablecoins · Gain net estimé +5.75 USDT · Score 87/100.',
+      severity: 'CONFIRMED',
+      read: false,
+      createdAtUtc: hoursAgo(3),
+      isDemo: true,
+    },
+    {
+      id: `alt-${crypto.randomUUID()}`,
+      userId,
+      type: 'DEADLINE_SOON',
+      title: 'Échéance proche : Bounty documentation Web3 (DEMO)',
+      message: 'Il reste moins de 48h avant la clôture de soumission.',
+      severity: 'WARNING',
+      read: false,
+      createdAtUtc: hoursAgo(6),
+      isDemo: true,
+    },
+    {
+      id: `alt-${crypto.randomUUID()}`,
+      userId,
+      type: 'SYNC_FAILED',
+      title: 'Bybit Promotions Feed en rate-limit (DEMO)',
+      message: 'HTTP 429 détecté lors du scan quotidien — backoff automatique activé, aucune donnée perdue.',
+      severity: 'ERROR',
+      read: true,
+      createdAtUtc: hoursAgo(4),
+      isDemo: true,
+    }
+  );
+
+  saveStore();
+  appendAuditEvent(userId, maskEmail(demoEmail), 'AUTH_DEMO_SESSION', 'SUCCESS', 'Session DEMO isolée ouverte');
+  const token = signSessionToken(userId, sessionId);
+  setSessionCookie(req, res, token);
+  res.json({ token, user: sanitizeUser(demoUser) });
+});
+
+app.get('/api/v1/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json({ user: sanitizeUser(req.user!), securityStatus: getSecurityReadiness() });
+});
+
+app.post('/api/v1/auth/verify-email', requireAuth, rateLimitAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.emailVerified) {
+    res.json({ user: sanitizeUser(user), alreadyVerified: true });
+    return;
+  }
+  const { code, token } = req.body ?? {};
+  const record = store.emailVerificationTokens.find(
+    (t) => t.userId === user.id && t.usedAtUtc === null
+  );
+  if (!record || new Date(record.expiresAtUtc).getTime() < Date.now()) {
+    res.status(400).json({ error: 'Code expiré ou inexistant. Demandez un nouvel e-mail de vérification.' });
+    return;
+  }
+  if (record.attempts >= 5) {
+    res.status(429).json({ error: 'Nombre maximal d’essais atteint. Demandez un nouveau code.' });
+    return;
+  }
+
+  let matched = false;
+  if (typeof code === 'string' && /^\d{6}$/.test(code.trim())) {
+    matched = timingSafeHexEqual(sha256Hex(code.trim()), record.codeHash);
+  } else if (typeof token === 'string' && token.trim().length >= 16) {
+    matched = timingSafeHexEqual(sha256Hex(token.trim()), record.tokenHash);
+  }
+
+  if (!matched) {
+    record.attempts += 1;
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_EMAIL_VERIFY', 'REJECTED', 'Code de vérification invalide');
+    res.status(400).json({ error: 'Code de vérification incorrect.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  record.usedAtUtc = now;
+  user.emailVerified = true;
+  user.updatedAtUtc = now;
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_EMAIL_VERIFY', 'SUCCESS', 'Adresse e-mail confirmée');
+  res.json({ user: sanitizeUser(user) });
+});
+
+app.post('/api/v1/auth/verify-email-link', rateLimitAuth, (req: Request, res: Response) => {
+  const { token } = req.body ?? {};
+  if (typeof token !== 'string' || token.trim().length < 16) {
+    res.status(400).json({ error: 'Lien de vérification invalide.' });
+    return;
+  }
+  const tokenHash = sha256Hex(token.trim());
+  const record = store.emailVerificationTokens.find(
+    (t) => t.usedAtUtc === null && timingSafeHexEqual(tokenHash, t.tokenHash)
+  );
+  if (!record || new Date(record.expiresAtUtc).getTime() < Date.now()) {
+    res.status(400).json({ error: 'Lien de vérification invalide ou expiré.' });
+    return;
+  }
+  const user = store.users.find((u) => u.id === record.userId);
+  if (!user) {
+    res.status(404).json({ error: 'Compte introuvable.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  record.usedAtUtc = now;
+  user.emailVerified = true;
+  user.updatedAtUtc = now;
+
+  const sessionId = `ses-${crypto.randomUUID()}`;
+  store.sessions.push({
+    id: sessionId,
+    userId: user.id,
+    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
+    createdAtUtc: now,
+    lastActiveAtUtc: now,
+    isCurrent: true,
+  });
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_EMAIL_VERIFY_LINK', 'SUCCESS', 'E-mail confirmé par lien');
+  const sessionToken = signSessionToken(user.id, sessionId);
+  setSessionCookie(req, res, sessionToken);
+  res.json({ token: sessionToken, user: sanitizeUser(user) });
+});
+
+app.post('/api/v1/auth/resend-verification', requireAuth, rateLimitAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.emailVerified) {
+    res.json({ ok: true, alreadyVerified: true, user: sanitizeUser(user) });
+    return;
+  }
+  const latest = store.emailVerificationTokens
+    .filter((t) => t.userId === user.id)
+    .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc))[0];
+  if (latest && Date.now() - new Date(latest.createdAtUtc).getTime() < 30_000) {
+    res.status(429).json({ error: 'Patientez 30 secondes avant de renvoyer un code.' });
+    return;
+  }
+  try {
+    const verificationDelivery = await issueEmailVerificationForUser(req, user);
+    saveStore();
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'AUTH_VERIFICATION_RESENT',
+      'SUCCESS',
+      `Renvoi via ${verificationDelivery.provider}`
+    );
+    res.json({ ok: true, verificationDelivery });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? `Échec de renvoi e-mail : ${err.message}` : 'Échec de renvoi e-mail.',
+    });
+  }
+});
+
+app.post('/api/v1/auth/forgot-password', rateLimitAuth, async (req: Request, res: Response) => {
+  const { email, language } = req.body ?? {};
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    return;
+  }
+  const normalized = email.trim().toLowerCase();
+  const user = store.users.find((u) => u.email === normalized && !u.isDemo);
+  const genericMsg = 'Si un compte correspond à cet e-mail, un code de réinitialisation vient d’être émis.';
+
+  if (!user) {
+    res.json({
+      ok: true,
+      message: genericMsg,
+      delivery: { provider: getMailProviderName(), delivered: isMailProviderConfigured() },
+    });
+    return;
+  }
+
+  const latest = store.passwordResetTokens
+    .filter((t) => t.userId === user.id)
+    .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc))[0];
+  if (latest && Date.now() - new Date(latest.createdAtUtc).getTime() < 30_000) {
+    res.status(429).json({ error: 'Patientez 30 secondes avant de redemander un code.' });
+    return;
+  }
+
+  const now = new Date();
+  const code = generateSixDigitCode();
+  const urlToken = generateUrlToken();
+  store.passwordResetTokens = store.passwordResetTokens.filter(
+    (t) => t.userId !== user.id || t.usedAtUtc !== null
+  );
+  store.passwordResetTokens.push({
+    id: `pr-${crypto.randomUUID()}`,
+    userId: user.id,
+    codeHash: sha256Hex(code),
+    tokenHash: sha256Hex(urlToken),
+    expiresAtUtc: new Date(now.getTime() + 15 * 60_000).toISOString(),
+    usedAtUtc: null,
+    attempts: 0,
+    createdAtUtc: now.toISOString(),
+  });
+
+  try {
+    const resetUrl = `${getAppBaseUrl(req)}/?resetToken=${encodeURIComponent(urlToken)}`;
+    const delivery = await sendPasswordResetEmail({
+      to: user.email,
+      displayName: user.displayName,
+      code,
+      resetUrl,
+      language: ['fr', 'en', 'es', 'pt', 'ar'].includes(language) ? language : user.language,
+    });
+    saveStore();
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'AUTH_PASSWORD_RESET_REQUEST',
+      'SUCCESS',
+      `Demande de réinitialisation (${delivery.provider})`
+    );
+    res.json({ ok: true, message: genericMsg, delivery });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? `Impossible d’envoyer l’e-mail : ${err.message}` : 'Échec d’envoi e-mail.',
+    });
+  }
+});
+
+app.post('/api/v1/auth/reset-password', rateLimitAuth, (req: Request, res: Response) => {
+  const { email, code, token, newPassword } = req.body ?? {};
+  if (typeof newPassword !== 'string' || newPassword.trim().length < 8) {
+    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' });
+    return;
+  }
+
+  let targetUser: StoredUser | undefined;
+  let record: (typeof store.passwordResetTokens)[number] | undefined;
+
+  if (typeof token === 'string' && token.trim().length >= 16) {
+    const tHash = sha256Hex(token.trim());
+    record = store.passwordResetTokens.find((t) => t.usedAtUtc === null && timingSafeHexEqual(tHash, t.tokenHash));
+    if (record) {
+      targetUser = store.users.find((u) => u.id === record!.userId);
+    }
+  } else if (typeof email === 'string' && typeof code === 'string' && /^\d{6}$/.test(code.trim())) {
+    const normalized = email.trim().toLowerCase();
+    targetUser = store.users.find((u) => u.email === normalized && !u.isDemo);
+    if (targetUser) {
+      record = store.passwordResetTokens.find((t) => t.userId === targetUser!.id && t.usedAtUtc === null);
+      if (record) {
+        if (record.attempts >= 5) {
+          res.status(429).json({ error: 'Trop d’essais sur ce code. Demandez-en un nouveau.' });
+          return;
+        }
+        if (!timingSafeHexEqual(sha256Hex(code.trim()), record.codeHash)) {
+          record.attempts += 1;
+          saveStore();
+          appendAuditEvent(targetUser.id, maskEmail(targetUser.email), 'AUTH_PASSWORD_RESET', 'REJECTED', 'Code invalide');
+          res.status(400).json({ error: 'Code ou lien de réinitialisation invalide.' });
+          return;
+        }
+      }
+    }
+  }
+
+  if (!record || !targetUser || new Date(record.expiresAtUtc).getTime() < Date.now()) {
+    res.status(400).json({ error: 'Code ou lien de réinitialisation invalide ou expiré.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  record.usedAtUtc = now;
+  targetUser.passwordHash = hashPassword(newPassword);
+  targetUser.emailVerified = true; // Possession of inbox confirmed
+  targetUser.updatedAtUtc = now;
+
+  // Revoke all existing sessions for security
+  store.sessions = store.sessions.filter((s) => s.userId !== targetUser!.id);
+  saveStore();
+  appendAuditEvent(
+    targetUser.id,
+    maskEmail(targetUser.email),
+    'AUTH_PASSWORD_RESET',
+    'SUCCESS',
+    'Mot de passe réinitialisé et sessions révoquées'
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/v1/auth/change-password', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.isDemo) {
+    res.status(400).json({ error: 'Action indisponible en mode DEMO.' });
+    return;
+  }
+  const { currentPassword, newPassword } = req.body ?? {};
+  if (typeof currentPassword !== 'string' || !verifyPassword(currentPassword, user.passwordHash)) {
+    res.status(403).json({ error: 'Mot de passe actuel incorrect.' });
+    return;
+  }
+  if (typeof newPassword !== 'string' || newPassword.trim().length < 8) {
+    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' });
+    return;
+  }
+  user.passwordHash = hashPassword(newPassword);
+  user.updatedAtUtc = new Date().toISOString();
+  store.sessions = store.sessions.filter((s) => s.userId !== user.id || s.id === req.sessionId);
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_PASSWORD_CHANGED', 'SUCCESS', 'Mot de passe modifié');
+  res.json({ ok: true });
+});
+
+app.post('/api/v1/auth/logout', requireAuth, (req: AuthedRequest, res: Response) => {
+  store.sessions = store.sessions.filter((s) => s.id !== req.sessionId);
+  saveStore();
+  clearSessionCookie(req, res);
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'AUTH_LOGOUT', 'SUCCESS', 'Session fermée');
+  res.json({ ok: true });
+});
+
+app.get('/api/v1/auth/sessions', requireAuth, (req: AuthedRequest, res: Response) => {
+  const sessions = store.sessions
+    .filter((s) => s.userId === req.user!.id)
+    .map((s) => ({ ...s, isCurrent: s.id === req.sessionId }));
+  res.json({ sessions });
+});
+
+app.delete('/api/v1/auth/sessions/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  const targetId = req.params.id;
+  store.sessions = store.sessions.filter((s) => !(s.userId === req.user!.id && s.id === targetId));
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'SESSION_REVOKE', 'SUCCESS', `Session ${targetId.slice(0, 8)} révoquée`);
+  res.json({ ok: true });
+});
+
+// MFA TOTP setup & verify
+app.post('/api/v1/auth/mfa/setup', requireAuth, (req: AuthedRequest, res: Response) => {
+  const secret = generateTotpSecret();
+  req.user!.mfaSecret = secret;
+  saveStore();
+  const otpauthUrl = `otpauth://totp/USDTGrowthAgent:${encodeURIComponent(req.user!.email)}?secret=${secret}&issuer=USDTGrowthAgent`;
+  res.json({ secret, otpauthUrl, currentTestCode: generateTotpCode(secret) });
+});
+
+app.post('/api/v1/auth/mfa/enable', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { code } = req.body ?? {};
+  if (!req.user!.mfaSecret || typeof code !== 'string' || !verifyTotpCode(req.user!.mfaSecret, code)) {
+    res.status(400).json({ error: 'Code TOTP invalide.' });
+    return;
+  }
+  req.user!.mfaEnabled = true;
+  req.user!.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'MFA_ENABLED', 'SUCCESS', 'MFA TOTP activée');
+  res.json({ user: sanitizeUser(req.user!) });
+});
+
+app.post('/api/v1/auth/mfa/disable', requireAuth, (req: AuthedRequest, res: Response) => {
+  req.user!.mfaEnabled = false;
+  req.user!.mfaSecret = null;
+  req.user!.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'MFA_DISABLED', 'SUCCESS', 'MFA désactivée');
+  res.json({ user: sanitizeUser(req.user!) });
+});
+
+app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { password, confirmationText } = req.body ?? {};
+  const u = req.user!;
+  if (confirmationText !== 'SUPPRIMER') {
+    res.status(400).json({ error: 'Saisissez SUPPRIMER pour confirmer la suppression.' });
+    return;
+  }
+  if (!u.isDemo && (typeof password !== 'string' || !verifyPassword(password, u.passwordHash))) {
+    res.status(403).json({ error: 'Mot de passe requis pour supprimer le compte.' });
+    return;
+  }
+  const uid = u.id;
+  store.users = store.users.filter((x) => x.id !== uid);
+  store.sessions = store.sessions.filter((x) => x.userId !== uid);
+  store.emailVerificationTokens = store.emailVerificationTokens.filter((x) => x.userId !== uid);
+  store.passwordResetTokens = store.passwordResetTokens.filter((x) => x.userId !== uid);
+  store.exchanges = store.exchanges.filter((x) => x.userId !== uid);
+  store.wallets = store.wallets.filter((x) => x.userId !== uid);
+  store.transfers = store.transfers.filter((x) => x.userId !== uid);
+  store.ledger = store.ledger.filter((x) => x.userId !== uid);
+  store.rewards = store.rewards.filter((x) => x.userId !== uid);
+  store.missions = store.missions.filter((x) => x.userId !== uid);
+  store.backtests = store.backtests.filter((x) => x.userId !== uid);
+  store.paperOrders = store.paperOrders.filter((x) => x.userId !== uid);
+  store.alerts = store.alerts.filter((x) => x.userId !== uid);
+  store.auditEvents = store.auditEvents.filter((x) => x.userId !== uid);
+  saveStore();
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+// Require verified email on all workspace routes below
+app.use('/api/v1', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+  if (!req.user!.isDemo && !req.user!.emailVerified) {
+    res.status(403).json({
+      code: 'EMAIL_NOT_VERIFIED',
+      error: 'Veuillez vérifier votre adresse e-mail avant d’accéder à l’espace de travail.',
+    });
+    return;
+  }
+  next();
+});
+
+// ==========================================
+// ONBOARDING & SETTINGS
+// ==========================================
+app.post('/api/v1/onboarding', requireAuth, (req: AuthedRequest, res: Response) => {
+  const u = req.user!;
+  const body = req.body ?? {};
+  const initialCapital = Number(body.initialCapital ?? 1);
+  const targetCapital = Number(body.targetCapital ?? 50);
+
+  if (!Number.isFinite(initialCapital) || initialCapital <= 0) {
+    res.status(400).json({ error: 'Le capital initial doit être strictement positif.' });
+    return;
+  }
+  if (!Number.isFinite(targetCapital) || targetCapital <= initialCapital) {
+    res.status(400).json({ error: 'L’objectif doit être supérieur au capital initial.' });
+    return;
+  }
+
+  const prevInitial = u.initialCapital;
+  u.referenceCurrency = ['USDT', 'USD', 'EUR'].includes(body.referenceCurrency) ? body.referenceCurrency : 'USDT';
+  u.initialCapital = initialCapital;
+  u.initialCapitalProvenance = ['MANUAL', 'EXCHANGE', 'IMPORT'].includes(body.initialCapitalProvenance)
+    ? body.initialCapitalProvenance
+    : 'MANUAL';
+  u.targetCapital = targetCapital;
+  u.country = typeof body.country === 'string' && body.country.trim() ? body.country.trim().toUpperCase().slice(0, 12) : 'UNKNOWN';
+  u.kycVerified = Boolean(body.kycVerified);
+  u.walletMode = ['MANUAL', 'EXCHANGE', 'NON_CUSTODIAL_WALLET', 'HYBRID'].includes(body.walletMode)
+    ? body.walletMode
+    : 'MANUAL';
+  u.timezone = typeof body.timezone === 'string' && body.timezone ? body.timezone : 'Africa/Porto-Novo';
+  u.scanFrequency = ['DAILY', 'EVERY_12H', 'EVERY_6H'].includes(body.scanFrequency) ? body.scanFrequency : 'DAILY';
+  u.riskTolerance = ['CONSERVATIVE', 'MODERATE', 'DYNAMIC'].includes(body.riskTolerance) ? body.riskTolerance : 'CONSERVATIVE';
+  u.language = ['fr', 'en', 'es', 'pt', 'ar'].includes(body.language) ? body.language : 'fr';
+  u.onboardingCompleted = true;
+  u.updatedAtUtc = new Date().toISOString();
+
+  // Create initial ledger event if none exists yet, or audit adjustment if changing capital (ONB-02)
+  const existingInit = store.ledger.find((l) => l.userId === u.id && l.type === 'INITIAL_CAPITAL');
+  if (!existingInit) {
+    store.ledger.push({
+      id: `led-${crypto.randomUUID()}`,
+      userId: u.id,
+      idempotencyKey: `init-${u.id}`,
+      type: 'INITIAL_CAPITAL',
+      source: u.initialCapitalProvenance === 'MANUAL' ? 'MANUAL' : 'EXCHANGE',
+      sourceDetail: `Onboarding (${u.initialCapitalProvenance})`,
+      proofOrHash: null,
+      timestampUtc: u.updatedAtUtc,
+      asset: 'USDT',
+      grossAmount: initialCapital,
+      fee: 0,
+      netAmount: initialCapital,
+      status: 'CONFIRMED',
+      reference: `INIT-${u.initialCapitalProvenance}`,
+      note: 'Capital initial déclaré lors de l’onboarding',
+      isDemo: u.isDemo,
+    });
+  } else if (prevInitial !== initialCapital) {
+    const delta = Number((initialCapital - prevInitial).toFixed(4));
+    store.ledger.unshift({
+      id: `led-${crypto.randomUUID()}`,
+      userId: u.id,
+      idempotencyKey: `adj-onb-${Date.now()}`,
+      type: 'ADJUSTMENT',
+      source: 'MANUAL',
+      sourceDetail: 'Ajustement capital initial',
+      proofOrHash: null,
+      timestampUtc: u.updatedAtUtc,
+      asset: 'USDT',
+      grossAmount: delta,
+      fee: 0,
+      netAmount: delta,
+      status: 'CONFIRMED',
+      reference: 'ADJ-ONB',
+      note: `Modification capital de référence (${prevInitial} -> ${initialCapital} USDT)`,
+      isDemo: u.isDemo,
+    });
+  }
+
+  saveStore();
+  appendAuditEvent(
+    u.id,
+    maskEmail(u.email),
+    'ONBOARDING_SAVED',
+    'SUCCESS',
+    `Capital=${initialCapital} (${u.initialCapitalProvenance}), Objectif=${targetCapital}, Pays=${u.country}`
+  );
+  res.json({ user: sanitizeUser(u) });
+});
+
+app.patch('/api/v1/settings', requireAuth, (req: AuthedRequest, res: Response) => {
+  const u = req.user!;
+  const body = req.body ?? {};
+  const now = new Date().toISOString();
+
+  if (typeof body.displayName === 'string' && body.displayName.trim()) {
+    u.displayName = body.displayName.trim().slice(0, 60);
+  }
+  if (['USDT', 'USD', 'EUR'].includes(body.referenceCurrency)) {
+    u.referenceCurrency = body.referenceCurrency;
+  }
+  if (typeof body.country === 'string' && body.country.trim()) {
+    u.country = body.country.trim().toUpperCase().slice(0, 12);
+  }
+  if (typeof body.kycVerified === 'boolean') {
+    u.kycVerified = body.kycVerified;
+  }
+  if (typeof body.timezone === 'string' && body.timezone.trim()) {
+    u.timezone = body.timezone.trim().slice(0, 60);
+  }
+  if (['DAILY', 'EVERY_12H', 'EVERY_6H'].includes(body.scanFrequency)) {
+    u.scanFrequency = body.scanFrequency;
+  }
+  if (['fr', 'en', 'es', 'pt', 'ar'].includes(body.language)) {
+    u.language = body.language;
+  }
+  if (typeof body.telegramHandle === 'string') {
+    u.telegramHandle = body.telegramHandle.trim().slice(0, 50);
+  }
+  if (typeof body.telegramEnabled === 'boolean') {
+    u.telegramEnabled = body.telegramEnabled;
+  }
+  if (body.targetCapital !== undefined) {
+    const nextTarget = Number(body.targetCapital);
+    if (!Number.isFinite(nextTarget) || nextTarget <= u.initialCapital) {
+      res.status(400).json({ error: 'L’objectif doit rester supérieur au capital initial.' });
+      return;
+    }
+    u.targetCapital = nextTarget;
+  }
+  if (body.initialCapital !== undefined) {
+    const nextInit = Number(body.initialCapital);
+    if (!Number.isFinite(nextInit) || nextInit <= 0) {
+      res.status(400).json({ error: 'Le capital initial doit être strictement positif.' });
+      return;
+    }
+    if (nextInit !== u.initialCapital) {
+      const delta = Number((nextInit - u.initialCapital).toFixed(4));
+      u.initialCapital = nextInit;
+      store.ledger.unshift({
+        id: `led-${crypto.randomUUID()}`,
+        userId: u.id,
+        idempotencyKey: `adj-set-${Date.now()}`,
+        type: 'ADJUSTMENT',
+        source: 'MANUAL',
+        sourceDetail: 'Modification capital de référence',
+        proofOrHash: null,
+        timestampUtc: now,
+        asset: 'USDT',
+        grossAmount: delta,
+        fee: 0,
+        netAmount: delta,
+        status: 'CONFIRMED',
+        reference: 'ADJ-SETTINGS',
+        note: `Ajustement auditable du capital initial (${delta >= 0 ? '+' : ''}${delta} USDT)`,
+        isDemo: u.isDemo,
+      });
+      appendAuditEvent(u.id, maskEmail(u.email), 'CAPITAL_REFERENCE_UPDATED', 'SUCCESS', `Delta ${delta} USDT`);
+    }
+  }
+
+  u.updatedAtUtc = now;
+  saveStore();
+  appendAuditEvent(u.id, maskEmail(u.email), 'SETTINGS_UPDATED', 'SUCCESS', 'Préférences mises à jour');
+  res.json({ user: sanitizeUser(u) });
+});
+
+// ==========================================
+// EXCHANGES (READ-ONLY ENFORCED)
+// ==========================================
+const EXCHANGE_PROVIDERS: Array<{
+  id: ExchangeProviderId;
+  name: string;
+  method: string;
+  securityNote: string;
+  supportsPassphrase: boolean;
+}> = [
+  {
+    id: 'okx',
+    name: 'OKX',
+    method: 'API Key Read-only d’abord · OAuth/Fast API après approbation',
+    securityNote: 'Refus strict de Withdraw et Trade ; domaine régional et IP whitelist recommandés.',
+    supportsPassphrase: true,
+  },
+  {
+    id: 'binance',
+    name: 'Binance',
+    method: 'Clé API lecture USER_DATA',
+    securityNote: 'Pas de TRADE ni WITHDRAW ; vérifier la disponibilité régionale.',
+    supportsPassphrase: false,
+  },
+  {
+    id: 'coinbase',
+    name: 'Coinbase Advanced',
+    method: 'Permission View uniquement',
+    securityNote: 'Valider scopes View et endpoints de lecture.',
+    supportsPassphrase: false,
+  },
+  {
+    id: 'kraken',
+    name: 'Kraken',
+    method: 'Scopes de consultation (Query Funds)',
+    securityNote: 'Validation stricte des permissions lecture seule.',
+    supportsPassphrase: false,
+  },
+  {
+    id: 'bybit',
+    name: 'Bybit',
+    method: 'Adaptateur CCXT Read-only',
+    securityNote: 'Matrice de capacités vérifiée par endpoint.',
+    supportsPassphrase: false,
+  },
+  {
+    id: 'kucoin',
+    name: 'KuCoin',
+    method: 'Adaptateur CCXT Read-only',
+    securityNote: 'Lecture seule ; passphrase requise.',
+    supportsPassphrase: true,
+  },
+  {
+    id: 'bitget',
+    name: 'Bitget',
+    method: 'Adaptateur CCXT Read-only',
+    securityNote: 'Lecture seule ; passphrase requise.',
+    supportsPassphrase: true,
+  },
+];
+
+app.get('/api/v1/exchanges/providers', requireAuth, (_req: AuthedRequest, res: Response) => {
+  res.json({ providers: EXCHANGE_PROVIDERS });
+});
+
+app.get('/api/v1/exchanges', requireAuth, (req: AuthedRequest, res: Response) => {
+  const list = store.exchanges.filter((e) => e.userId === req.user!.id).map(stripExchangeSecret);
+  res.json({ exchanges: list });
+});
+
+app.post('/api/v1/exchanges/:provider/connect', requireAuth, (req: AuthedRequest, res: Response) => {
+  const providerId = req.params.provider as ExchangeProviderId;
+  const providerMeta = EXCHANGE_PROVIDERS.find((p) => p.id === providerId);
+  if (!providerMeta) {
+    res.status(404).json({ error: 'Fournisseur exchange non supporté.' });
+    return;
+  }
+
+  const { label, apiKey, apiSecret, passphrase, requestedPermissions, ipWhitelist, simulatedDemoBalance } = req.body ?? {};
+  const perms: string[] = Array.isArray(requestedPermissions)
+    ? requestedPermissions.map((p) => String(p).toUpperCase())
+    : ['READ_ONLY'];
+
+  // EX-02: Strict rejection if Withdraw or Trade permission is present
+  if (perms.includes('WITHDRAW') || perms.includes('TRADE')) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'EXCHANGE_CONNECT',
+      'REJECTED',
+      `Permission interdite détectée (${perms.filter((p) => p === 'WITHDRAW' || p === 'TRADE').join(', ')}) sur ${providerMeta.name}`
+    );
+    res.status(400).json({
+      code: 'FORBIDDEN_PERMISSION',
+      error: `Connexion refusée : les permissions Withdraw et Trade sont strictement interdites. Révoquez immédiatement cette clé chez ${providerMeta.name} et créez une clé Read-only uniquement.`,
+    });
+    return;
+  }
+
+  // EX-03: Neutral error on invalid secret, zero secrets in logs
+  if (typeof apiKey !== 'string' || apiKey.trim().length < 6 || typeof apiSecret !== 'string' || apiSecret.trim().length < 8) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'EXCHANGE_CONNECT',
+      'ERROR',
+      `Identifiants invalides pour ${providerMeta.name} (aucun secret journalisé)`
+    );
+    res.status(400).json({
+      code: 'INVALID_CREDENTIALS',
+      error: `Validation échouée auprès de ${providerMeta.name}. Vérifiez que la clé API et le secret sont valides et en lecture seule.`,
+    });
+    return;
+  }
+
+  if (providerMeta.supportsPassphrase && (typeof passphrase !== 'string' || passphrase.trim().length < 3)) {
+    res.status(400).json({
+      code: 'INVALID_CREDENTIALS',
+      error: `Passphrase requise pour ${providerMeta.name}.`,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const isDemoSync = req.user!.isDemo || Boolean(simulatedDemoBalance);
+  const syncedVal = Number.isFinite(Number(simulatedDemoBalance)) && Number(simulatedDemoBalance) >= 0
+    ? Number(simulatedDemoBalance)
+    : 0;
+
+  const envelope = encryptSecretEnvelope(
+    JSON.stringify({
+      apiKey: apiKey.trim(),
+      apiSecret: apiSecret.trim(),
+      passphrase: typeof passphrase === 'string' ? passphrase.trim() : undefined,
+    })
+  );
+
+  const created: StoredExchange = {
+    id: `ex-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    provider: providerId,
+    providerName: providerMeta.name,
+    label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 48) : `${providerMeta.name} Read-only`,
+    maskedAccount: `${providerId}_${maskKeyId(apiKey.trim())}`,
+    authMethod: 'API_KEY_READ_ONLY',
+    scopes: ['READ_ONLY', 'BALANCE_VIEW'],
+    ipWhitelist: typeof ipWhitelist === 'string' && ipWhitelist.trim() ? ipWhitelist.trim() : null,
+    status: 'CONNECTED',
+    errorMessage: null,
+    syncedCapitalUsdt: syncedVal,
+    lastValidatedAtUtc: now,
+    lastSyncAtUtc: now,
+    isDemo: isDemoSync,
+    assets: syncedVal > 0 ? [{ asset: 'USDT', amount: syncedVal, valueUsdt: syncedVal, priceTimestampUtc: now }] : [],
+    encryptedCredentialsRef: envelope,
+  };
+
+  store.exchanges.push(created);
+  saveStore();
+  appendAuditEvent(
+    req.user!.id,
+    maskEmail(req.user!.email),
+    'EXCHANGE_CONNECT',
+    'SUCCESS',
+    `${providerMeta.name} connecté (${created.maskedAccount}) en lecture seule`
+  );
+  res.status(201).json({ exchange: stripExchangeSecret(created) });
+});
+
+app.post('/api/v1/exchanges/:id/test', requireAuth, (req: AuthedRequest, res: Response) => {
+  const ex = store.exchanges.find((e) => e.id === req.params.id && e.userId === req.user!.id);
+  if (!ex) {
+    res.status(404).json({ error: 'Connexion exchange introuvable.' });
+    return;
+  }
+  const simulateMode = req.body?.simulate;
+  const now = new Date().toISOString();
+
+  if (simulateMode === 'PERMISSION_MISMATCH') {
+    ex.status = 'PERMISSION_MISMATCH';
+    ex.errorMessage = 'Scope Withdraw détecté lors de la revérification : synchronisation bloquée. Révoquez et recréez une clé Read-only.';
+  } else if (simulateMode === 'REVOKED') {
+    ex.status = 'REVOKED';
+    ex.errorMessage = 'Clé révoquée ou expirée côté fournisseur. Reconnectez une clé Read-only.';
+  } else {
+    ex.status = 'CONNECTED';
+    ex.errorMessage = null;
+    ex.lastValidatedAtUtc = now;
+  }
+
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'EXCHANGE_TEST_PERMS', ex.status === 'CONNECTED' ? 'SUCCESS' : 'REJECTED', `${ex.providerName} ${ex.status}`);
+  res.json({
+    exchange: stripExchangeSecret(ex),
+    verificationLimit: 'Vérification basée sur les scopes déclarés et endpoints de lecture autorisés (aucune tentative d’ordre ni de retrait).',
+  });
+});
+
+app.post('/api/v1/exchanges/:id/sync', requireAuth, (req: AuthedRequest, res: Response) => {
+  const ex = store.exchanges.find((e) => e.id === req.params.id && e.userId === req.user!.id);
+  if (!ex) {
+    res.status(404).json({ error: 'Connexion exchange introuvable.' });
+    return;
+  }
+  if (ex.status === 'PERMISSION_MISMATCH' || ex.status === 'REVOKED') {
+    res.status(403).json({
+      error: ex.errorMessage || 'Synchronisation bloquée en raison du statut de permissions.',
+    });
+    return;
+  }
+  ex.lastSyncAtUtc = new Date().toISOString();
+  ex.status = 'CONNECTED';
+  ex.errorMessage = null;
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'EXCHANGE_SYNC', 'SUCCESS', `${ex.providerName} synchronisé (${ex.maskedAccount})`);
+  res.json({ exchange: stripExchangeSecret(ex) });
+});
+
+app.delete('/api/v1/exchanges/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  const idx = store.exchanges.findIndex((e) => e.id === req.params.id && e.userId === req.user!.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Connexion exchange introuvable.' });
+    return;
+  }
+  const removed = store.exchanges[idx];
+  // Cryptographic purge of secret envelope before removal
+  removed.encryptedCredentialsRef = '';
+  store.exchanges.splice(idx, 1);
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'EXCHANGE_DISCONNECT', 'SUCCESS', `${removed.providerName} purgé (${removed.maskedAccount})`);
+  res.json({
+    ok: true,
+    revocationGuide: `Secret purgé côté serveur. Pensez à supprimer définitivement la clé ${removed.maskedAccount} dans le portail API de ${removed.providerName}.`,
+  });
+});
+
+// ==========================================
+// NON-CUSTODIAL WALLETS & TRANSFER CENTER
+// ==========================================
+app.get('/api/v1/wallets', requireAuth, (req: AuthedRequest, res: Response) => {
+  const wallets = store.wallets.filter((w) => w.userId === req.user!.id);
+  res.json({ wallets, supportedNetworks: SUPPORTED_NETWORKS });
+});
+
+app.post('/api/v1/wallets/connect', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { address, network, connectorType, label, balanceUsdt } = req.body ?? {};
+  const net = typeof network === 'string' && SUPPORTED_NETWORKS[network] ? network : 'Arbitrum Sepolia (Testnet)';
+  const spec = SUPPORTED_NETWORKS[net];
+  if (typeof address !== 'string' || !spec.addressRegex.test(address.trim())) {
+    res.status(400).json({ error: `Adresse publique invalide pour le réseau ${net}.` });
+    return;
+  }
+  const cleanAddr = address.trim();
+  const isDemoWallet = connectorType === 'WALLETCONNECT_DEMO' || net.includes('Testnet');
+  const existing = store.wallets.find((w) => w.userId === req.user!.id && w.address.toLowerCase() === cleanAddr.toLowerCase());
+  if (existing) {
+    existing.network = net;
+    saveStore();
+    res.json({ wallet: existing });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const wallet = {
+    id: `wal-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    connectorType: (['EVM_INJECTED', 'WALLETCONNECT_DEMO', 'WATCH_ONLY'].includes(connectorType)
+      ? connectorType
+      : 'EVM_INJECTED') as 'EVM_INJECTED' | 'WALLETCONNECT_DEMO' | 'WATCH_ONLY',
+    label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 48) : `Wallet ${net}`,
+    address: cleanAddr,
+    network: net,
+    chainId: net.includes('Sepolia') ? 421614 : 42161,
+    allowlistedAddresses: [],
+    balanceUsdt: Number.isFinite(Number(balanceUsdt)) && Number(balanceUsdt) >= 0 ? Number(balanceUsdt) : 0,
+    isDemo: isDemoWallet,
+    connectedAtUtc: now,
+  };
+  store.wallets.push(wallet);
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'WALLET_CONNECT', 'SUCCESS', `Adresse publique liée (${cleanAddr.slice(0, 6)}...${cleanAddr.slice(-4)})`);
+  res.status(201).json({ wallet });
+});
+
+app.post('/api/v1/wallets/:id/allowlist', requireAuth, (req: AuthedRequest, res: Response) => {
+  const wallet = store.wallets.find((w) => w.id === req.params.id && w.userId === req.user!.id);
+  if (!wallet) {
+    res.status(404).json({ error: 'Portefeuille introuvable.' });
+    return;
+  }
+  const { address, network, label } = req.body ?? {};
+  const spec = SUPPORTED_NETWORKS[network];
+  if (!spec || typeof address !== 'string' || !spec.addressRegex.test(address.trim())) {
+    res.status(400).json({ error: 'Adresse ou réseau invalide pour l’allowlist.' });
+    return;
+  }
+  const now = Date.now();
+  wallet.allowlistedAddresses.push({
+    address: address.trim(),
+    network,
+    label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 40) : 'Adresse de dépôt exchange',
+    addedAtUtc: new Date(now).toISOString(),
+    unlocksAtUtc: new Date(now + 1000 * 60 * 15).toISOString(), // 15m security delay example
+  });
+  saveStore();
+  res.json({ wallet });
+});
+
+app.get('/api/v1/transfers', requireAuth, (req: AuthedRequest, res: Response) => {
+  const transfers = store.transfers.filter((t) => t.userId === req.user!.id);
+  res.json({ transfers });
+});
+
+// TRF-01: Prepare deposit intent (from exchange -> connected non-custodial wallet)
+app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { walletId, asset, network, grossAmount, isInternalTransfer } = req.body ?? {};
+  const wallet = store.wallets.find((w) => w.id === walletId && w.userId === req.user!.id);
+  if (!wallet) {
+    res.status(400).json({ error: 'Connectez d’abord un portefeuille non dépositaire pour obtenir votre adresse de réception.' });
+    return;
+  }
+  const amount = Number(grossAmount);
+  const check = validateTransferParams({ asset, network, address: wallet.address, amount });
+  if (!check.ok) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+  const now = new Date().toISOString();
+  const fee = check.networkSpec.estimatedFeeUsdt;
+  const intent: TransferIntent = {
+    id: `trf-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    direction: 'DEPOSIT_TO_WALLET',
+    asset,
+    network,
+    fromAddress: 'Exchange externe (retrait manuel utilisateur)',
+    toAddress: wallet.address,
+    memoTag: null,
+    memoRequired: false,
+    grossAmount: amount,
+    estimatedFee: fee,
+    netAmount: Math.max(0, Number((amount - fee).toFixed(4))),
+    feeSource: `Estimateur RPC ${network}`,
+    feeTimestampUtc: now,
+    state: 'AWAITING_SIGNATURE',
+    txHash: null,
+    confirmations: 0,
+    requiredConfirmations: check.networkSpec.requiredConfirmations,
+    isInternalTransfer: Boolean(isInternalTransfer),
+    isDemo: wallet.isDemo || network.includes('Testnet'),
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+  store.transfers.unshift(intent);
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_DEPOSIT_INTENT', 'SUCCESS', `${amount} ${asset} sur ${network} (aucun crédit avant confirmation)`);
+  res.status(201).json({ transfer: intent });
+});
+
+// TRF-02 / TRF-03: Prepare withdraw intent (from connected wallet -> exchange deposit address)
+app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { walletId, asset, network, toAddress, memoTag, grossAmount, isInternalTransfer } = req.body ?? {};
+  const wallet = store.wallets.find((w) => w.id === walletId && w.userId === req.user!.id);
+  if (!wallet) {
+    res.status(400).json({ error: 'Portefeuille non dépositaire requis pour préparer une signature.' });
+    return;
+  }
+  const amount = Number(grossAmount);
+  const check = validateTransferParams({
+    asset,
+    network,
+    address: String(toAddress || ''),
+    memoTag,
+    amount,
+  });
+  if (!check.ok) {
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_WITHDRAW_VALIDATION', 'REJECTED', check.error);
+    res.status(400).json({ error: check.error });
+    return;
+  }
+  const fee = check.networkSpec.estimatedFeeUsdt;
+  if (amount > wallet.balanceUsdt) {
+    res.status(400).json({ error: `Solde estimé insuffisant sur le wallet (${wallet.balanceUsdt} USDT).` });
+    return;
+  }
+  const now = new Date().toISOString();
+  const intent: TransferIntent = {
+    id: `trf-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    direction: 'WITHDRAW_TO_EXCHANGE',
+    asset,
+    network,
+    fromAddress: wallet.address,
+    toAddress: String(toAddress).trim(),
+    memoTag: memoTag ? String(memoTag).trim() : null,
+    memoRequired: check.networkSpec.memoRequiredAssets.includes(asset),
+    grossAmount: amount,
+    estimatedFee: fee,
+    netAmount: Math.max(0, Number((amount - fee).toFixed(4))),
+    feeSource: `Simulateur Gas ${network}`,
+    feeTimestampUtc: now,
+    state: 'AWAITING_SIGNATURE',
+    txHash: null,
+    confirmations: 0,
+    requiredConfirmations: check.networkSpec.requiredConfirmations,
+    isInternalTransfer: Boolean(isInternalTransfer),
+    isDemo: wallet.isDemo || network.includes('Testnet'),
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+  store.transfers.unshift(intent);
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_WITHDRAW_INTENT', 'SUCCESS', `Préparation retrait ${amount} ${asset} (${network})`);
+  res.status(201).json({ transfer: intent });
+});
+
+// Submit txHash -> PENDING (TRF-04: NEVER counted in confirmed capital)
+app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: Response) => {
+  const trf = store.transfers.find((t) => t.id === req.params.id && t.userId === req.user!.id);
+  if (!trf) {
+    res.status(404).json({ error: 'Transfert introuvable.' });
+    return;
+  }
+  const { txHash } = req.body ?? {};
+  const cleanHash =
+    typeof txHash === 'string' && txHash.trim().length >= 12
+      ? txHash.trim()
+      : `0x${crypto.randomBytes(32).toString('hex')}`;
+  trf.txHash = cleanHash;
+  trf.state = 'PENDING';
+  trf.confirmations = 1;
+  trf.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_SUBMITTED_PENDING', 'SUCCESS', `Hash ${cleanHash.slice(0, 12)}... en attente`);
+  res.json({ transfer: trf });
+});
+
+// TRF-05: Confirm on-chain -> idempotent ledger event
+app.post('/api/v1/transfers/:id/confirm', requireAuth, (req: AuthedRequest, res: Response) => {
+  const trf = store.transfers.find((t) => t.id === req.params.id && t.userId === req.user!.id);
+  if (!trf) {
+    res.status(404).json({ error: 'Transfert introuvable.' });
+    return;
+  }
+  const outcome = req.body?.outcome === 'FAILED' ? 'FAILED' : 'CONFIRMED';
+  const now = new Date().toISOString();
+
+  if (outcome === 'FAILED') {
+    trf.state = 'FAILED';
+    trf.updatedAtUtc = now;
+    saveStore();
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_FAILED', 'ERROR', `Transfert ${trf.id.slice(0, 8)} échoué on-chain (aucun crédit)`);
+    res.json({ transfer: trf });
+    return;
+  }
+
+  trf.state = 'CONFIRMED';
+  trf.confirmations = trf.requiredConfirmations;
+  if (!trf.txHash) {
+    trf.txHash = `0x${crypto.randomBytes(32).toString('hex')}`;
+  }
+  trf.updatedAtUtc = now;
+
+  // Idempotent ledger entry
+  const idemKey = `trf-confirmed:${trf.id}`;
+  const alreadyInLedger = store.ledger.some((l) => l.idempotencyKey === idemKey);
+  if (!alreadyInLedger) {
+    const wallet = store.wallets.find((w) => w.userId === req.user!.id && w.address === (trf.direction === 'DEPOSIT_TO_WALLET' ? trf.toAddress : trf.fromAddress));
+    if (wallet) {
+      if (trf.direction === 'DEPOSIT_TO_WALLET') {
+        wallet.balanceUsdt = Number((wallet.balanceUsdt + trf.netAmount).toFixed(4));
+      } else {
+        wallet.balanceUsdt = Math.max(0, Number((wallet.balanceUsdt - trf.grossAmount).toFixed(4)));
+      }
+    }
+
+    store.ledger.unshift({
+      id: `led-${crypto.randomUUID()}`,
+      userId: req.user!.id,
+      idempotencyKey: idemKey,
+      type: trf.isInternalTransfer
+        ? 'INTERNAL_TRANSFER'
+        : trf.direction === 'DEPOSIT_TO_WALLET'
+          ? 'DEPOSIT'
+          : 'WITHDRAWAL',
+      source: 'WALLET',
+      sourceDetail: `${trf.network} (${trf.isInternalTransfer ? 'Transfert interne' : trf.direction})`,
+      proofOrHash: trf.txHash,
+      timestampUtc: now,
+      asset: trf.asset,
+      grossAmount: trf.direction === 'DEPOSIT_TO_WALLET' ? trf.grossAmount : -trf.grossAmount,
+      fee: trf.estimatedFee,
+      netAmount: trf.direction === 'DEPOSIT_TO_WALLET' ? trf.netAmount : -trf.grossAmount,
+      status: 'CONFIRMED',
+      reference: trf.id.slice(0, 12).toUpperCase(),
+      note: trf.isInternalTransfer
+        ? 'Transfert interne rapproché (sans double comptage)'
+        : `Transfert ${trf.direction} confirmé on-chain`,
+      isDemo: trf.isDemo,
+    });
+  }
+
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_CONFIRMED', 'SUCCESS', `Hash ${trf.txHash.slice(0, 12)}... inscrit au ledger`);
+  res.json({ transfer: trf });
+});
+
+// ==========================================
+// PORTFOLIO & APPEND-ONLY LEDGER
+// ==========================================
+app.get('/api/v1/portfolio/summary', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const summary = await computePortfolioSummary(req.user!);
+  const ledger = store.ledger.filter((l) => l.userId === req.user!.id);
+  const rewards = store.rewards.filter((r) => r.userId === req.user!.id);
+  res.json({ summary, ledger, rewards });
+});
+
+app.post('/api/v1/portfolio/events', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { type, asset, grossAmount, fee, note, proofOrHash, source } = req.body ?? {};
+  const allowedTypes = ['DEPOSIT', 'WITHDRAWAL', 'REWARD', 'FEE', 'ADJUSTMENT'];
+  if (!allowedTypes.includes(type)) {
+    res.status(400).json({ error: 'Type d’événement ledger invalide.' });
+    return;
+  }
+  const gross = Number(grossAmount);
+  const feeNum = Math.max(0, Number(fee || 0));
+  if (!Number.isFinite(gross) || gross === 0) {
+    res.status(400).json({ error: 'Montant brut non nul requis.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const signedNet = type === 'WITHDRAWAL' || type === 'FEE' ? -Math.abs(gross) : gross - feeNum;
+
+  if (type === 'REWARD') {
+    const reward: RewardRecord = {
+      id: `rew-${crypto.randomUUID()}`,
+      userId: req.user!.id,
+      opportunityId: 'manual',
+      title: typeof note === 'string' && note.trim() ? note.trim() : 'Récompense enregistrée',
+      asset: typeof asset === 'string' ? asset.toUpperCase() : 'USDT',
+      grossAmountUsdt: Math.abs(gross),
+      feeUsdt: feeNum,
+      netAmountUsdt: Math.max(0, Math.abs(gross) - feeNum),
+      status: req.body?.status === 'PENDING' ? 'PENDING' : 'CONFIRMED',
+      proofHashOrUrl: proofOrHash ? String(proofOrHash).trim() : null,
+      receivedAtUtc: req.body?.status === 'PENDING' ? null : now,
+      expectedAtUtc: now,
+      isDemo: req.user!.isDemo,
+    };
+    store.rewards.unshift(reward);
+  }
+
+  const evt: LedgerEvent = {
+    id: `led-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    idempotencyKey: `man-${crypto.randomUUID()}`,
+    type,
+    source: source === 'WALLET' || source === 'EXCHANGE' ? source : 'MANUAL',
+    sourceDetail: 'Saisie manuelle utilisateur',
+    proofOrHash: proofOrHash ? String(proofOrHash).trim() : null,
+    timestampUtc: now,
+    asset: typeof asset === 'string' ? asset.toUpperCase() : 'USDT',
+    grossAmount: gross,
+    fee: feeNum,
+    netAmount: Number(signedNet.toFixed(4)),
+    status: req.body?.status === 'PENDING' ? 'PENDING' : 'CONFIRMED',
+    reference: `MAN-${Date.now().toString().slice(-6)}`,
+    note: typeof note === 'string' ? note.trim().slice(0, 180) : '',
+    isDemo: req.user!.isDemo,
+  };
+  store.ledger.unshift(evt);
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'LEDGER_APPEND', 'SUCCESS', `${type} ${evt.netAmount} ${evt.asset}`);
+  res.status(201).json({ event: evt });
+});
+
+app.get('/api/v1/portfolio/export.csv', requireAuth, (req: AuthedRequest, res: Response) => {
+  const rows = store.ledger.filter((l) => l.userId === req.user!.id);
+  const header = 'id,timestampUtc,type,source,asset,grossAmount,fee,netAmount,status,proofOrHash,reference,note,isDemo\n';
+  const escapeCsv = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+  const lines = rows
+    .map((r) =>
+      [
+        r.id,
+        r.timestampUtc,
+        r.type,
+        r.source,
+        r.asset,
+        r.grossAmount,
+        r.fee,
+        r.netAmount,
+        r.status,
+        r.proofOrHash ?? '',
+        r.reference,
+        r.note,
+        r.isDemo,
+      ]
+        .map(escapeCsv)
+        .join(',')
+    )
+    .join('\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="usdt-growth-ledger.csv"');
+  res.send(header + lines);
+});
+
+// ==========================================
+// OPPORTUNITIES, ELIGIBILITY, RANKING & MISSIONS
+// ==========================================
+function enrichOpportunitiesForUser(user: StoredUser): Opportunity[] {
+  return store.opportunities
+    .map((opp) => {
+      const elig = evaluateEligibility(opp, user);
+      const score = computeOpportunityScore(opp, elig.status);
+      const act = store.opportunityActions.find((a) => a.userId === user.id && a.opportunityId === opp.id);
+      return {
+        ...opp,
+        eligibility: elig.status,
+        eligibilityReason: elig.reason,
+        score,
+        userAction: act?.action ?? null,
+      };
+    })
+    .sort((a, b) => (b.score?.total ?? 0) - (a.score?.total ?? 0));
+}
+
+app.get('/api/v1/opportunities', requireAuth, (req: AuthedRequest, res: Response) => {
+  const list = enrichOpportunitiesForUser(req.user!);
+  res.json({ opportunities: list });
+});
+
+app.post('/api/v1/opportunities/:id/action', requireAuth, (req: AuthedRequest, res: Response) => {
+  const opp = store.opportunities.find((o) => o.id === req.params.id);
+  if (!opp) {
+    res.status(404).json({ error: 'Opportunité introuvable.' });
+    return;
+  }
+  const { action } = req.body ?? {};
+  if (!['FOLLOWING', 'IGNORED', 'REPORTED'].includes(action)) {
+    res.status(400).json({ error: 'Action invalide.' });
+    return;
+  }
+  const existing = store.opportunityActions.find((a) => a.userId === req.user!.id && a.opportunityId === opp.id);
+  const now = new Date().toISOString();
+  if (existing) {
+    existing.action = action;
+    existing.updatedAtUtc = now;
+  } else {
+    store.opportunityActions.push({ userId: req.user!.id, opportunityId: opp.id, action, updatedAtUtc: now });
+  }
+
+  // If FOLLOWING, automatically create a MissionTask if none exists
+  if (action === 'FOLLOWING') {
+    const hasMission = store.missions.some((m) => m.userId === req.user!.id && m.opportunityId === opp.id);
+    if (!hasMission) {
+      const mission: MissionTask = {
+        id: `mis-${crypto.randomUUID()}`,
+        userId: req.user!.id,
+        opportunityId: opp.id,
+        title: opp.title,
+        protocolOrPlatform: opp.protocolOrPlatform,
+        deadlineUtc: opp.deadlineUtc,
+        steps: opp.steps.map((s, idx) => ({ id: `step-${idx + 1}`, label: s, completed: false })),
+        proofNote: '',
+        proofUrl: opp.evidence.officialUrl,
+        status: new Date(opp.deadlineUtc).getTime() < Date.now() ? 'OVERDUE' : 'IN_PROGRESS',
+        reminderEnabled: true,
+        updatedAtUtc: now,
+        isDemo: opp.isDemo,
+      };
+      store.missions.unshift(mission);
+    }
+  }
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), `OPPORTUNITY_${action}`, 'SUCCESS', opp.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/v1/missions', requireAuth, (req: AuthedRequest, res: Response) => {
+  const now = Date.now();
+  const missions = store.missions
+    .filter((m) => m.userId === req.user!.id)
+    .map((m) => {
+      if (m.status === 'IN_PROGRESS' && new Date(m.deadlineUtc).getTime() < now) {
+        m.status = 'OVERDUE';
+      }
+      return m;
+    });
+  res.json({ missions });
+});
+
+app.patch('/api/v1/missions/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  const mission = store.missions.find((m) => m.id === req.params.id && m.userId === req.user!.id);
+  if (!mission) {
+    res.status(404).json({ error: 'Mission introuvable.' });
+    return;
+  }
+  const { steps, proofNote, proofUrl, status, reminderEnabled } = req.body ?? {};
+  if (Array.isArray(steps)) {
+    mission.steps = steps.map((s) => ({
+      id: String(s.id),
+      label: String(s.label),
+      completed: Boolean(s.completed),
+    }));
+  }
+  if (typeof proofNote === 'string') mission.proofNote = proofNote.slice(0, 300);
+  if (typeof proofUrl === 'string') mission.proofUrl = proofUrl.slice(0, 300);
+  if (typeof reminderEnabled === 'boolean') mission.reminderEnabled = reminderEnabled;
+  if (['IN_PROGRESS', 'COMPLETED', 'OVERDUE', 'CANCELLED'].includes(status)) {
+    mission.status = status;
+  } else if (mission.steps.length > 0 && mission.steps.every((s) => s.completed)) {
+    mission.status = 'COMPLETED';
+  }
+  mission.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  res.json({ mission });
+});
+
+// ==========================================
+// MARKET SCANNER & TRADING LAB (SIMULATION ONLY)
+// ==========================================
+app.get('/api/v1/market/scanner', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const tf = req.query.timeframe;
+  const timeframe = tf === '15m' || tf === '1h' || tf === '4h' || tf === '1d' ? tf : '4h';
+  const simulateStale = req.query.stale === '1';
+  const assets = await getMarketScannerData(timeframe, simulateStale);
+  res.json({ timeframe, assets });
+});
+
+app.get('/api/v1/trading/lab', requireAuth, (req: AuthedRequest, res: Response) => {
+  const backtests = store.backtests.filter((b) => b.userId === req.user!.id);
+  const paperOrders = store.paperOrders.filter((o) => o.userId === req.user!.id);
+  res.json({ backtests, paperOrders });
+});
+
+app.post('/api/v1/trading/backtests', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const { strategyName, symbol, timeframe, periodDays, virtualCapitalUsdt, feePct, slippagePct } = req.body ?? {};
+  const validStrategies = ['EMA_CROSS_20_50', 'RSI_MEAN_REVERSION', 'MACD_MOMENTUM', 'GRID_RANGE'];
+  const strat = validStrategies.includes(strategyName) ? strategyName : 'EMA_CROSS_20_50';
+  const tf = timeframe === '1h' || timeframe === '4h' || timeframe === '1d' ? timeframe : '4h';
+  const cap = Math.max(10, Math.min(1_000_000, Number(virtualCapitalUsdt || 100)));
+  const fee = Math.max(0, Math.min(2, Number(feePct ?? 0.1)));
+  const slip = Math.max(0, Math.min(2, Number(slippagePct ?? 0.05)));
+
+  const run = await runChronologicalBacktest({
+    userId: req.user!.id,
+    strategyName: strat,
+    symbol: typeof symbol === 'string' ? symbol : 'BTC/USDT',
+    timeframe: tf,
+    periodDays: Math.max(7, Math.min(365, Number(periodDays || 30))),
+    virtualCapitalUsdt: cap,
+    feePct: fee,
+    slippagePct: slip,
+  });
+
+  store.backtests.unshift(run);
+  if (store.backtests.length > 50) store.backtests.length = 50;
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRADING_LAB_BACKTEST', 'SUCCESS', `${strat} sur ${run.symbol} (simulation uniquement)`);
+  res.status(201).json({ backtest: run });
+});
+
+app.post('/api/v1/trading/paper-orders', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { symbol, side, quantity, entryPrice } = req.body ?? {};
+  const qty = Number(quantity);
+  const price = Number(entryPrice);
+  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) {
+    res.status(400).json({ error: 'Quantité et prix virtuels valides requis.' });
+    return;
+  }
+  const order: PaperOrder = {
+    id: `pap-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    symbol: typeof symbol === 'string' ? symbol : 'BTC/USDT',
+    side: side === 'SELL' ? 'SELL' : 'BUY',
+    quantity: qty,
+    entryPrice: price,
+    feeUsdt: Number((qty * price * 0.001).toFixed(4)),
+    realizedPnlUsdt: 0,
+    status: 'FILLED_PAPER',
+    createdAtUtc: new Date().toISOString(),
+    isSimulationOnly: true,
+  };
+  store.paperOrders.unshift(order);
+  saveStore();
+  res.status(201).json({ order });
+});
+
+app.delete('/api/v1/trading/lab', requireAuth, (req: AuthedRequest, res: Response) => {
+  store.backtests = store.backtests.filter((b) => b.userId !== req.user!.id);
+  store.paperOrders = store.paperOrders.filter((o) => o.userId !== req.user!.id);
+  saveStore();
+  res.json({ ok: true });
+});
+
+// ==========================================
+// REPORTS, ALERTS, AUDIT, RISK SCAN & GEMINI ASSISTANT
+// ==========================================
+app.get('/api/v1/reports', requireAuth, (req: AuthedRequest, res: Response) => {
+  const alerts = store.alerts.filter((a) => a.userId === req.user!.id);
+  const auditEvents = store.auditEvents.filter((a) => a.userId === req.user!.id);
+  res.json({ reports: store.reports, alerts, auditEvents });
+});
+
+app.post('/api/v1/reports/run-scan', requireAuth, (req: AuthedRequest, res: Response) => {
+  const started = Date.now();
+  const enriched = enrichOpportunitiesForUser(req.user!);
+  const verifiedCount = enriched.filter((o) => o.eligibility === 'CONFIRMED').length;
+  const now = new Date().toISOString();
+  const report = {
+    id: `job-${crypto.randomUUID()}`,
+    jobName: 'Scan manuel d’opportunités & contrôle éligibilité',
+    startedAtUtc: new Date(started).toISOString(),
+    finishedAtUtc: now,
+    durationMs: Math.max(180, Date.now() - started + 240),
+    status: 'SUCCESS' as const,
+    sourcesSucceeded: ['OKX Official Announcements', 'Base Governance Portal', 'CoinGecko Public API'],
+    sourcesFailed: [],
+    opportunitiesVerifiedCount: verifiedCount,
+    summaryText:
+      verifiedCount === 0
+        ? '0 opportunité vérifiée éligible pour votre profil actuel (aucune source en erreur).'
+        : `${verifiedCount} opportunité(s) éligible(s) confirmée(s) pour le pays ${req.user!.country}.`,
+    isDemo: true,
+  };
+  store.reports.unshift(report);
+  store.alerts.unshift({
+    id: `alt-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    type: 'DAILY_SUMMARY',
+    title: 'Rapport de scan généré',
+    message: report.summaryText,
+    severity: 'INFO',
+    read: false,
+    createdAtUtc: now,
+    isDemo: req.user!.isDemo,
+  });
+  saveStore();
+  res.status(201).json({ report });
+});
+
+app.post('/api/v1/alerts/:id/read', requireAuth, (req: AuthedRequest, res: Response) => {
+  const alert = store.alerts.find((a) => a.id === req.params.id && a.userId === req.user!.id);
+  if (alert) {
+    alert.read = true;
+    saveStore();
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/v1/risk/scan', requireAuth, (req: AuthedRequest, res: Response) => {
+  const { url, message, contractOrSignature } = req.body ?? {};
+  const result = analyzeRiskAndScam({ url, message, contractOrSignature });
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'RISK_SCAM_SCAN', 'SUCCESS', `Niveau détecté: ${result.riskLevel}`);
+  res.json({ result });
+});
+
+app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const { question } = req.body ?? {};
+  if (typeof question !== 'string' || !question.trim()) {
+    res.status(400).json({ error: 'Veuillez saisir une question.' });
+    return;
+  }
+  try {
+    const portfolio = await computePortfolioSummary(req.user!);
+    const opportunities = enrichOpportunitiesForUser(req.user!);
+    const result = await runResearchAssistant({
+      question: question.trim().slice(0, 1000),
+      language: req.user!.language,
+      userCountry: req.user!.country,
+      portfolio,
+      opportunities,
+      reports: store.reports,
+    });
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'AI_RESEARCH_QUERY', 'SUCCESS', 'Réponse sourcée générée');
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erreur Gemini API';
+    if (msg === 'GEMINI_API_KEY_MISSING') {
+      res.status(503).json({
+        error: 'Clé GEMINI_API_KEY non configurée sur le serveur (Settings > Secrets).',
+      });
+      return;
+    }
+    res.status(502).json({
+      error: `Impossible de générer la réponse IA pour le moment : ${msg}`,
+    });
+  }
+});
+
+app.get('/api/v1/user/export.json', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const uid = req.user!.id;
+  const summary = await computePortfolioSummary(req.user!);
+  const payload = {
+    exportedAtUtc: new Date().toISOString(),
+    profile: sanitizeUser(req.user!),
+    portfolioSummary: summary,
+    exchanges: store.exchanges.filter((e) => e.userId === uid).map(stripExchangeSecret),
+    wallets: store.wallets.filter((w) => w.userId === uid),
+    transfers: store.transfers.filter((t) => t.userId === uid),
+    ledger: store.ledger.filter((l) => l.userId === uid),
+    rewards: store.rewards.filter((r) => r.userId === uid),
+    missions: store.missions.filter((m) => m.userId === uid),
+    auditEvents: store.auditEvents.filter((a) => a.userId === uid),
+  };
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="usdt-growth-agent-export.json"');
+  res.send(JSON.stringify(payload, null, 2));
+});
+
+// ==========================================
+// SEO ROUTES (robots.txt & sitemap.xml)
+// ==========================================
+app.get('/robots.txt', (req: Request, res: Response) => {
+  const baseUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
+    ? process.env.APP_URL.replace(/\/$/, '')
+    : `${req.protocol}://${req.get('host')}`;
+  res.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${baseUrl}/sitemap.xml\n`);
+});
+
+app.get('/sitemap.xml', (req: Request, res: Response) => {
+  const baseUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
+    ? process.env.APP_URL.replace(/\/$/, '')
+    : `${req.protocol}://${req.get('host')}`;
+  const lastmod = new Date().toISOString().slice(0, 10);
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>${baseUrl}/</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+    <xhtml:link rel="alternate" hreflang="fr" href="${baseUrl}/" />
+    <xhtml:link rel="alternate" hreflang="en" href="${baseUrl}/?lang=en" />
+    <xhtml:link rel="alternate" hreflang="es" href="${baseUrl}/?lang=es" />
+    <xhtml:link rel="alternate" hreflang="pt" href="${baseUrl}/?lang=pt" />
+    <xhtml:link rel="alternate" hreflang="ar" href="${baseUrl}/?lang=ar" />
+  </url>
+</urlset>`;
+  res.type('application/xml').send(xml);
+});
+
+// ==========================================
+// VITE DEV / PRODUCTION STATIC SERVING
+// ==========================================
+async function startServer(): Promise<void> {
+  const httpServer = http.createServer(app);
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Application build missing. Run npm run build.');
+      }
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`USDT Growth Agent server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

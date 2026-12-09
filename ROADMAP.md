@@ -1,0 +1,239 @@
+# Roadmap — Growth Agent for USDT
+
+Feuille de route de l'état actuel (prototype fonctionnel sur stockage JSON local) à une
+mise en production sécurisée sur l'offre gratuite : GitHub + Neon + Upstash + Brevo +
+Cloudflare + Render.
+
+Chaque phase se termine par une **porte de sortie** : tant qu'elle n'est pas verte, on ne
+passe pas à la suivante. Les références `fichier:ligne` pointent vers le code à modifier.
+
+---
+
+## 0. Décisions d'architecture à trancher avant d'écrire du code
+
+Trois contraintes des offres gratuites dictent le reste du plan :
+
+| Contrainte constatée | Conséquence |
+| --- | --- |
+| Render Free a un **filesystem éphémère** et s'endort après 15 min sans trafic | `data/usdt_growth_store.json` est perdu à chaque redéploiement et à chaque réveil → **la persistance JSON doit disparaître**, ce n'est pas une option |
+| Render Free n'a **ni cron job ni background worker** (payant) | les scans planifiés passent par un **Cron Trigger Cloudflare** ou **Upstash QStash** qui appelle l'API |
+| Cloudflare Workers a un `node:fs` **éphémère, propre à chaque requête** | Workers ne peut pas héberger ce serveur tel quel : le stockage doit être Neon/Upstash de toute façon |
+
+### Répartition recommandée
+
+- **GitHub** : dépôt, branches protégées, CI, secrets, Dependabot.
+- **Render Free** : le service web `server.ts` (Express + WebSocket/long polling éventuel), 750 h/mois, 512 Mo.
+- **Cloudflare Workers** : sert le SPA `dist/` en statique (build Vite) sur ton domaine, cache edge, et un Worker « scheduler » avec Cron Trigger qui appelle les routes internes de Render.
+- **Neon Free** : Postgres (100 CU-hours/projet/mois, 1 Go, scale-to-zero à 5 min, pooler `-pooler`).
+- **Upstash Redis Free** : sessions, rate limiting distribué, verrous de scan, cache court (250 Mo, 500 K commandes/mois, 1 base).
+- **Brevo Free** : e-mails transactionnels — déjà branché en **API HTTPS** (`server/mailer.ts:199`), donc compatible Render Free qui bloque les ports SMTP 25/465/587.
+
+### Alternative à écarter pour l'instant
+
+Tout héberger sur Workers (Express y tourne désormais via `nodejs_compat` + `httpServerHandler`)
+demanderait de réécrire la couche de persistance, les sessions et le rate limiter, et de
+perdre l'usage de `node:net`/sockets. À garder comme option de coût si Render devient
+limitant, pas comme première cible.
+
+### Décisions à acter
+
+- [ ] Domaine cible (ex. `app.mondomaine.tld`) et sous-domaine API (`api.…`) ou reverse proxy
+- [ ] Un seul environnement de prod + un environnement de *preview* Neon (branche) pour les PR
+- [ ] Politique de conservation des données (durée de vie des audits, des secrets exchange, des sessions)
+- [ ] Choix du canal de planification : **Cron Cloudflare** (préféré, gratuit, pas de quota de messages) ou **QStash** (1 000 messages/jour, 10 schedules)
+
+---
+
+## Phase 1 — Remise en état de la base (bloquant)
+
+Rien ne se construit tant que `npm install` échoue.
+
+- [ ] Corriger le conflit de peer deps : retirer `esbuild: ^0.25.0` de `devDependencies` (`package.json`), il est déjà tiré par `vite`/`tsx`
+- [ ] Vérifier que `npm ci` passe sur une machine vierge (et sur Node 22 LTS, cible Render)
+- [ ] Valider `start` : `node server.ts` exige le *type stripping* de Node ≥ 23 ; sur Render, prévoir `tsx server.ts` ou une étape de build serveur
+- [ ] Compléter `.env.example` : `SESSION_SECRET`, `ENVELOPE_MASTER_KEY`, `PORT`, `NODE_ENV`, `DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`
+- [ ] Ajouter un script `test` et un `test:qa` dans `package.json`
+- [ ] Documenter `README.md` : prérequis, variables, `npm run dev`, `npm run lint`, `npm run build`, `node tests/qa_verify.mjs`
+- [ ] `git init`, premier commit, dépôt GitHub, `main` protégée (`.gitignore` couvre déjà `.env*`, `data/`, `dist/`, `node_modules/` — rien à ajouter)
+- [ ] CI GitHub Actions : `npm ci` → `npm run lint` → `npm run build` → upload artefact `dist`
+- [ ] Dependabot (npm + actions) et `npm audit` en CI
+
+**Porte de sortie** : `npm ci && npm run lint && npm run build` verts en local **et** en CI.
+
+---
+
+## Phase 2 — Persistance réelle (Neon + Upstash)
+
+- [ ] Créer le projet Neon, récupérer la chaîne **poolée** (`-pooler`), créer une branche `preview`
+- [ ] Concevoir le schéma : `users`, `sessions`, `exchange_connections`, `opportunities`, `scans`, `reports`, `audit_events`, `verification_codes`, `password_resets`
+- [ ] Écrire `server/db.ts` (client `pg` ou `@neondatabase/serverless`) avec pool unique et `statement_timeout`
+- [ ] Migrations versionnées (SQL appliqués par script ou outil type `node-pg-migrate`)
+- [ ] Réécrire `server/store.ts` : conserver l'interface publique, remplacer `saveStore()`/`readFileSync` par des requêtes SQL ; supprimer les 5 opportunités seedées en dur (`server/store.ts:83+`) au profit d'un seed de démo explicite
+- [ ] Corriger la charge d'écriture : `appendAuditEvent` déclenche aujourd'hui un `saveStore()` par événement → une `INSERT` par événement, sans réécriture globale
+- [ ] Sessions : remplacer la signature stateless par un identifiant opaque en Upstash (TTL = durée de session), ce qui permet révocation et déconnexion globale
+- [ ] Rate limiting : remplacer la `Map` mémoire (`server.ts:153`, perdue à chaque cold start) par un compteur Upstash avec fenêtre glissante, par IP **et** par compte
+- [ ] Passage de `storageDriver: 'LOCAL_JSON_PREVIEW'` à `'POSTGRES'` dans `getSecurityReadiness()` (`server.ts:131`)
+- [ ] Script de migration des données locales existantes vers Postgres (si tu as des comptes de test à garder)
+- [ ] `healthcheck` : vérifier DB + Redis et renvoyer 503 si l'un est indisponible
+
+**Porte de sortie** : redémarrer le serveur ne perd aucune donnée ; deux instances simultanées voient le même état.
+
+---
+
+## Phase 3 — Compléter le produit
+
+Fonctionnalités annoncées dans l'UI mais absentes du serveur.
+
+- [ ] **Alertes Telegram** : `POST /api/v1/settings/telegram` (stockage du chat_id chiffré), envoi via Bot API, `POST …/telegram/test`, journalisation des envois ; les champs existent déjà côté UI (`src/components/SettingsView.tsx:344-372`)
+- [ ] **Scans planifiés** : lire `scanFrequency`, exposer `POST /api/v1/internal/run-scheduled-scans` protégé par secret partagé, le déclencher par Cron Cloudflare ou QStash ; verrou Redis pour éviter les exécutions concurrentes
+- [ ] **Sync exchange réelle** : intégrer CCXT (lecture seule, `fetchBalance`/`fetchMyTrades`), chiffrer les clés (enveloppe existante), remplacer la mise à jour de `lastSyncAtUtc` seule ; timeouts, retry, circuit breaker
+- [ ] **Données de marché réelles** : remplacer les générateurs OHLCV synthétiques (`server/engines.ts:263`, `:316`) par un fournisseur historique (CoinGecko en cache Redis, ou Binance klines) avec cache et quotas
+- [ ] **Ingestion d'opportunités** : source réelle ou import CSV/admin au lieu du seed
+- [ ] **Rapports** : filtrer `GET /api/v1/reports` par `userId` (fuite inter-comptes) ; faire produire le rapport de `run-scan` par le moteur et non par un objet fabriqué
+- [ ] **Changement d'e-mail** : double confirmation (ancien + nouveau) avec code
+- [ ] **Désactivation MFA** : exiger le mot de passe actuel (aujourd'hui non redemandé)
+- [ ] Vérifier le modèle Gemini (`'gemini-4-hydrogen'`, `server/gemini.ts:88`) et prévoir un mode dégradé sans clé
+
+**Porte de sortie** : chaque écran de l'UI a un effet serveur réel, aucun bouton « décoratif ».
+
+---
+
+## Phase 4 — Haute sécurité (phase dédiée)
+
+### 4.1 Secrets et clés
+
+- [ ] **Fail-fast en production** : si `SESSION_SECRET` ou `ENVELOPE_MASTER_KEY` est absent et `NODE_ENV=production`, refuser de démarrer. Aujourd'hui `server/crypto.ts:4-5` génère des clés éphémères → sessions invalidées et secrets exchange indéchiffrables à chaque redémarrage
+- [ ] Clés de 32 octets minimum, générées hors ligne, stockées uniquement dans les variables Render (et `gh secret set` pour la CI)
+- [ ] Procédure de **rotation** documentée : double clé (courante + précédente) pour l'enveloppe, re-chiffrement progressif
+- [ ] `git-secrets`/`gitleaks` en pre-commit + *secret scanning* GitHub activé
+- [ ] Interdire `.env` en clair ; aucun secret dans les logs (`npm run lint` ne suffit pas : revue des `console.log`)
+
+### 4.2 Authentification et sessions
+
+- [ ] scrypt conservé (déjà en place, `server/crypto.ts:10`) mais paramètres revus (N=2^15, sortie 64 o) et comparaison à temps constant partout
+- [ ] Politique de mot de passe (longueur, liste de mots de passe compromis) et blocage progressif après échecs
+- [ ] Cookies/sessions : identifiant opaque, `HttpOnly`/`Secure`/`SameSite=Lax` si migration cookie, sinon Bearer mémoire assumé + TTL court
+- [ ] Révocation globale des sessions + bouton « déconnecter tous les appareils »
+- [ ] TOTP : fenêtre ±1 pas, codes de secours à usage unique, anti-rejeu Redis
+- [ ] Vérification d'e-mail obligatoire avant accès aux exchanges
+
+### 4.3 Autorisation
+
+- [ ] Audit systématique de chaque route : `requireAuth` + contrôle de propriété de la ressource (le cas `/reports` montre que le pattern n'est pas généralisé)
+- [ ] Test d'intégration « IDOR » : utilisateur A ne peut lire aucune ressource de B (script automatisé sur toutes les routes `/api/v1/*/:id`)
+
+### 4.4 En-têtes, CSRF, abus
+
+- [ ] Ajouter `helmet` : CSP stricte (`default-src 'self'`, `script-src 'self'`, pas d'`unsafe-eval`), `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy`
+- [ ] HSTS uniquement derrière `x-forwarded-proto` fiable (Render le fournit ; vérifier `isSecureRequest`)
+- [ ] CSRF : le couple `Bearer` + `X-Requested-With` est acceptable, le documenter ; sinon double-submit cookie
+- [ ] Quotas par compte : nombre de connexions exchange, de scans/jour, taille des payloads (`express.json({ limit: '1mb' })` déjà là → 100 Ko suffit)
+- [ ] Anti-énumération : réponses identiques sur `login`, `forgot-password`, `resend-verification`
+
+### 4.5 Données sensibles
+
+- [ ] Enveloppe de chiffrement des secrets exchange (AES-256-GCM, AAD = `userId` + `connectionId`) — vérifier que l'AAD est bien lié, sinon un ciphertext volé est rejouable sur un autre compte
+- [ ] Jamais de clé API exchange renvoyée au client, même masquée partiellement (4 derniers caractères max)
+- [ ] Rédaction des logs (masquer e-mails, tokens, secrets)
+- [ ] Sauvegardes : `pg_dump` quotidien vers un stockage objet (R2 free) via cron ; **test de restauration** obligatoire (Neon Free = 6 h de PITR seulement)
+- [ ] RGPD : politique de confidentialité, base légale, endpoint d'export et de suppression de compte (effacement en cascade), DPA Brevo/Neon/Render
+
+### 4.6 Chaîne logicielle
+
+- [ ] `npm audit` en CI, blocage sur `high`/`critical`
+- [ ] Lockfile commité, `npm ci` partout
+- [ ] Dependabot avec regroupement, revue des montées majeures
+- [ ] CodeQL (gratuit sur dépôt public) ou Semgrep en CI
+- [ ] Branche `main` protégée : PR obligatoire, 1 relecture, CI verte, pas de force-push
+- [ ] Revue de code sécurité finale + checklist OWASP ASVS niveau 2
+
+**Porte de sortie** : démarrage refusé sans secrets, test IDOR vert, CSP présente, audit deps propre, restauration de sauvegarde testée, checklist ASVS L2 remplie.
+
+---
+
+## Phase 5 — Intégrations externes
+
+- [ ] Brevo : domaine d'envoi vérifié (SPF, DKIM, DMARC), `EMAIL_FROM` sur le domaine, webhooks de bounce/spam
+- [ ] Gabarits d'e-mails (vérification, reset, alerte) avec version texte
+- [ ] Telegram : bot de prod, webhook ou polling, gestion des erreurs 429
+- [ ] Rate limiting sortant par fournisseur (Brevo ~300 e-mails/jour en free, Gemini, CoinGecko, CCXT) avec file d'attente et backoff
+
+**Porte de sortie** : e-mail réel reçu (pas en spam), alerte Telegram reçue, aucun dépassement de quota en test de 24 h.
+
+---
+
+## Phase 6 — Observabilité et exploitation
+
+- [ ] Logs structurés JSON (niveau, `requestId`, route, statut, latence, `userId` pseudonymisé)
+- [ ] Endpoint `GET /healthz` (process) et `GET /readyz` (Neon + Upstash)
+- [ ] Métriques minimales : latence p95, taux d'erreur, cold starts, échecs de scan
+- [ ] Suivi d'erreurs (Sentry free ou logs Render + alertes) et alerte sur 5xx
+- [ ] Moniteur uptime externe (Cloudflare/cron) sur `/healthz` — attention : un ping toutes les 14 min consomme ~720 h/mois sur les 750 h Render, à arbitrer avec l'acceptation du cold start (~1 min)
+- [ ] Runbook : incident DB, expiration de quota Render/Neon/Upstash, rotation de clé, restauration
+
+**Porte de sortie** : une panne simulée est diagnostiquée depuis les logs en < 10 min.
+
+---
+
+## Phase 7 — Préproduction et recette
+
+- [ ] Environnement *staging* : branche Neon dédiée + service Render secondaire (attention au partage des 750 h) ou déploiement de preview
+- [ ] `tests/qa_verify.mjs` exécuté contre staging dans la CI, avec serveur lancé et `dist/` présent
+- [ ] Tests d'intégration API : auth, MFA, scan, rapports, exports, erreurs 4xx/5xx
+- [ ] Tests de charge légers (k6/autocannon) : le rate limiter et le pool Neon tiennent-ils 50 utilisateurs simultanés ?
+- [ ] Tests d'accessibilité et de régression i18n (5 langues, dont RTL arabe)
+- [ ] Vérification PWA : manifest, service worker, offline
+- [ ] *Pen test* interne : OWASP Top 10, injection SQL, XSS stocké dans les opportunités/rapports, SSRF sur les URLs d'exchange, CSRF, fixation de session
+
+**Porte de sortie** : aucun défaut critique/haut ouvert, QA E2E verte sur staging.
+
+---
+
+## Phase 8 — Déploiement
+
+Ordre d'exécution :
+
+1. [ ] Neon : projet prod + branche `main`, schéma migré, `DATABASE_URL` poolée
+2. [ ] Upstash : base Redis, token REST, test de connexion depuis Render
+3. [ ] Brevo : domaine authentifié, clé API, `EMAIL_FROM`
+4. [ ] Render : `render.yaml` (ou service manuel) — `build: npm ci && npm run build`, `start: node server.ts` (ou `tsx`), `healthCheckPath: /healthz`, variables d'env complètes, `NODE_ENV=production`
+5. [ ] Cloudflare : Worker d'assets servant `dist/`, domaine + TLS, en-têtes de sécurité en périphérie, cache immutable sur `/assets/*`
+6. [ ] Cloudflare Cron Trigger : appel signé de `/api/v1/internal/run-scheduled-scans`
+7. [ ] DNS : `app.` → Worker, `api.` → Render (CNAME), ou proxy Worker `/api/*` → Render pour un domaine unique
+8. [ ] Vérifications post-déploiement : `/healthz`, inscription, vérification e-mail, MFA, scan, alerte Telegram, PWA, Lighthouse, `qa_verify.mjs` sur l'URL prod
+9. [ ] Bascule finale, gel des déploiements, tag `v1.0.0`
+
+**Porte de sortie** : parcours complet réalisé par deux comptes distincts sur l'URL publique, sans erreur console ni 5xx.
+
+---
+
+## Phase 9 — Après la mise en ligne
+
+- [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)
+- [ ] Alertes de quota à 70 %
+- [ ] Sauvegarde restaurée une fois par mois
+- [ ] Rotation des clés trimestrielle
+- [ ] Backlog V2 : tout-Workers, websockets temps réel, backtesting, exports fiscaux
+
+---
+
+## Risques à surveiller (offre gratuite)
+
+| Risque | Impact | Parade |
+| --- | --- | --- |
+| Render : 15 min d'inactivité → cold start ~1 min | première visite lente | accepter, ou ping 14 min (720 h/750 h) |
+| Render : 750 h partagées | suspension en fin de mois si plusieurs services | un seul service web, pas de staging permanent |
+| Neon : 5 min d'inactivité → scale-to-zero | +300 ms sur la 1re requête | pooler + requêtes groupées |
+| Neon : 100 CU-hours/mois | suspension si compute 24/7 à 0,25 CU (≈400 h) | usage sporadique, surveiller |
+| Upstash : 500 K commandes/mois | rate limiting cassé silencieusement | compteurs agrégés, pas un hit par requête |
+| Brevo : ~300 e-mails/jour | vérifications bloquées | file d'attente + renvoi différé |
+| Cloudflare Workers : `node:fs` éphémère | perte de données si l'on y déplace le serveur | garder Render pour l'API |
+| Aucun SLA sur les offres gratuites | indisponibilité | statut « beta », page de statut, plan de montée chiffré |
+
+## Ordre recommandé
+
+Phases 1 → 2 → 4.1/4.2 (sécurité minimale avant toute donnée réelle) → 3 (produit) →
+4.3–4.6 (durcissement) → 5 → 6 → 7 → 8 → 9.
+
+La sécurité n'est pas un lot final : les points 4.1 et 4.2 doivent être faits **avant**
+d'accepter le premier compte réel, les autres avant l'ouverture publique.

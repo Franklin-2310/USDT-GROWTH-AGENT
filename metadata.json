@@ -1,0 +1,6 @@
+{
+  "name": "USDT Growth Agent",
+  "description": "Plateforme personnelle d'intelligence des opportunités crypto, d'analyse de marché, de suivi du capital et de gestion assistée des transferts non dépositaires.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

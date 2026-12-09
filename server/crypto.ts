@@ -1,0 +1,151 @@
+import crypto from 'node:crypto';
+
+// Ephemeral in-memory fallback keys if env vars are not set (never written to disk or .env.example)
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ENVELOPE_KEY_MATERIAL = process.env.ENVELOPE_MASTER_KEY || crypto.randomBytes(32).toString('hex');
+const ENVELOPE_KEY = crypto.createHash('sha256').update(ENVELOPE_KEY_MATERIAL).digest();
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, expectedBuf);
+}
+
+export interface TokenPayload {
+  sub: string;
+  sid: string;
+  exp: number;
+}
+
+export function signSessionToken(userId: string, sessionId: string, ttlMs = 1000 * 60 * 60 * 24 * 7): string {
+  const payload: TokenPayload = {
+    sub: userId,
+    sid: sessionId,
+    exp: Date.now() + ttlMs,
+  };
+  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+export function verifySessionToken(token: string): TokenPayload | null {
+  try {
+    const [data, sig] = token.split('.');
+    if (!data || !sig) return null;
+    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as TokenPayload;
+    if (!parsed.sub || !parsed.sid || parsed.exp < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// Envelope encryption AES-256-GCM for exchange API secrets (never returned to client or logged)
+export function encryptSecretEnvelope(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENVELOPE_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    alg: 'AES-256-GCM',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ct: encrypted.toString('base64'),
+    rotatedAt: new Date().toISOString(),
+  });
+}
+
+// RFC 6238 TOTP helper
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function generateTotpSecret(): string {
+  const bytes = crypto.randomBytes(20);
+  let bits = '';
+  for (const byte of bytes) {
+    bits += byte.toString(2).padStart(8, '0');
+  }
+  let secret = '';
+  for (let i = 0; i + 5 <= bits.length; i += 5) {
+    secret += BASE32_ALPHABET[parseInt(bits.slice(i, i + 5), 2)];
+  }
+  return secret;
+}
+
+function base32ToBuffer(base32: string): Buffer {
+  const clean = base32.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = '';
+  for (const ch of clean) {
+    const val = BASE32_ALPHABET.indexOf(ch);
+    if (val >= 0) bits += val.toString(2).padStart(5, '0');
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  }
+  return Buffer.from(bytes);
+}
+
+export function generateTotpCode(secret: string, timeStepOffset = 0): string {
+  const key = base32ToBuffer(secret);
+  const step = Math.floor(Date.now() / 1000 / 30) + timeStepOffset;
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const hmac = crypto.createHmac('sha1', key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(code % 1_000_000).padStart(6, '0');
+}
+
+export function verifyTotpCode(secret: string, code: string): boolean {
+  const clean = code.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(clean)) return false;
+  for (const offset of [-1, 0, 1]) {
+    const expected = generateTotpCode(secret, offset);
+    if (crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(expected))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function maskEmail(email: string): string {
+  const [user, domain] = email.split('@');
+  if (!user || !domain) return '***';
+  const prefix = user.slice(0, Math.min(2, user.length));
+  return `${prefix}***@${domain}`;
+}
+
+export function maskKeyId(key: string): string {
+  if (key.length <= 8) return '****';
+  return `${key.slice(0, 4)}****${key.slice(-4)}`;
+}
+
+export function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+export function generateSixDigitCode(): string {
+  return String(crypto.randomInt(100_000, 1_000_000));
+}
+
+export function generateUrlToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
