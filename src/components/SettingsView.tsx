@@ -54,6 +54,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; currentTestCode: string } | null>(null);
   const [mfaCodeInput, setMfaCodeInput] = useState('');
+  const [mfaPasswordInput, setMfaPasswordInput] = useState('');
+  const [mfaBackupCodes, setMfaBackupCodes] = useState<string[]>([]);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
@@ -120,23 +122,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleEnableMfa = async () => {
     setFeedback(null);
     try {
-      const res = await apiFetch<{ user: UserProfile }>('/api/v1/auth/mfa/enable', {
+      const res = await apiFetch<{ user: UserProfile; backupCodes?: string[] }>('/api/v1/auth/mfa/enable', {
         method: 'POST',
         body: JSON.stringify({ code: mfaCodeInput }),
       });
       setMfaSetup(null);
       setMfaCodeInput('');
+      setMfaBackupCodes(Array.isArray(res.backupCodes) ? res.backupCodes : []);
       onUpdated(res.user);
-      setFeedback({ type: 'success', msg: 'MFA TOTP activée avec succès.' });
+      setFeedback({ type: 'success', msg: 'MFA TOTP activée. Conservez vos codes de secours.' });
     } catch (err) {
       setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Code TOTP invalide' });
     }
   };
 
   const handleDisableMfa = async () => {
-    const res = await apiFetch<{ user: UserProfile }>('/api/v1/auth/mfa/disable', { method: 'POST' });
-    onUpdated(res.user);
-    setFeedback({ type: 'success', msg: 'MFA TOTP désactivée.' });
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{ user: UserProfile }>('/api/v1/auth/mfa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ password: mfaPasswordInput }),
+      });
+      setMfaPasswordInput('');
+      setMfaBackupCodes([]);
+      onUpdated(res.user);
+      setFeedback({ type: 'success', msg: 'MFA TOTP désactivée.' });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Mot de passe requis.' });
+    }
   };
 
   const handleRevokeSession = async (id: string) => {
@@ -411,13 +424,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {user.mfaEnabled ? (
-            <button
-              type="button"
-              onClick={handleDisableMfa}
-              className="min-h-[44px] px-4 rounded-[10px] bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs font-medium text-red-800 dark:text-red-200"
-            >
-              Désactiver MFA TOTP
-            </button>
+            <div className="space-y-2">
+              <input
+                type="password"
+                value={mfaPasswordInput}
+                onChange={(e) => setMfaPasswordInput(e.target.value)}
+                placeholder="Mot de passe pour désactiver"
+                autoComplete="current-password"
+                className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)]"
+              />
+              <button
+                type="button"
+                onClick={handleDisableMfa}
+                disabled={mfaPasswordInput.length === 0}
+                className="min-h-[44px] px-4 rounded-[10px] bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs font-medium text-red-800 dark:text-red-200 disabled:opacity-60"
+              >
+                Désactiver MFA TOTP
+              </button>
+            </div>
           ) : mfaSetup ? (
             <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3 text-xs">
               <p className="text-[var(--text-secondary)]">
@@ -452,6 +476,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               Configurer MFA TOTP
             </button>
+          )}
+
+          {mfaBackupCodes.length > 0 && (
+            <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] space-y-2 text-xs">
+              <p className="font-semibold text-[var(--text-primary)]">Codes de secours — affichés une seule fois</p>
+              <div className="grid grid-cols-2 gap-1 font-mono text-[var(--text-secondary)]">
+                {mfaBackupCodes.map((code) => (
+                  <span key={code}>{code}</span>
+                ))}
+              </div>
+              <p className="text-[var(--text-muted)]">
+                Chaque code remplace un code TOTP une fois, si vous perdez l’application d’authentification.
+              </p>
+            </div>
           )}
         </div>
 

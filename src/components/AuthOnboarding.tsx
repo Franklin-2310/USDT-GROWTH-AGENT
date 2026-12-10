@@ -44,6 +44,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [totpCode, setTotpCode] = useState('');
+  const [useBackupCode, setUseBackupCode] = useState(false);
   const [mfaPrompt, setMfaPrompt] = useState(false);
   const [resetCode, setResetCode] = useState('');
   const [resetToken, setResetToken] = useState(initialResetToken || '');
@@ -113,7 +114,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
           email,
           password,
           displayName: mode === 'REGISTER' ? displayName : undefined,
-          totpCode: mfaPrompt ? totpCode : undefined,
+          totpCode: mfaPrompt && !useBackupCode ? totpCode : undefined,
+          backupCode: mfaPrompt && useBackupCode ? totpCode : undefined,
           language,
         }),
       });
@@ -410,19 +412,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
             {mfaPrompt && mode === 'LOGIN' && (
               <div>
                 <label htmlFor="auth-totp" className="block text-xs font-medium text-[var(--status-pending)] mb-1.5">
-                  {t.mfaLabel}
+                  {useBackupCode ? 'Code de secours' : t.mfaLabel}
                 </label>
                 <input
                   id="auth-totp"
                   type="text"
-                  inputMode="numeric"
-                  maxLength={6}
+                  inputMode={useBackupCode ? 'text' : 'numeric'}
+                  maxLength={useBackupCode ? 9 : 6}
                   required
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value)}
-                  placeholder="123456"
+                  placeholder={useBackupCode ? 'AAAA-BBBB' : '123456'}
                   className="w-full min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-amber-500 font-mono text-sm text-[var(--text-primary)]"
                 />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseBackupCode((prev) => !prev);
+                    setTotpCode('');
+                  }}
+                  className="mt-1.5 text-xs text-[var(--accent-secondary)] underline"
+                >
+                  {useBackupCode ? 'Utiliser un code TOTP' : 'Utiliser un code de secours'}
+                </button>
               </div>
             )}
 
