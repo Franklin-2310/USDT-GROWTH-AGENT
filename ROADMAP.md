@@ -120,8 +120,13 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ### 4.1 Secrets et clés
 
-- [ ] **Fail-fast en production** : si `SESSION_SECRET` ou `ENVELOPE_MASTER_KEY` est absent et `NODE_ENV=production`, refuser de démarrer. Aujourd'hui `server/crypto.ts:4-5` génère des clés éphémères → sessions invalidées et secrets exchange indéchiffrables à chaque redémarrage
-- [ ] Clés de 32 octets minimum, générées hors ligne, stockées uniquement dans les variables Render (et `gh secret set` pour la CI)
+- [x] **Fail-fast en production** : `assertProductionSecrets()` (`server/crypto.ts`) refuse le
+      démarrage (code retour 1) si un secret est absent, fait moins de 32 octets, vaut une
+      valeur d'exemple ou est identique à l'autre clé. En développement, clés éphémères
+      générées + avertissement explicite au démarrage (`warnIfEphemeralSecrets()`)
+- [x] Clés de 32 octets minimum (64 caractères hexadécimaux générés), valeurs distinctes
+- [ ] Stockage des clés hors du dépôt : variables Render et `gh secret set` pour la CI
+      (à faire en phase 8 : les secrets locaux sont dans `.env`, non commité)
 - [ ] Procédure de **rotation** documentée : double clé (courante + précédente) pour l'enveloppe, re-chiffrement progressif
 - [ ] `git-secrets`/`gitleaks` en pre-commit + *secret scanning* GitHub activé
 - [ ] Interdire `.env` en clair ; aucun secret dans les logs (`npm run lint` ne suffit pas : revue des `console.log`)

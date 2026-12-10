@@ -14,15 +14,24 @@ import {
   type StoredExchange,
   type StoredUser,
 } from './server/store.ts';
-import { databaseConfigured, pingDatabase } from './server/db.ts';
-import { checkRateLimit, pingRedis, rateLimitDriver, redisConfigured } from './server/redis.ts';
+import { databaseConfigured, getLastDatabaseError, pingDatabase } from './server/db.ts';
 import {
+  checkRateLimit,
+  getLastRedisError,
+  pingRedis,
+  rateLimitDriver,
+  redisConfigured,
+} from './server/redis.ts';
+import {
+  assertProductionSecrets,
+  auditSecrets,
   encryptSecretEnvelope,
   generateSixDigitCode,
   generateTotpCode,
   generateTotpSecret,
   generateUrlToken,
   hashPassword,
+  warnIfEphemeralSecrets,
   maskEmail,
   maskKeyId,
   sha256Hex,
@@ -133,9 +142,10 @@ function timingSafeHexEqual(hexA: string, hexB: string): boolean {
 }
 
 function getSecurityReadiness() {
+  const secrets = auditSecrets();
   return {
-    persistentSessionSecret: Boolean(process.env.SESSION_SECRET),
-    persistentEnvelopeKey: Boolean(process.env.ENVELOPE_MASTER_KEY),
+    persistentSessionSecret: secrets.find((s) => s.name === 'SESSION_SECRET')?.ok ?? false,
+    persistentEnvelopeKey: secrets.find((s) => s.name === 'ENVELOPE_MASTER_KEY')?.ok ?? false,
     mailProvider: getMailProviderName(),
     mailConfigured: isMailProviderConfigured(),
     storageDriver: storageDriver(),
@@ -285,7 +295,9 @@ app.get('/readyz', async (_req: Request, res: Response) => {
   res.status(ready ? 200 : 503).json({
     ready,
     database: databaseConfigured() ? (databaseOk ? 'up' : 'down') : 'not_configured',
+    databaseError: databaseOk ? undefined : getLastDatabaseError() ?? undefined,
     rateLimit: redisConfigured() ? (redisOk ? 'upstash' : 'degraded') : 'memory',
+    rateLimitError: redisOk ? undefined : getLastRedisError() ?? undefined,
   });
 });
 
@@ -2204,6 +2216,15 @@ app.get('/sitemap.xml', (req: Request, res: Response) => {
 // VITE DEV / PRODUCTION STATIC SERVING
 // ==========================================
 async function startServer(): Promise<void> {
+  // Fail-fast : en production, aucun démarrage sans secrets persistants.
+  try {
+    assertProductionSecrets();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+  warnIfEphemeralSecrets();
+
   const httpServer = http.createServer(app);
 
   // Chargement de l'état persistant avant d'accepter la moindre requête.

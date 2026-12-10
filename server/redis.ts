@@ -45,7 +45,10 @@ export function getLastRedisError(): string | null {
   return lastUpstashError;
 }
 
-async function pipeline(commands: unknown[][]): Promise<Array<{ result: unknown; error?: string }>> {
+async function pipeline(
+  commands: unknown[][],
+  timeoutMs = 2_000
+): Promise<Array<{ result: unknown; error?: string }>> {
   const base = restUrl();
   const token = restToken();
   if (!base || !token) throw new Error('Upstash non configuré');
@@ -57,7 +60,7 @@ async function pipeline(commands: unknown[][]): Promise<Array<{ result: unknown;
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(commands),
-    signal: AbortSignal.timeout(2_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!response.ok) {
@@ -73,7 +76,9 @@ async function pipeline(commands: unknown[][]): Promise<Array<{ result: unknown;
 export async function pingRedis(): Promise<boolean> {
   if (!redisConfigured()) return false;
   try {
-    const [pong] = await pipeline([['PING']]);
+    // Délai plus large que pour le rate limiting : au démarrage à froid,
+    // la première requête sortante peut dépasser 2 s et provoquer un faux 503.
+    const [pong] = await pipeline([['PING']], 5_000);
     lastUpstashError = null;
     return String(pong?.result ?? '').toUpperCase() === 'PONG';
   } catch (error) {

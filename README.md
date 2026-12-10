@@ -33,8 +33,8 @@ Renseigner ensuite `.env` :
 
 | Variable | Requis | Rôle |
 | --- | --- | --- |
-| `SESSION_SECRET` | oui en prod | signature des sessions ; sinon clé éphémère |
-| `ENVELOPE_MASTER_KEY` | oui en prod | chiffrement des clés API exchange |
+| `SESSION_SECRET` | oui en prod | signature des sessions ; démarrage refusé si absent |
+| `ENVELOPE_MASTER_KEY` | oui en prod | chiffrement des clés API exchange ; doit différer de `SESSION_SECRET` |
 | `GEMINI_API_KEY` | selon usage | appels Gemini |
 | `RESEND_API_KEY` ou `BREVO_API_KEY` | pour l'e-mail | vérification d'adresse, reset |
 | `EMAIL_FROM` | pour l'e-mail | expéditeur affiché |
@@ -44,11 +44,17 @@ Renseigner ensuite `.env` :
 | `DATABASE_POOL_MAX` | non | défaut `5` |
 | `PORT` | non | défaut `3000` |
 
-Génération d'un secret :
+Génération d'un secret (une valeur différente par variable) :
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
+
+Avec `NODE_ENV=production`, le serveur **refuse de démarrer** si `SESSION_SECRET` ou
+`ENVELOPE_MASTER_KEY` est absent, fait moins de 32 octets, vaut une valeur d'exemple,
+ou est identique à l'autre clé. Le message d'erreur liste les variables fautives.
+En développement, des clés éphémères sont générées et un avertissement explicite
+rappelé au démarrage.
 
 ## Commandes
 

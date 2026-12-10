@@ -1,9 +1,102 @@
 import crypto from 'node:crypto';
 
-// Ephemeral in-memory fallback keys if env vars are not set (never written to disk or .env.example)
+// Longueur minimale exigée pour un secret : 32 octets (256 bits).
+export const MIN_SECRET_BYTES = 32;
+
+// Repli éphémère : jamais utilisé en production (voir assertProductionSecrets).
+// Une clé éphémère invalide les sessions et rend indéchiffrables les secrets
+// exchange déjà stockés dès le prochain redémarrage.
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const ENVELOPE_KEY_MATERIAL = process.env.ENVELOPE_MASTER_KEY || crypto.randomBytes(32).toString('hex');
 const ENVELOPE_KEY = crypto.createHash('sha256').update(ENVELOPE_KEY_MATERIAL).digest();
+
+export interface SecretCheck {
+  name: 'SESSION_SECRET' | 'ENVELOPE_MASTER_KEY';
+  ok: boolean;
+  reason?: string;
+}
+
+const PLACEHOLDER_SECRETS = new Set([
+  'changeme',
+  'change-me',
+  'change_me',
+  'secret',
+  'password',
+  'motdepasse',
+  'votre_secret',
+  'your_secret',
+  'xxx',
+  'todo',
+]);
+
+function inspectSecret(name: SecretCheck['name'], raw: string | undefined): SecretCheck {
+  const value = raw?.trim() ?? '';
+  if (value.length === 0) {
+    return { name, ok: false, reason: 'absent' };
+  }
+  if (PLACEHOLDER_SECRETS.has(value.toLowerCase())) {
+    return { name, ok: false, reason: 'valeur d’exemple, à remplacer' };
+  }
+  const bytes = Buffer.byteLength(value, 'utf8');
+  if (bytes < MIN_SECRET_BYTES) {
+    return { name, ok: false, reason: `${bytes} octets fournis, ${MIN_SECRET_BYTES} minimum` };
+  }
+  return { name, ok: true };
+}
+
+/** État des secrets, exposé par la sonde de disponibilité. */
+export function auditSecrets(): SecretCheck[] {
+  return [
+    inspectSecret('SESSION_SECRET', process.env.SESSION_SECRET),
+    inspectSecret('ENVELOPE_MASTER_KEY', process.env.ENVELOPE_MASTER_KEY),
+  ];
+}
+
+export function isProduction(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+/**
+ * Fail-fast : en production, refuser de démarrer sans secrets valides.
+ * Le message liste précisément ce qui manque et comment le générer.
+ */
+export function assertProductionSecrets(): void {
+  if (!isProduction()) return;
+
+  const problems = auditSecrets().filter((check) => !check.ok);
+
+  const sessionSecret = process.env.SESSION_SECRET?.trim();
+  const envelopeKey = process.env.ENVELOPE_MASTER_KEY?.trim();
+  if (sessionSecret && envelopeKey && sessionSecret === envelopeKey) {
+    problems.push({
+      name: 'ENVELOPE_MASTER_KEY',
+      ok: false,
+      reason: 'identique à SESSION_SECRET : une clé distincte par usage',
+    });
+  }
+
+  if (problems.length === 0) return;
+
+  const lines = [
+    'Démarrage refusé : secrets de production absents ou invalides.',
+    ...problems.map((problem) => `  - ${problem.name} : ${problem.reason}`),
+    '',
+    'Générer un secret (une valeur différente par variable) :',
+    `  node -e "console.log(require('crypto').randomBytes(${MIN_SECRET_BYTES}).toString('hex'))"`,
+    'Puis le définir dans Render (Environment) ou dans .env en local.',
+  ];
+  throw new Error(lines.join('\n'));
+}
+
+/** En développement, signaler que les clés sont régénérées à chaque démarrage. */
+export function warnIfEphemeralSecrets(): void {
+  const ephemeral = auditSecrets().filter((check) => !check.ok).map((check) => check.name);
+  if (ephemeral.length === 0) return;
+  console.warn(
+    `[secrets] ${ephemeral.join(', ')} absent(s) ou invalide(s) : clés éphémères en mémoire. ` +
+      'Les sessions seront invalidées et les clés exchange illisibles au redémarrage.'
+  );
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
