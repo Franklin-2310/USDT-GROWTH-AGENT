@@ -64,6 +64,7 @@ rappelé au démarrage.
 | `npm run build` | build du SPA dans `dist/`, avec assets PWA et copie de `src/assets` |
 | `npm start` | serveur Express en mode production (sert `dist/`) |
 | `npm run lint` | `tsc --noEmit` |
+| `npm run test:idor` | contrôle des accès horizontaux entre deux comptes — **exige un serveur lancé** |
 | `npm run test:qa` | audit E2E / SEO / WCAG — **exige `dist/` et un serveur déjà lancé** |
 
 ```bash
@@ -99,7 +100,21 @@ jeton, et `tokenHash` n'est jamais renvoyé par l'API.
 
 **Mot de passe** — 10 caractères minimum, refus des mots de passe courants et des mots de
 passe contenant l'adresse e-mail (`server/authPolicy.ts`). La règle s'applique à
-l'inscription, au changement et à la réinitialisation.
+l'inscription, au changement et à la réinitialisation. Hachage scrypt N=2¹⁵, r=8, p=1,
+64 octets, avec un format versionné (`scrypt$N$r$p$salt$hash`) : les paramètres peuvent
+évoluer sans invalider les comptes existants, et l'ancien format reste accepté.
+
+**Second facteur** — TOTP avec fenêtre ±1 pas, anti-rejeu partagé via Upstash (un code
+ne peut pas resservir, même sur une autre instance) et 10 codes de secours à usage
+unique affichés une seule fois. Désactiver la MFA exige le mot de passe.
+
+**Vérification d'e-mail** — connecter, tester, synchroniser ou supprimer un exchange
+exige une adresse confirmée (`code: EMAIL_NOT_VERIFIED`). La liste des exchanges reste
+lisible.
+
+**Révocation** — `POST /auth/sessions/revoke-all` ferme toutes les autres sessions et
+conserve la session courante ; un bouton « Déconnecter tous les autres appareils » est
+présent dans les réglages.
 
 **Verrouillage progressif** — 5 échecs consécutifs sur un compte bloquent la connexion
 15 minutes, compteur stocké dans Upstash sous l'empreinte de l'e-mail (pas d'adresse en

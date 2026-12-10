@@ -28,6 +28,8 @@ import type {
 export interface StoredUser extends UserProfile {
   passwordHash: string;
   mfaSecret: string | null;
+  /** Empreintes SHA-256 des codes de secours TOTP, à usage unique. */
+  mfaBackupCodes?: string[];
 }
 
 export interface StoredSession extends SessionInfo {

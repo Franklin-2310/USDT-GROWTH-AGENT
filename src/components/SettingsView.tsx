@@ -144,6 +144,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     await loadSessions();
   };
 
+  const handleRevokeAllSessions = async () => {
+    try {
+      const res = await apiFetch<{ revoked: number }>('/api/v1/auth/sessions/revoke-all', { method: 'POST' });
+      setFeedback({
+        type: 'success',
+        msg: res.revoked > 0 ? `${res.revoked} autre(s) session(s) révoquée(s).` : 'Aucune autre session active.',
+      });
+      await loadSessions();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Révocation impossible.' });
+    }
+  };
+
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
@@ -468,6 +481,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             ))}
           </div>
+          {sessions.length > 1 && (
+            <button
+              type="button"
+              onClick={handleRevokeAllSessions}
+              className="w-full min-h-[40px] mt-1 rounded-lg border border-red-300 text-red-700 dark:text-red-300 text-xs font-semibold"
+            >
+              Déconnecter tous les autres appareils
+            </button>
+          )}
         </div>
       </div>
 

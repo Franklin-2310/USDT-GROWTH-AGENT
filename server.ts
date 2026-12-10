@@ -20,6 +20,7 @@ import {
   AUTH_FAILURE_THRESHOLD,
   checkRateLimit,
   clearAuthFailures,
+  consumeTotpStep,
   getLastRedisError,
   getLockout,
   pingRedis,
@@ -36,8 +37,12 @@ import {
   generateTotpCode,
   generateTotpSecret,
   generateUrlToken,
+  generateBackupCodes,
+  hashBackupCode,
   hashPassword,
   hashSessionToken,
+  isBackupCodeFormat,
+  matchTotpStep,
   sessionExpiryFromNow,
   warnIfEphemeralSecrets,
   maskEmail,
@@ -232,6 +237,26 @@ function publicSessionView(session: StoredSession, currentSessionId?: string) {
     expiresAtUtc: session.expiresAtUtc,
     isCurrent: session.id === currentSessionId,
   };
+}
+
+/**
+ * Exige une adresse e-mail confirmée. Branché sur les routes qui manipulent
+ * des identifiants exchange : une adresse non vérifiée ne peut pas en
+ * enregistrer ni en piloter.
+ */
+function requireVerifiedEmail(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentification requise.' });
+    return;
+  }
+  if (!req.user.emailVerified) {
+    res.status(403).json({
+      error: 'Confirmez votre adresse e-mail avant de connecter ou piloter un exchange.',
+      code: 'EMAIL_NOT_VERIFIED',
+    });
+    return;
+  }
+  next();
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -472,10 +497,39 @@ app.post('/api/v1/auth/login', rateLimitAuth, async (req: Request, res: Response
     return;
   }
   if (user.mfaEnabled && user.mfaSecret) {
-    if (typeof totpCode !== 'string' || !verifyTotpCode(user.mfaSecret, totpCode)) {
+    const submittedBackupCode = typeof req.body?.backupCode === 'string' ? req.body.backupCode.trim() : '';
+    let mfaOk = false;
+
+    if (submittedBackupCode && isBackupCodeFormat(submittedBackupCode)) {
+      const hashes = user.mfaBackupCodes ?? [];
+      const candidate = hashBackupCode(submittedBackupCode);
+      if (hashes.includes(candidate)) {
+        mfaOk = true;
+        // Usage unique : le code est consommé immédiatement.
+        user.mfaBackupCodes = hashes.filter((h) => h !== candidate);
+        appendAuditEvent(
+          user.id,
+          maskEmail(user.email),
+          'MFA_BACKUP_CODE_USED',
+          'SUCCESS',
+          `Code de secours consommé · ${user.mfaBackupCodes.length} restant(s)`
+        );
+      }
+    } else if (typeof totpCode === 'string') {
+      const step = matchTotpStep(user.mfaSecret, totpCode);
+      if (step !== null) {
+        // Anti-rejeu partagé entre instances : un pas de temps ne sert qu'une fois.
+        mfaOk = await consumeTotpStep(user.id, step);
+        if (!mfaOk) {
+          appendAuditEvent(user.id, maskEmail(user.email), 'MFA_REPLAY_BLOCKED', 'REJECTED', 'Code TOTP déjà utilisé');
+        }
+      }
+    }
+
+    if (!mfaOk) {
       const state = await recordAuthFailure(lockoutKey);
       res.setHeader('Retry-After', String(state.retryAfterSec));
-      res.status(403).json({ error: 'Code MFA TOTP requis ou invalide.', mfaRequired: true });
+      res.status(403).json({ error: 'Code MFA requis ou invalide.', mfaRequired: true });
       return;
     }
   }
@@ -1062,6 +1116,21 @@ app.get('/api/v1/auth/sessions', requireAuth, (req: AuthedRequest, res: Response
   res.json({ sessions });
 });
 
+app.post('/api/v1/auth/sessions/revoke-all', requireAuth, (req: AuthedRequest, res: Response) => {
+  const before = store.sessions.filter((s) => s.userId === req.user!.id).length;
+  store.sessions = store.sessions.filter((s) => s.userId !== req.user!.id || s.id === req.sessionId);
+  saveStore();
+  const revoked = Math.max(0, before - 1);
+  appendAuditEvent(
+    req.user!.id,
+    maskEmail(req.user!.email),
+    'SESSION_REVOKE_ALL',
+    'SUCCESS',
+    `${revoked} session(s) révoquée(s), session courante conservée`
+  );
+  res.json({ ok: true, revoked });
+});
+
 app.delete('/api/v1/auth/sessions/:id', requireAuth, (req: AuthedRequest, res: Response) => {
   const targetId = req.params.id;
   store.sessions = store.sessions.filter((s) => !(s.userId === req.user!.id && s.id === targetId));
@@ -1085,16 +1154,42 @@ app.post('/api/v1/auth/mfa/enable', requireAuth, (req: AuthedRequest, res: Respo
     res.status(400).json({ error: 'Code TOTP invalide.' });
     return;
   }
+  const backupCodes = generateBackupCodes();
   req.user!.mfaEnabled = true;
+  req.user!.mfaBackupCodes = backupCodes.map(hashBackupCode);
   req.user!.updatedAtUtc = new Date().toISOString();
   saveStore();
-  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'MFA_ENABLED', 'SUCCESS', 'MFA TOTP activée');
-  res.json({ user: sanitizeUser(req.user!) });
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'MFA_ENABLED', 'SUCCESS', 'MFA TOTP activée · codes de secours générés');
+  // Les codes en clair ne sont affichés qu'une fois, seules les empreintes sont stockées.
+  res.json({ user: sanitizeUser(req.user!), backupCodes });
+});
+
+app.post('/api/v1/auth/mfa/backup-codes', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (!user.mfaEnabled) {
+    res.status(400).json({ error: 'Activez la MFA avant de générer des codes de secours.' });
+    return;
+  }
+  const backupCodes = generateBackupCodes();
+  user.mfaBackupCodes = backupCodes.map(hashBackupCode);
+  user.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'MFA_BACKUP_CODES_REGENERATED', 'SUCCESS', `${backupCodes.length} codes régénérés`);
+  res.json({ backupCodes });
 });
 
 app.post('/api/v1/auth/mfa/disable', requireAuth, (req: AuthedRequest, res: Response) => {
+  // Une session volée ne doit pas pouvoir retirer le second facteur sans le mot de passe.
+  if (!req.user!.isDemo) {
+    const password = req.body?.password;
+    if (typeof password !== 'string' || !verifyPassword(password, req.user!.passwordHash)) {
+      res.status(403).json({ error: 'Mot de passe requis pour désactiver la MFA.' });
+      return;
+    }
+  }
   req.user!.mfaEnabled = false;
   req.user!.mfaSecret = null;
+  req.user!.mfaBackupCodes = [];
   req.user!.updatedAtUtc = new Date().toISOString();
   saveStore();
   appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'MFA_DISABLED', 'SUCCESS', 'MFA désactivée');
@@ -1382,7 +1477,7 @@ app.get('/api/v1/exchanges', requireAuth, (req: AuthedRequest, res: Response) =>
   res.json({ exchanges: list });
 });
 
-app.post('/api/v1/exchanges/:provider/connect', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
   const providerId = req.params.provider as ExchangeProviderId;
   const providerMeta = EXCHANGE_PROVIDERS.find((p) => p.id === providerId);
   if (!providerMeta) {
@@ -1481,7 +1576,7 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, (req: AuthedRequest
   res.status(201).json({ exchange: stripExchangeSecret(created) });
 });
 
-app.post('/api/v1/exchanges/:id/test', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/exchanges/:id/test', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
   const ex = store.exchanges.find((e) => e.id === req.params.id && e.userId === req.user!.id);
   if (!ex) {
     res.status(404).json({ error: 'Connexion exchange introuvable.' });
@@ -1510,7 +1605,7 @@ app.post('/api/v1/exchanges/:id/test', requireAuth, (req: AuthedRequest, res: Re
   });
 });
 
-app.post('/api/v1/exchanges/:id/sync', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/exchanges/:id/sync', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
   const ex = store.exchanges.find((e) => e.id === req.params.id && e.userId === req.user!.id);
   if (!ex) {
     res.status(404).json({ error: 'Connexion exchange introuvable.' });
@@ -1530,7 +1625,7 @@ app.post('/api/v1/exchanges/:id/sync', requireAuth, (req: AuthedRequest, res: Re
   res.json({ exchange: stripExchangeSecret(ex) });
 });
 
-app.delete('/api/v1/exchanges/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+app.delete('/api/v1/exchanges/:id', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
   const idx = store.exchanges.findIndex((e) => e.id === req.params.id && e.userId === req.user!.id);
   if (idx === -1) {
     res.status(404).json({ error: 'Connexion exchange introuvable.' });
@@ -2068,7 +2163,12 @@ app.post('/api/v1/trading/backtests', requireAuth, async (req: AuthedRequest, re
   });
 
   store.backtests.unshift(run);
-  if (store.backtests.length > 50) store.backtests.length = 50;
+  // Purge par utilisateur : le plafond ne doit jamais supprimer les essais d'un autre compte.
+  const userBacktests = store.backtests.filter((b) => b.userId === req.user!.id);
+  if (userBacktests.length > 50) {
+    const excess = new Set(userBacktests.slice(50).map((b) => b.id));
+    store.backtests = store.backtests.filter((b) => !excess.has(b.id));
+  }
   saveStore();
   appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRADING_LAB_BACKTEST', 'SUCCESS', `${strat} sur ${run.symbol} (simulation uniquement)`);
   res.status(201).json({ backtest: run });

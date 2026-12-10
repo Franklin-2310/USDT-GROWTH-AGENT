@@ -98,18 +98,57 @@ export function warnIfEphemeralSecrets(): void {
   );
 }
 
+/**
+ * Paramètres scrypt pour les nouveaux hachages : N = 2^15 (≈ 32 Mo par calcul),
+ * r = 8, p = 1, sortie 64 octets. Le format est versionné pour pouvoir changer
+ * ces valeurs sans invalider les hachages existants.
+ */
+const SCRYPT_N = 32768;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 64;
+const SCRYPT_MAXMEM = 128 * 1024 * 1024;
+
+function deriveScrypt(password: string, salt: string, keylen: number, n: number, r: number, p: number): Buffer {
+  // maxmem doit couvrir 128 * N * r octets, sinon OpenSSL refuse le calcul.
+  const maxmem = Math.max(SCRYPT_MAXMEM, 128 * n * r * 2);
+  return crypto.scryptSync(password, salt, keylen, { N: n, r, p, maxmem });
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = deriveScrypt(password, salt, SCRYPT_KEYLEN, SCRYPT_N, SCRYPT_R, SCRYPT_P).toString('hex');
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt}$${derived}`;
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, expectedHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
+  if (typeof storedHash !== 'string' || storedHash.length === 0) return false;
+
+  // Format versionné courant : scrypt$N$r$p$salt$hash
+  if (storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 6) return false;
+    const [, nRaw, rRaw, pRaw, salt, expectedHex] = parts;
+    const n = Number(nRaw);
+    const r = Number(rRaw);
+    const p = Number(pRaw);
+    // Bornes de sûreté : un hachage corrompu ne doit pas faire exploser la mémoire.
+    if (!Number.isInteger(n) || n < 16384 || n > 262144) return false;
+    if (!Number.isInteger(r) || r < 1 || r > 32) return false;
+    if (!Number.isInteger(p) || p < 1 || p > 16) return false;
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (expectedBuf.length === 0) return false;
+    const derived = deriveScrypt(password, salt, expectedBuf.length, n, r, p);
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  }
+
+  // Ancien format « salt:hash » (N = 2^14), conservé pour ne pas casser un compte existant.
+  const legacy = storedHash.split(':');
+  if (legacy.length !== 2) return false;
+  const [salt, expectedHex] = legacy;
   const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (expectedBuf.length === 0) return false;
+  const derived = deriveScrypt(password, salt, expectedBuf.length, 16384, 8, 1);
   if (derived.length !== expectedBuf.length) return false;
   return crypto.timingSafeEqual(derived, expectedBuf);
 }
@@ -199,15 +238,44 @@ export function generateTotpCode(secret: string, timeStepOffset = 0): string {
 }
 
 export function verifyTotpCode(secret: string, code: string): boolean {
+  return matchTotpStep(secret, code) !== null;
+}
+
+/**
+ * Renvoie le pas de temps (±1) correspondant au code, ou null.
+ * Le pas est nécessaire à l'anti-rejeu : un même code ne doit pas servir deux fois.
+ */
+export function matchTotpStep(secret: string, code: string): number | null {
   const clean = code.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(clean)) return false;
+  if (!/^\d{6}$/.test(clean)) return null;
+  const currentStep = Math.floor(Date.now() / 1000 / 30);
   for (const offset of [-1, 0, 1]) {
     const expected = generateTotpCode(secret, offset);
     if (crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(expected))) {
-      return true;
+      return currentStep + offset;
     }
   }
-  return false;
+  return null;
+}
+
+// ── Codes de secours TOTP ─────────────────────────────────────
+
+/** 10 codes de secours, format XXXX-XXXX (32 bits d'aléa chacun). */
+export function generateBackupCodes(count = 10): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const raw = crypto.randomBytes(4).toString('hex').toUpperCase();
+    codes.push(`${raw.slice(0, 4)}-${raw.slice(4, 8)}`);
+  }
+  return codes;
+}
+
+export function hashBackupCode(code: string): string {
+  return crypto.createHash('sha256').update(code.replace(/[\s-]/g, '').toUpperCase(), 'utf8').digest('hex');
+}
+
+export function isBackupCodeFormat(code: string): boolean {
+  return /^[0-9A-F]{4}-?[0-9A-F]{4}$/i.test(code.trim());
 }
 
 export function maskEmail(email: string): string {

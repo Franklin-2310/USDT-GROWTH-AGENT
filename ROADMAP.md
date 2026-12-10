@@ -142,15 +142,28 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
       `tokenHash` jamais exposé par l'API
 - [x] Révocation : `POST /auth/logout`, `DELETE /auth/sessions/:id`, et suppression de toutes
       les sessions au changement ou à la réinitialisation du mot de passe
-- [ ] scrypt conservé mais paramètres revus (N=2^15) et vérification à temps constant partout
-- [ ] Bouton « déconnecter tous les appareils » côté interface (route serveur à ajouter)
-- [ ] TOTP : fenêtre ±1 pas, codes de secours à usage unique, anti-rejeu Redis
-- [ ] Vérification d'e-mail obligatoire avant accès aux exchanges
+- [x] scrypt durci : N=2^15, r=8, p=1, 64 octets, format versionné `scrypt$N$r$p$salt$hash`,
+      bornes de sûreté sur les paramètres relus, ancien format toujours accepté,
+      comparaisons à temps constant
+- [x] Bouton « désactiver tous les autres appareils » dans les réglages +
+      `POST /auth/sessions/revoke-all`
+- [x] TOTP : fenêtre ±1 pas, anti-rejeu partagé (clé Upstash par utilisateur et par pas),
+      10 codes de secours à usage unique, désactivation protégée par mot de passe
+- [x] Vérification d'e-mail obligatoire avant connecter/tester/synchroniser/supprimer un
+      exchange (la liste reste lisible)
 
 ### 4.3 Autorisation
 
-- [ ] Audit systématique de chaque route : `requireAuth` + contrôle de propriété de la ressource (le cas `/reports` montre que le pattern n'est pas généralisé)
-- [ ] Test d'intégration « IDOR » : utilisateur A ne peut lire aucune ressource de B (script automatisé sur toutes les routes `/api/v1/*/:id`)
+- [x] Audit des routes : les 10 routes à identifiant (`exchanges/:id/*`, `wallets/:id/allowlist`,
+      `transfers/:id/*`, `missions/:id`, `alerts/:id/read`, `auth/sessions/:id`) filtrent toutes
+      par `userId` ; les listes (`/exchanges`, `/wallets`, `/transfers`, `/missions`, `/ledger`,
+      `/rewards`, `/sessions`) sont filtrées, `/reports` reste global par décision explicite
+      (rapports d'exécution système, sans données de compte)
+- [x] Correction trouvée par l'audit : le plafond de 50 backtests s'appliquait globalement et
+      pouvait supprimer les essais d'un autre compte ; il est désormais par utilisateur
+- [x] Test « IDOR » automatisé : `npm run test:idor` (`tests/idor_check.mjs`) — deux comptes,
+      14 contrôles (exchange, portefeuille, transfert, mission, session, alerte)
+- [ ] Étendre le test aux futures routes `/api/v1/*/:id` (à maintenir au fil des ajouts)
 
 ### 4.4 En-têtes, CSRF, abus
 

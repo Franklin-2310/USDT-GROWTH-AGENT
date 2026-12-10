@@ -282,6 +282,33 @@ export async function recordAuthFailure(key: string): Promise<LockoutState> {
   }
 }
 
+/**
+ * Anti-rejeu TOTP : un même pas de temps (±1) ne peut être consommé qu'une
+ * fois, y compris entre instances. Retourne false si le code a déjà servi.
+ */
+export async function consumeTotpStep(userId: string, step: number): Promise<boolean> {
+  const key = `totp:${userId}:${step}`;
+  if (!redisConfigured()) {
+    const now = Date.now();
+    for (const [entry, expiresAt] of memoryTotpSteps) {
+      if (expiresAt <= now) memoryTotpSteps.delete(entry);
+    }
+    if (memoryTotpSteps.has(key)) return false;
+    memoryTotpSteps.set(key, now + 5 * 60 * 1000);
+    return true;
+  }
+  try {
+    const [result] = await pipeline([['SET', key, '1', 'NX', 'EX', 300]]);
+    return result?.result === 'OK';
+  } catch (error) {
+    lastUpstashError = error instanceof Error ? error.message : String(error);
+    // Sans Upstash, on refuse le code plutôt que d'accepter un rejeu possible.
+    return false;
+  }
+}
+
+const memoryTotpSteps = new Map<string, number>();
+
 /** Connexion réussie : remise à zéro du compteur d'échecs. */
 export async function clearAuthFailures(key: string): Promise<void> {
   memoryFailures.delete(key);
