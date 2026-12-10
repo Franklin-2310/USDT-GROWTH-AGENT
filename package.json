@@ -11,12 +11,14 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:idor": "node tests/idor_check.mjs",
-    "test:qa": "node tests/qa_verify.mjs"
+    "test:qa": "node tests/qa_verify.mjs",
+    "test:phase3": "node tests/phase3_check.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "ccxt": "^4.5.97",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",

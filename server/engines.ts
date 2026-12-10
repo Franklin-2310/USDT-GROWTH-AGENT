@@ -13,6 +13,7 @@ import type {
   TransferIntent,
   UserProfile,
 } from '../src/types/domain.ts';
+import { fetchKlines } from './marketData.ts';
 import { store } from './store.ts';
 
 export function evaluateEligibility(
@@ -307,31 +308,13 @@ export async function getMarketScannerData(
   const count = 90;
   const anchorTime = isStale ? Date.now() - 1000 * 60 * 95 : Date.now();
 
-  return specs.map((spec) => {
-    const candles: MarketCandle[] = [];
-    let price = spec.spot * (0.91 + ((spec.seed % 7) * 0.01));
-    for (let i = count - 1; i >= 0; i--) {
-      const idx = count - i;
-      const wave =
-        Math.sin((idx + spec.seed) * 0.24) * 0.014 +
-        Math.cos((idx + spec.seed * 2) * 0.11) * 0.009 +
-        0.0012;
-      const open = price;
-      const close = i === 0 ? spec.spot : Number((open * (1 + wave)).toFixed(spec.spot > 20 ? 2 : 4));
-      const spread = Math.abs(close - open) + open * 0.006;
-      const high = Number((Math.max(open, close) + spread * 0.6).toFixed(spec.spot > 20 ? 2 : 4));
-      const low = Number((Math.min(open, close) - spread * 0.55).toFixed(spec.spot > 20 ? 2 : 4));
-      const volume = Math.round((spec.vol / 24) * (0.6 + Math.abs(Math.sin(idx * 0.7)) * 0.8));
-      candles.push({
-        timestampUtc: new Date(anchorTime - i * stepMs).toISOString(),
-        open: Number(open.toFixed(spec.spot > 20 ? 2 : 4)),
-        high,
-        low,
-        close,
-        volume,
-      });
-      price = close;
-    }
+  return Promise.all(
+    specs.map(async (spec) => {
+      // Bougies réelles en priorité ; le générateur synthétique ne sert plus que
+      // de repli explicite (réseau indisponible, données périmées demandées).
+      const liveCandles = isStale ? null : await fetchKlines(spec.symbol, timeframe, count);
+      const candles: MarketCandle[] = liveCandles ?? buildSyntheticCandles(spec, stepMs, count, anchorTime);
+      const candleSource = liveCandles ? 'Binance Public API (OHLCV)' : 'Synthétique (repli)';
 
     const closes = candles.map((c) => c.close);
     const ema20Arr = computeEMA(closes, 20);
@@ -407,10 +390,10 @@ export async function getMarketScannerData(
       volume24hUsdt: spec.vol,
       high24h: resistance,
       low24h: support,
-      source: fx.source,
+      source: liveCandles ? `${fx.source} + ${candleSource}` : `${fx.source} · bougies ${candleSource}`,
       fetchedAtUtc: fx.fetchedAtUtc,
       isStale,
-      isDemoFallback: fx.isStale,
+      isDemoFallback: !liveCandles || fx.isStale,
       candles,
       indicators: {
         ema20,
@@ -428,7 +411,42 @@ export async function getMarketScannerData(
         signals,
       },
     };
-  });
+    })
+  );
+}
+
+/** Générateur synthétique de repli, ancré sur le prix spot réel. */
+function buildSyntheticCandles(
+  spec: { spot: number; seed: number; vol: number },
+  stepMs: number,
+  count: number,
+  anchorTime: number
+): MarketCandle[] {
+  const candles: MarketCandle[] = [];
+  let price = spec.spot * (0.91 + ((spec.seed % 7) * 0.01));
+  for (let i = count - 1; i >= 0; i--) {
+    const idx = count - i;
+    const wave =
+      Math.sin((idx + spec.seed) * 0.24) * 0.014 +
+      Math.cos((idx + spec.seed * 2) * 0.11) * 0.009 +
+      0.0012;
+    const open = price;
+    const close = i === 0 ? spec.spot : Number((open * (1 + wave)).toFixed(spec.spot > 20 ? 2 : 4));
+    const spread = Math.abs(close - open) + open * 0.006;
+    const high = Number((Math.max(open, close) + spread * 0.6).toFixed(spec.spot > 20 ? 2 : 4));
+    const low = Number((Math.min(open, close) - spread * 0.55).toFixed(spec.spot > 20 ? 2 : 4));
+    const volume = Math.round((spec.vol / 24) * (0.6 + Math.abs(Math.sin(idx * 0.7)) * 0.8));
+    candles.push({
+      timestampUtc: new Date(anchorTime - i * stepMs).toISOString(),
+      open: Number(open.toFixed(spec.spot > 20 ? 2 : 4)),
+      high,
+      low,
+      close,
+      volume,
+    });
+    price = close;
+  }
+  return candles;
 }
 
 export async function runChronologicalBacktest(params: {

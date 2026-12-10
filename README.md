@@ -39,6 +39,9 @@ Renseigner ensuite `.env` :
 | `RESEND_API_KEY` ou `BREVO_API_KEY` | pour l'e-mail | vérification d'adresse, reset |
 | `EMAIL_FROM` | pour l'e-mail | expéditeur affiché |
 | `TELEGRAM_BOT_TOKEN` | pour Telegram | alertes et message de test (sans lui : 503) |
+| `INGEST_SECRET` | import d'opportunités | en-tête `x-ingest-secret` (défaut : `SCAN_TRIGGER_SECRET`) |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | facultatif | assistant IA, sinon mode dégradé local |
+| `MARKET_DATA_DISABLED` | facultatif | `true` force le repli synthétique des bougies |
 | `SCAN_TRIGGER_SECRET` | pour les scans planifiés | secret partagé de `POST /api/v1/internal/run-scheduled-scans` |
 | `APP_URL` | oui | URL publique (liens d'e-mail, canonical) |
 | `DATABASE_URL` | oui en prod | PostgreSQL (Neon) ; sans elle, mode mémoire volatile |
@@ -68,6 +71,7 @@ rappelé au démarrage.
 | `npm run lint` | `tsc --noEmit` |
 | `npm run test:idor` | contrôle des accès horizontaux entre deux comptes — **exige un serveur lancé** |
 | `npm run test:qa` | audit E2E / SEO / WCAG — **exige `dist/` et un serveur déjà lancé** |
+| `npm run test:phase3` | 30 contrôles : bougies réelles, ingestion sourcée, double confirmation e-mail, assistant sans clé, sync CCXT — **exige un serveur lancé sans fournisseur e-mail ni clé Gemini** |
 
 ```bash
 npm run build
@@ -137,6 +141,66 @@ Upstash pour éviter deux exécutions concurrentes. Sans secret configuré elle 
 Les alertes Telegram utilisent le champ `chat_id` enregistré dans les réglages ; il est
 chiffré comme les identifiants exchange et jamais renvoyé en clair. Un échec d'envoi est
 journalisé mais ne fait pas échouer le scan.
+
+### Créer le bot Telegram (10 minutes)
+
+1. Dans Telegram, ouvrir une conversation avec **@BotFather** (compte officiel, coche bleue).
+2. Envoyer `/newbot`. BotFather demande successivement :
+   - **un nom d'affichage** : libre, par exemple `USDT Growth Agent` ;
+   - **un identifiant unique** terminé par `bot` : par exemple `usdt_growth_agent_bot`.
+     S'il est déjà pris, BotFather redemande — ajouter un suffixe.
+3. BotFather répond avec une ligne du type
+   `Use this token to access the HTTP API: 123456789:AAH...` :
+   c'est le **`TELEGRAM_BOT_TOKEN`**. À coller dans `.env` (et dans les variables
+   d'environnement Render), jamais dans le code ni dans un commit.
+4. Ouvrir un salon avec le bot et lui envoyer `/start` : un bot ne peut pas écrire le
+   premier à un utilisateur qui ne l'a jamais contacté.
+5. Récupérer le **`chat_id`** :
+   - ouvrir `https://api.telegram.org/bot<TOKEN>/getUpdates` dans un navigateur ;
+   - dans la réponse JSON, lire `result[0].message.chat.id` (un nombre, négatif pour un
+     groupe ou un canal).
+   - en ligne de commande :
+     `curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getUpdates" | grep -o '"chat":{[^}]*' | head`
+6. Coller ce nombre dans **Réglages → Alertes Telegram → chat_id**, puis cliquer
+   « Enregistrer et tester » : le serveur envoie un message réel et renvoie l'erreur
+   Telegram telle quelle en cas d'échec.
+
+Format du `chat_id` accepté : `123456789` (utilisateur), `-1001234567890` (groupe ou canal,
+le bot doit être membre et administrateur pour un canal).
+
+Sans `TELEGRAM_BOT_TOKEN`, la route `/api/v1/settings/telegram/test` répond `503` : c'est
+le comportement attendu, pas une panne.
+
+## Synchronisation exchange et données de marché
+
+- **Soldes exchange** : `POST /api/v1/exchanges/:id/sync` appelle CCXT en lecture seule
+  (`fetchBalance`) avec un timeout de 8 s, le rate limiting CCXT et un circuit breaker local
+  (3 échecs consécutifs → suspension 5 minutes). Les identifiants sont déchiffrés juste
+  avant l'appel et jamais journalisés ; les messages d'erreur sont nettoyés. Une clé refusée
+  par la plateforme passe la connexion en `REVOKED`. Les connexions de démonstration
+  conservent le comportement simulé.
+- **Bougies** : `server/marketData.ts` lit les klines publiques Binance (aucune clé, cache
+  60 s). En cas d'échec réseau ou de blocage régional, le générateur synthétique prend le
+  relais et l'UI l'indique (`isDemoFallback`, source « Synthétique (repli) »).
+  `MARKET_DATA_DISABLED=true` force ce repli.
+- **Ingestion d'opportunités** : `POST /api/v1/internal/ingest-opportunities` avec l'en-tête
+  `x-ingest-secret` (`INGEST_SECRET`, à défaut `SCAN_TRIGGER_SECRET`) et un corps
+  `{ "opportunities": [ … ] }`. Chaque entrée exige une preuve (`sourceName`, `officialUrl`
+  en https, `capturedAtUtc`, `excerpt`) ; le net est recalculé serveur ; 50 entrées maximum.
+  Les entrées importées ne sont jamais marquées DEMO. Les rejets sont détaillés par index.
+
+## Changement d'adresse e-mail
+
+Deux codes distincts sont envoyés, l'un à l'adresse actuelle, l'autre à la nouvelle.
+`POST /api/v1/auth/email/change-confirm` exige les deux (5 tentatives, 30 minutes), puis
+met à jour l'adresse, révoque les autres sessions et journalise l'opération.
+
+## Assistant IA
+
+Avec `GEMINI_API_KEY`, `/api/v1/assistant/query` interroge Gemini (`GEMINI_MODEL`,
+par défaut `gemini-4-hydrogen`) en lui fournissant uniquement les données persistées.
+Sans clé, la route répond `200` avec une synthèse locale déterministe (`model: "local-rules"`,
+`degraded: true`) au lieu d'une erreur : le produit reste utilisable hors ligne.
 
 ## Vérification de l'environnement
 

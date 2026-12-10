@@ -254,6 +254,94 @@ export async function sendVerificationEmail(params: {
   });
 }
 
+/**
+ * Code de confirmation pour un changement d'adresse e-mail. Deux e-mails sont
+ * envoyés (adresse actuelle et nouvelle) : l'opération n'aboutit que si les
+ * deux codes sont fournis, ce qui empêche un changement déclenché par un tiers
+ * disposant d'un seul canal.
+ */
+export async function sendEmailChangeCodeEmail(params: {
+  to: string;
+  displayName: string;
+  code: string;
+  kind: 'CURRENT_ADDRESS' | 'NEW_ADDRESS';
+  newEmail: string;
+  language: LanguageCode;
+}): Promise<EmailSendResult> {
+  const copy: Record<LanguageCode, { subject: string; title: string; intro: (email: string) => string; footer: string }> = {
+    fr: {
+      subject: 'Confirmation de changement d’adresse e-mail — USDT Growth Agent',
+      title: 'Confirmez le changement d’adresse e-mail',
+      intro: (email) =>
+        params.kind === 'CURRENT_ADDRESS'
+          ? `Une demande de changement vers ${email} a été faite. Voici votre code de confirmation (valable 30 minutes) :`
+          : `Voici votre code de confirmation pour devenir l’adresse de connexion du compte (valable 30 minutes) :`,
+      footer:
+        params.kind === 'CURRENT_ADDRESS'
+          ? 'Si vous n’êtes pas à l’origine de cette demande, changez immédiatement votre mot de passe.'
+          : 'Si vous n’êtes pas concerné par cette demande, ignorez cet e-mail — sans vos deux codes, rien ne change.',
+    },
+    en: {
+      subject: 'Email address change confirmation — USDT Growth Agent',
+      title: 'Confirm the email address change',
+      intro: (email) =>
+        params.kind === 'CURRENT_ADDRESS'
+          ? `A change to ${email} was requested. Here is your confirmation code (valid 30 minutes):`
+          : 'Here is your confirmation code to become the account login address (valid 30 minutes):',
+      footer:
+        params.kind === 'CURRENT_ADDRESS'
+          ? 'If you did not request this, change your password immediately.'
+          : 'If this request is not yours, ignore this email — nothing changes without both codes.',
+    },
+    es: {
+      subject: 'Confirmación de cambio de correo — USDT Growth Agent',
+      title: 'Confirma el cambio de correo electrónico',
+      intro: (email) =>
+        params.kind === 'CURRENT_ADDRESS'
+          ? `Se solicitó un cambio a ${email}. Aquí está su código de confirmación (válido 30 minutos):`
+          : 'Aquí está su código para convertirse en la dirección de acceso (válido 30 minutos):',
+      footer: params.kind === 'CURRENT_ADDRESS' ? 'Si no lo solicitó, cambie su contraseña de inmediato.' : 'Si no es su solicitud, ignore este correo.',
+    },
+    pt: {
+      subject: 'Confirmação de alteração de e-mail — USDT Growth Agent',
+      title: 'Confirme a alteração de e-mail',
+      intro: (email) =>
+        params.kind === 'CURRENT_ADDRESS'
+          ? `Foi solicitada uma alteração para ${email}. Aqui está seu código de confirmação (válido 30 minutos):`
+          : 'Aqui está seu código para se tornar o endereço de acesso (válido 30 minutos):',
+      footer: params.kind === 'CURRENT_ADDRESS' ? 'Se não solicitou, altere sua senha imediatamente.' : 'Se não for seu pedido, ignore este e-mail.',
+    },
+    ar: {
+      subject: 'تأكيد تغيير البريد الإلكتروني — USDT Growth Agent',
+      title: 'تأكيد تغيير عنوان البريد الإلكتروني',
+      intro: () => 'إليك رمز التأكيد (صالح لمدة 30 دقيقة):',
+      footer: 'إذا لم تكن أنت من طلب ذلك، تجاهل هذه الرسالة.',
+    },
+  };
+
+  const c = copy[params.language] || copy.fr;
+  const dir = params.language === 'ar' ? 'rtl' : 'ltr';
+  const appUrl = process.env.APP_BASE_URL?.trim() || 'https://localhost';
+  const html = buildEmailHtml({
+    title: c.title,
+    displayName: params.displayName,
+    intro: c.intro(params.newEmail),
+    code: params.code,
+    actionUrl: appUrl,
+    cta: params.kind === 'CURRENT_ADDRESS' ? 'Ouvrir le compte' : 'Ouvrir le compte',
+    footer: c.footer,
+    dir,
+  });
+  const text = `${c.title}\n\n${c.intro(params.newEmail)} ${params.code}\n\n${c.footer}`;
+  return dispatchEmail({
+    to: params.to,
+    subject: c.subject,
+    html,
+    text,
+    codeForPreviewOnly: params.code,
+  });
+}
+
 export async function sendPasswordResetEmail(params: {
   to: string;
   displayName: string;

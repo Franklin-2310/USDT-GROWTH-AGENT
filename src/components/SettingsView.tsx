@@ -58,6 +58,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [telegramChatId, setTelegramChatId] = useState('');
   const [telegramBusy, setTelegramBusy] = useState(false);
   const [mfaBackupCodes, setMfaBackupCodes] = useState<string[]>([]);
+  const [emailChangePassword, setEmailChangePassword] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [emailChangeRequest, setEmailChangeRequest] = useState<{
+    requestId: string;
+    expiresAtUtc: string;
+    previewCurrentCode?: string;
+    previewNewCode?: string;
+  } | null>(null);
+  const [currentAddressCode, setCurrentAddressCode] = useState('');
+  const [newAddressCode, setNewAddressCode] = useState('');
+  const [emailBusy, setEmailBusy] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
@@ -111,6 +122,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Erreur de sauvegarde' });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRequestEmailChange = async () => {
+    setFeedback(null);
+    setEmailBusy(true);
+    try {
+      const res = await apiFetch<{
+        requestId: string;
+        expiresAtUtc: string;
+        previewCurrentCode?: string;
+        previewNewCode?: string;
+      }>('/api/v1/auth/email/change-request', {
+        method: 'POST',
+        body: JSON.stringify({ password: emailChangePassword, newEmail }),
+      });
+      setEmailChangeRequest(res);
+      setFeedback({
+        type: 'success',
+        msg: `Deux codes envoyés (adresse actuelle et ${newEmail}). Les deux sont requis, valables 30 minutes.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Demande impossible' });
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleConfirmEmailChange = async () => {
+    if (!emailChangeRequest) return;
+    setFeedback(null);
+    setEmailBusy(true);
+    try {
+      const res = await apiFetch<{ email: string }>('/api/v1/auth/email/change-confirm', {
+        method: 'POST',
+        body: JSON.stringify({
+          requestId: emailChangeRequest.requestId,
+          currentCode: currentAddressCode,
+          newCode: newAddressCode,
+        }),
+      });
+      onUpdated({ ...user, email: res.email, emailVerified: true });
+      setEmailChangeRequest(null);
+      setNewEmail('');
+      setEmailChangePassword('');
+      setCurrentAddressCode('');
+      setNewAddressCode('');
+      setFeedback({
+        type: 'success',
+        msg: 'Adresse e-mail mise à jour. Vos autres sessions ont été déconnectées.',
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Confirmation impossible' });
+    } finally {
+      setEmailBusy(false);
     }
   };
 
@@ -624,6 +690,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 Mettre à jour le mot de passe
               </button>
+            </div>
+          )}
+
+          {!user.isDemo && (
+            <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
+              <p className="text-xs font-semibold text-[var(--text-primary)]">Changer d’adresse e-mail</p>
+              {!emailChangeRequest ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <input
+                    type="email"
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="Nouvelle adresse e-mail"
+                    autoComplete="email"
+                    className="min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)]"
+                  />
+                  <input
+                    type="password"
+                    value={emailChangePassword}
+                    onChange={(e) => setEmailChangePassword(e.target.value)}
+                    placeholder="Mot de passe actuel"
+                    autoComplete="current-password"
+                    className="min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRequestEmailChange}
+                    disabled={emailBusy || !newEmail || emailChangePassword.length === 0}
+                    className="sm:col-span-2 min-h-[44px] px-4 rounded-[10px] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] disabled:opacity-60"
+                  >
+                    Recevoir les deux codes de confirmation
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] space-y-3">
+                  <p className="text-[var(--text-muted)]">
+                    Saisissez le code reçu sur <span className="font-mono">{user.email}</span> et celui reçu sur{' '}
+                    <span className="font-mono">{newEmail}</span>.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      maxLength={6}
+                      value={currentAddressCode}
+                      onChange={(e) => setCurrentAddressCode(e.target.value)}
+                      placeholder="Code adresse actuelle"
+                      className="min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)]"
+                    />
+                    <input
+                      type="text"
+                      maxLength={6}
+                      value={newAddressCode}
+                      onChange={(e) => setNewAddressCode(e.target.value)}
+                      placeholder="Code nouvelle adresse"
+                      className="min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)]"
+                    />
+                  </div>
+                  {(emailChangeRequest.previewCurrentCode || emailChangeRequest.previewNewCode) && (
+                    <p className="text-[11px] font-mono text-[var(--status-pending)]">
+                      Mode PREVIEW_OUTBOX : {emailChangeRequest.previewCurrentCode ?? '—'} /{' '}
+                      {emailChangeRequest.previewNewCode ?? '—'}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleConfirmEmailChange}
+                    disabled={emailBusy || currentAddressCode.length === 0 || newAddressCode.length === 0}
+                    className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white disabled:opacity-60"
+                  >
+                    Confirmer le changement d’adresse
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </form>

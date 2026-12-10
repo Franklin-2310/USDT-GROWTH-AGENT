@@ -111,17 +111,35 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
       `lastScheduledScanAtUtc`, verrou `lock:scheduled-scan` (409 si déjà en cours),
       un rapport et une alerte par utilisateur, notification Telegram si activée
 - [ ] Déclencher le Cron Cloudflare / QStash en production (configuration, phase 8)
-- [ ] **Sync exchange réelle** : intégrer CCXT (lecture seule, `fetchBalance`/`fetchMyTrades`), chiffrer les clés (enveloppe existante), remplacer la mise à jour de `lastSyncAtUtc` seule ; timeouts, retry, circuit breaker
-- [ ] **Données de marché réelles** : remplacer les générateurs OHLCV synthétiques (`server/engines.ts:263`, `:316`) par un fournisseur historique (CoinGecko en cache Redis, ou Binance klines) avec cache et quotas
-- [ ] **Ingestion d'opportunités** : source réelle ou import CSV/admin au lieu du seed
+- [x] **Sync exchange réelle** : `server/exchangeSync.ts` — CCXT en lecture seule (`fetchBalance`),
+      identifiants déchiffrés à la volée, timeout 8 s, rate limit CCXT, circuit breaker local
+      (3 échecs → 5 min), messages nettoyés des clés avant journalisation ; `POST /exchanges/:id/sync`
+      remplace les soldes et l'historique d'actifs, marque la connexion `REVOKED` si la plateforme
+      refuse la clé (vérifié : clé factice → HTTP 502, message nettoyé, statut REVOKED)
+- [x] **Données de marché réelles** : `server/marketData.ts` — klines Binance (gratuit, 1200 req/min)
+      avec cache mémoire 60 s, repli explicite sur le générateur synthétique (`isDemoFallback`,
+      `source` = « Synthétique (repli) ») ; `MARKET_DATA_DISABLED=true` pour forcer le repli
+- [x] **Ingestion d'opportunités** : `POST /api/v1/internal/ingest-opportunities` (secret partagé
+      `x-ingest-secret` = `INGEST_SECRET` ou `SCAN_TRIGGER_SECRET`, comparaison à temps constant),
+      validation stricte (`server/opportunityIngest.ts`) : preuve https obligatoire, catégorie et
+      échéance ISO, 50 entrées max, net recalculé côté serveur, upsert par id, entrées importées
+      jamais marquées DEMO ; audit + refus détaillés par entrée
 - [x] **Rapports** : le rapport de `run-scan` est produit par le moteur (`server/scanner.ts`) —
       durée réelle, sources issues des preuves, compteurs d'éligibilité — au lieu d'un objet
       fabriqué ; `JobRunReport.userId` distingue un scan utilisateur d'un rapport système, et
       `GET /reports` ne renvoie que les rapports système + ceux du demandeur (vérifié : B ne
       voit pas le rapport de A)
-- [ ] **Changement d'e-mail** : double confirmation (ancien + nouveau) avec code
+- [x] **Changement d'e-mail** : double confirmation — `POST /auth/email/change-request` (mot de passe
+      exigé) envoie deux codes distincts à l'ancienne et à la nouvelle adresse, `POST
+      /auth/email/change-confirm` exige les deux (5 tentatives, TTL 30 min), puis met à jour
+      l'adresse, révoque les autres sessions et journalise ; UI dédiée dans les réglages
+      (vérifié : un seul code valide → refus, double code → succès, ancienne adresse refusée au login)
 - [x] **Désactivation MFA** : mot de passe actuel exigé (fait en 4.2), champ dédié côté UI
-- [ ] Vérifier le modèle Gemini (`'gemini-4-hydrogen'`, `server/gemini.ts:88`) et prévoir un mode dégradé sans clé
+- [x] Vérifier le modèle Gemini et prévoir un mode dégradé sans clé — `gemini-4-hydrogen` est bien
+      référencé dans la documentation actuelle (remplacement recommandé des 2.5) ; identifiant
+      désormais surchargeable via `GEMINI_MODEL`, et sans `GEMINI_API_KEY` la route `/assistant/query`
+      renvoie une synthèse locale déterministe (`model: 'local-rules'`, `degraded: true`) au lieu
+      d'une erreur 5xx (vérifié : HTTP 200, 286 caractères)
 
 **Porte de sortie** : chaque écran de l'UI a un effet serveur réel, aucun bouton « décoratif ».
 

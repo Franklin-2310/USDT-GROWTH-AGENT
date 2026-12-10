@@ -11,6 +11,7 @@ import {
   saveStore,
   storageDriver,
   store,
+  type EmailChangeRequest,
   type StoredExchange,
   type StoredSession,
   type StoredUser,
@@ -31,6 +32,8 @@ import {
   releaseLock,
 } from './server/redis.ts';
 import { runOpportunityScan } from './server/scanner.ts';
+import { isProviderSupported, syncExchangeBalances } from './server/exchangeSync.ts';
+import { ingestOpportunities } from './server/opportunityIngest.ts';
 import {
   isValidTelegramChatId,
   sendTelegramMessage,
@@ -64,6 +67,7 @@ import { PASSWORD_POLICY_TEXT, validatePassword } from './server/authPolicy.ts';
 import {
   getMailProviderName,
   isMailProviderConfigured,
+  sendEmailChangeCodeEmail,
   sendPasswordResetEmail,
   sendVerificationEmail,
 } from './server/mailer.ts';
@@ -72,12 +76,17 @@ import {
   computeOpportunityScore,
   computePortfolioSummary,
   evaluateEligibility,
+  getMarketPricesSnapshot,
   getMarketScannerData,
   runChronologicalBacktest,
   SUPPORTED_NETWORKS,
   validateTransferParams,
 } from './server/engines.ts';
-import { runResearchAssistant } from './server/gemini.ts';
+import {
+  buildDegradedAnswer,
+  isGeminiConfigured,
+  runResearchAssistant,
+} from './server/gemini.ts';
 import type {
   ExchangeConnection,
   ExchangeProviderId,
@@ -174,6 +183,7 @@ function getSecurityReadiness() {
     rateLimitDriver: rateLimitDriver(),
     telegramConfigured: telegramConfigured(),
     scanTriggerConfigured: Boolean(process.env.SCAN_TRIGGER_SECRET?.trim()),
+    geminiConfigured: isGeminiConfigured(),
   };
 }
 
@@ -210,6 +220,12 @@ interface AuthedRequest extends Request {
 function sanitizeUser(u: StoredUser): UserProfile {
   const { passwordHash: _p, mfaSecret: _m, ...profile } = u;
   return profile;
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
 function stripExchangeSecret(ex: StoredExchange): ExchangeConnection {
@@ -1242,7 +1258,9 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
 app.use('/api/v1', (req: Request, res: Response, next: NextFunction) => {
   // Route machine à machine : pas de session, elle s'authentifie par
   // SCAN_TRIGGER_SECRET dans son propre gestionnaire.
-  if (req.method === 'POST' && req.path === '/internal/run-scheduled-scans') {
+  // Les routes internes /internal/* portent leur propre authentification par
+  // secret partagé (voir plus bas) : elles ne passent pas par la session.
+  if (req.method === 'POST' && req.path.startsWith('/internal/')) {
     next();
     return;
   }
@@ -1257,6 +1275,164 @@ app.use('/api/v1', (req: Request, res: Response, next: NextFunction) => {
     }
     next();
   });
+});
+
+// ==========================================
+// CHANGEMENT D'ADRESSE E-MAIL (DOUBLE CONFIRMATION)
+// ==========================================
+// Deux codes indépendants sont envoyés : un à l'adresse actuelle, un à la
+// nouvelle. Les deux sont requis, ce qui bloque un changement déclenché par
+// quelqu'un qui n'a accès qu'à une seule des deux boîtes.
+const EMAIL_CHANGE_TTL_MS = 30 * 60_000;
+const EMAIL_CHANGE_MAX_ATTEMPTS = 5;
+
+app.post('/api/v1/auth/email/change-request', requireAuth, rateLimitAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.isDemo) {
+    res.status(400).json({ error: 'Le compte de démonstration ne peut pas changer d’adresse e-mail.' });
+    return;
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const rawEmail = typeof req.body?.newEmail === 'string' ? req.body.newEmail.trim().toLowerCase() : '';
+
+  if (!password || !verifyPassword(password, user.passwordHash)) {
+    appendAuditEvent(user.id, maskEmail(user.email), 'EMAIL_CHANGE_REQUEST', 'REJECTED', 'Mot de passe incorrect');
+    res.status(401).json({ error: 'Mot de passe incorrect.' });
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+    res.status(400).json({ error: 'Nouvelle adresse e-mail invalide.' });
+    return;
+  }
+  if (rawEmail === user.email) {
+    res.status(400).json({ error: 'La nouvelle adresse est identique à l’adresse actuelle.' });
+    return;
+  }
+  if (store.users.some((u) => u.email === rawEmail)) {
+    res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée par un autre compte.' });
+    return;
+  }
+
+  const now = new Date();
+  const expiresAtUtc = new Date(now.getTime() + EMAIL_CHANGE_TTL_MS).toISOString();
+  const currentCode = generateSixDigitCode();
+  const newCode = generateSixDigitCode();
+
+  // Une seule demande active par utilisateur.
+  store.emailChangeRequests = store.emailChangeRequests.filter((r) => r.userId !== user.id || r.completedAtUtc !== null);
+
+  const request: EmailChangeRequest = {
+    id: `ecr-${crypto.randomUUID()}`,
+    userId: user.id,
+    newEmail: rawEmail,
+    currentCodeHash: sha256Hex(currentCode),
+    newCodeHash: sha256Hex(newCode),
+    expiresAtUtc,
+    attempts: 0,
+    createdAtUtc: now.toISOString(),
+    completedAtUtc: null,
+  };
+  store.emailChangeRequests.push(request);
+  saveStore();
+
+  const currentSend = await sendEmailChangeCodeEmail({
+    to: user.email,
+    displayName: user.displayName,
+    code: currentCode,
+    kind: 'CURRENT_ADDRESS',
+    newEmail: rawEmail,
+    language: user.language,
+  });
+  const newSend = await sendEmailChangeCodeEmail({
+    to: rawEmail,
+    displayName: user.displayName,
+    code: newCode,
+    kind: 'NEW_ADDRESS',
+    newEmail: rawEmail,
+    language: user.language,
+  });
+
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'EMAIL_CHANGE_REQUEST',
+    'SUCCESS',
+    `Demande de changement vers ${maskEmail(rawEmail)}`
+  );
+
+  res.json({
+    ok: true,
+    requestId: request.id,
+    expiresAtUtc,
+    delivery: { currentAddress: currentSend.delivered, newAddress: newSend.delivered },
+    // En mode PREVIEW_OUTBOX (dev sans fournisseur), les codes sont renvoyés
+    // pour permettre le test de bout en bout. Jamais avec un vrai fournisseur.
+    ...(currentSend.previewCode ? { previewCurrentCode: currentSend.previewCode } : {}),
+    ...(newSend.previewCode ? { previewNewCode: newSend.previewCode } : {}),
+  });
+});
+
+app.post('/api/v1/auth/email/change-confirm', requireAuth, rateLimitAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId : '';
+  const currentCode = typeof req.body?.currentCode === 'string' ? req.body.currentCode.trim() : '';
+  const newCode = typeof req.body?.newCode === 'string' ? req.body.newCode.trim() : '';
+
+  const request = store.emailChangeRequests.find(
+    (r) => r.id === requestId && r.userId === user.id && r.completedAtUtc === null
+  );
+  if (!request) {
+    res.status(404).json({ error: 'Demande de changement introuvable ou déjà finalisée.' });
+    return;
+  }
+  if (new Date(request.expiresAtUtc).getTime() < Date.now()) {
+    res.status(410).json({ error: 'Cette demande a expiré. Relancez une nouvelle demande.' });
+    return;
+  }
+  if (request.attempts >= EMAIL_CHANGE_MAX_ATTEMPTS) {
+    res.status(429).json({ error: 'Trop de codes erronés. Relancez une nouvelle demande.' });
+    return;
+  }
+
+  const currentOk = timingSafeEqualHex(sha256Hex(currentCode), request.currentCodeHash);
+  const newOk = timingSafeEqualHex(sha256Hex(newCode), request.newCodeHash);
+
+  if (!currentOk || !newOk) {
+    request.attempts += 1;
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'EMAIL_CHANGE_CONFIRM', 'REJECTED', 'Code(s) invalide(s)');
+    res.status(400).json({
+      error: 'Les deux codes doivent être valides (un par adresse).',
+      attemptsRemaining: Math.max(0, EMAIL_CHANGE_MAX_ATTEMPTS - request.attempts),
+    });
+    return;
+  }
+
+  if (store.users.some((u) => u.email === request.newEmail && u.id !== user.id)) {
+    res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée par un autre compte.' });
+    return;
+  }
+
+  const previousEmail = user.email;
+  user.email = request.newEmail;
+  user.emailVerified = true;
+  user.updatedAtUtc = new Date().toISOString();
+  request.completedAtUtc = user.updatedAtUtc;
+
+  // Toutes les autres sessions tombent : l'identifiant de connexion a changé.
+  store.sessions = store.sessions.filter((s) => s.userId !== user.id || s.id === req.sessionId);
+  saveStore();
+
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'EMAIL_CHANGE_CONFIRM',
+    'SUCCESS',
+    `Adresse changée depuis ${maskEmail(previousEmail)}`
+  );
+
+  res.json({ ok: true, email: user.email, sessionsRevoked: true });
 });
 
 // ==========================================
@@ -1688,7 +1864,7 @@ app.post('/api/v1/exchanges/:id/test', requireAuth, requireVerifiedEmail, (req: 
   });
 });
 
-app.post('/api/v1/exchanges/:id/sync', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/exchanges/:id/sync', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
   const ex = store.exchanges.find((e) => e.id === req.params.id && e.userId === req.user!.id);
   if (!ex) {
     res.status(404).json({ error: 'Connexion exchange introuvable.' });
@@ -1700,6 +1876,53 @@ app.post('/api/v1/exchanges/:id/sync', requireAuth, requireVerifiedEmail, (req: 
     });
     return;
   }
+
+  // Les connexions DEMO n'ont pas d'identifiants réels : on conserve la simulation.
+  if (!ex.isDemo && isProviderSupported(ex.provider)) {
+    const fx = await getMarketPricesSnapshot();
+    const outcome = await syncExchangeBalances(ex, fx);
+
+    if (!outcome.ok) {
+      ex.errorMessage = outcome.error ?? 'Échec de synchronisation.';
+      // Une clé refusée par la plateforme ne doit pas rester « connectée ».
+      if (outcome.credentialsRejected) ex.status = 'REVOKED';
+      saveStore();
+      appendAuditEvent(
+        req.user!.id,
+        maskEmail(req.user!.email),
+        'EXCHANGE_SYNC',
+        'ERROR',
+        `${ex.providerName}: ${ex.errorMessage}`
+      );
+      res.status(502).json({
+        error: `Synchronisation impossible : ${ex.errorMessage}`,
+        exchange: stripExchangeSecret(ex),
+      });
+      return;
+    }
+
+    const syncedAt = new Date().toISOString();
+    ex.syncedCapitalUsdt = outcome.syncedCapitalUsdt;
+    ex.assets = outcome.assets;
+    ex.lastSyncAtUtc = syncedAt;
+    ex.lastValidatedAtUtc = syncedAt;
+    ex.status = 'CONNECTED';
+    ex.errorMessage = null;
+    saveStore();
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'EXCHANGE_SYNC',
+      'SUCCESS',
+      `${ex.providerName} (${ex.maskedAccount}) : ${outcome.assets.length} actif(s), ${outcome.syncedCapitalUsdt} USDT`
+    );
+    res.json({
+      exchange: stripExchangeSecret(ex),
+      sync: { assets: outcome.assets.length, syncedCapitalUsdt: outcome.syncedCapitalUsdt },
+    });
+    return;
+  }
+
   ex.lastSyncAtUtc = new Date().toISOString();
   ex.status = 'CONNECTED';
   ex.errorMessage = null;
@@ -2302,6 +2525,42 @@ const SCAN_INTERVALS_MS: Record<string, number> = {
   EVERY_6H: 6 * 3600_000,
 };
 
+app.post('/api/v1/internal/ingest-opportunities', (req: Request, res: Response) => {
+  const secret = (process.env.INGEST_SECRET ?? process.env.SCAN_TRIGGER_SECRET)?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'INGEST_SECRET (ou SCAN_TRIGGER_SECRET) absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-ingest-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret d’ingestion invalide.' });
+    return;
+  }
+
+  const result = ingestOpportunities(store.opportunities, req.body);
+  if (result.accepted.length > 0) {
+    saveStore();
+    appendAuditEvent(
+      'system',
+      'internal:ingest',
+      'OPPORTUNITY_INGEST',
+      'SUCCESS',
+      `${result.inserted} ajoutée(s), ${result.updated} mise(s) à jour, ${result.rejected.length} rejetée(s)`
+    );
+  } else {
+    appendAuditEvent('system', 'internal:ingest', 'OPPORTUNITY_INGEST', 'REJECTED', `${result.rejected.length} entrée(s) rejetée(s)`);
+  }
+
+  res.status(result.accepted.length > 0 ? 200 : 400).json({
+    inserted: result.inserted,
+    updated: result.updated,
+    rejected: result.rejected,
+    total: store.opportunities.length,
+  });
+});
+
 app.post('/api/v1/internal/run-scheduled-scans', async (req: Request, res: Response) => {
   const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
   if (!secret || secret.length < 16) {
@@ -2467,6 +2726,27 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
   try {
     const portfolio = await computePortfolioSummary(req.user!);
     const opportunities = enrichOpportunitiesForUser(req.user!);
+
+    // Mode dégradé : sans clé, on répond à partir des données persistées
+    // au lieu d'échouer avec une erreur 5xx.
+    if (!isGeminiConfigured()) {
+      const degraded = buildDegradedAnswer({
+        question: question.trim(),
+        language: req.user!.language,
+        portfolio,
+        opportunities,
+      });
+      appendAuditEvent(
+        req.user!.id,
+        maskEmail(req.user!.email),
+        'AI_RESEARCH_QUERY',
+        'SUCCESS',
+        'Réponse locale (clé Gemini absente)'
+      );
+      res.json(degraded);
+      return;
+    }
+
     const result = await runResearchAssistant({
       question: question.trim().slice(0, 1000),
       language: req.user!.language,

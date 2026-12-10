@@ -1,6 +1,17 @@
 import { GoogleGenAI } from '@google/genai';
 import type { JobRunReport, Opportunity, PortfolioSummary } from '../src/types/domain.ts';
 
+/** Modèle par défaut, surchargeable sans redéploiement de code. */
+const DEFAULT_MODEL = 'gemini-4-hydrogen';
+
+export function getGeminiModel(): string {
+  return process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
+}
+
+export function isGeminiConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
+
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -84,8 +95,9 @@ Strict rules:
 4. Make no yield promises and remind that transfers are non-custodial.
 5. Respond concisely and clearly in ${langNames[params.language] || 'French'}.`;
 
+  const model = getGeminiModel();
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model,
     contents: `Contexte persisté vérifié :\n${JSON.stringify(groundedContext, null, 2)}\n\nQuestion utilisateur :\n${params.question}`,
     config: {
       systemInstruction,
@@ -105,6 +117,55 @@ Strict rules:
     answer,
     citations,
     generatedAtUtc: new Date().toISOString(),
-    model: 'gemini-4-hydrogen',
+    model,
+  };
+}
+
+/**
+ * Mode dégradé sans clé API : réponse déterministe construite à partir des
+ * mêmes données vérifiées, clairement étiquetée comme non générée par un modèle.
+ * Le produit reste utilisable sans dépendre d'un service externe.
+ */
+export function buildDegradedAnswer(params: {
+  question: string;
+  language: 'fr' | 'en' | 'es' | 'pt' | 'ar';
+  portfolio: PortfolioSummary;
+  opportunities: Opportunity[];
+}): { answer: string; citations: string[]; generatedAtUtc: string; model: string; degraded: true } {
+  const eligible = params.opportunities
+    .filter((o) => o.eligibility === 'CONFIRMED')
+    .slice(0, 3);
+
+  const lines: string[] = [];
+  if (params.language === 'fr') {
+    lines.push('Réponse hors ligne : aucune clé Gemini n’est configurée sur ce serveur.');
+    lines.push(
+      `Capital confirmé : ${params.portfolio.confirmedCapitalUsdt} USDT · objectif : ${params.portfolio.targetCapitalUsdt} USDT.`
+    );
+    lines.push(
+      eligible.length > 0
+        ? `Opportunités éligibles confirmées : ${eligible.map((o) => `${o.title} (${o.network}, ${o.netEstimatedUsdt} USDT net estimé)`).join(' ; ')}.`
+        : 'Aucune opportunité confirmée éligible pour votre profil à cet instant.'
+    );
+    lines.push('Cette synthèse est calculée localement à partir des données persistées, sans modèle de langage.');
+  } else {
+    lines.push('Offline answer: no Gemini key is configured on this server.');
+    lines.push(
+      `Confirmed capital: ${params.portfolio.confirmedCapitalUsdt} USDT · target: ${params.portfolio.targetCapitalUsdt} USDT.`
+    );
+    lines.push(
+      eligible.length > 0
+        ? `Confirmed eligible opportunities: ${eligible.map((o) => `${o.title} (${o.network}, ~${o.netEstimatedUsdt} USDT net)`).join('; ')}.`
+        : 'No confirmed eligible opportunity for your profile right now.'
+    );
+    lines.push('This summary is computed locally from persisted data, without any language model.');
+  }
+
+  return {
+    answer: lines.join('\n'),
+    citations: eligible.map((o) => `${o.evidence.sourceName} (${o.evidence.capturedAtUtc.slice(0, 10)}) — ${o.evidence.officialUrl}`),
+    generatedAtUtc: new Date().toISOString(),
+    model: 'local-rules',
+    degraded: true,
   };
 }

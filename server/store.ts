@@ -58,6 +58,21 @@ export interface StoredOneTimeToken {
   createdAtUtc: string;
 }
 
+/** Demande de changement d'adresse e-mail, validée par double code. */
+export interface EmailChangeRequest {
+  id: string;
+  userId: string;
+  newEmail: string;
+  /** Empreinte du code envoyé à l'adresse actuelle. */
+  currentCodeHash: string;
+  /** Empreinte du code envoyé à la nouvelle adresse. */
+  newCodeHash: string;
+  expiresAtUtc: string;
+  attempts: number;
+  createdAtUtc: string;
+  completedAtUtc: string | null;
+}
+
 export interface OpportunityActionRecord {
   userId: string;
   opportunityId: string;
@@ -70,6 +85,7 @@ export interface StoreState {
   sessions: StoredSession[];
   emailVerificationTokens: StoredOneTimeToken[];
   passwordResetTokens: StoredOneTimeToken[];
+  emailChangeRequests: EmailChangeRequest[];
   exchanges: StoredExchange[];
   wallets: WalletConnection[];
   transfers: TransferIntent[];
@@ -331,6 +347,7 @@ const TABLE_NAMES = [
   'sessions',
   'emailVerificationTokens',
   'passwordResetTokens',
+  'emailChangeRequests',
   'exchanges',
   'wallets',
   'transfers',
@@ -353,6 +370,7 @@ function createEmptyState(): StoreState {
     sessions: [],
     emailVerificationTokens: [],
     passwordResetTokens: [],
+    emailChangeRequests: [],
     exchanges: [],
     wallets: [],
     transfers: [],
