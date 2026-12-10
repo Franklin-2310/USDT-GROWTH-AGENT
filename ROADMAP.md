@@ -64,8 +64,9 @@ Rien ne se construit tant que `npm install` échoue.
 
 ## Phase 2 — Persistance réelle (Neon + Upstash)
 
-État : **implémenté et vérifié** contre PostgreSQL 18 (instance jetable locale). Il ne
-manque que la création du projet Neon et le renseignement de `DATABASE_URL`.
+État : **terminée et vérifiée sur la vraie base Neon** (chaîne poolée, `sslmode=verify-full`)
+et sur le vrai Upstash : inscription → redémarrage → connexion `200`, compteur de tentatives
+conservé dans Upstash (blocage `429` maintenu après redémarrage), `/readyz` → `200`.
 
 - [x] Schéma versionné [`db/schema.sql`](./db/schema.sql) : `app_records` (entités + index
       par utilisateur), `audit_events` (colonnes réelles, append-only), `schema_migrations`
@@ -80,7 +81,8 @@ manque que la création du projet Neon et le renseignement de `DATABASE_URL`.
 - [x] Rate limiting `server/redis.ts` : Upstash REST en pipeline `INCR` + `EXPIRE NX`,
       repli mémoire explicite si non configuré ou en erreur (fail-open journalisé)
 - [x] `GET /healthz` et `GET /readyz` (503 si Postgres ou Upstash injoignable)
-- [ ] Créer le projet Neon, renseigner la chaîne **poolée** (`-pooler`) — action utilisateur
+- [x] Projet Neon créé et chaîne **poolée** renseignée dans `.env` (non commité)
+- [ ] Branche `preview` Neon (nécessaire seulement pour les préproductions en phase 7)
 - [ ] Rate limiting par **compte** en plus de l'IP (nécessite l'e-mail normalisé avant
       l'appel, donc à faire avec la refonte de l'authentification en 4.2)
 - [ ] Sessions : la signature HMAC reste en place ; la session est persistée en base et
