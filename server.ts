@@ -18,6 +18,7 @@ import {
 import { databaseConfigured, getLastDatabaseError, pingDatabase } from './server/db.ts';
 import {
   AUTH_FAILURE_THRESHOLD,
+  acquireLock,
   checkRateLimit,
   clearAuthFailures,
   consumeTotpStep,
@@ -27,10 +28,18 @@ import {
   rateLimitDriver,
   recordAuthFailure,
   redisConfigured,
+  releaseLock,
 } from './server/redis.ts';
+import { runOpportunityScan } from './server/scanner.ts';
+import {
+  isValidTelegramChatId,
+  sendTelegramMessage,
+  telegramConfigured,
+} from './server/telegram.ts';
 import {
   assertProductionSecrets,
   auditSecrets,
+  decryptSecretEnvelope,
   encryptSecretEnvelope,
   generateSessionToken,
   generateSixDigitCode,
@@ -163,6 +172,8 @@ function getSecurityReadiness() {
     storageDriver: storageDriver(),
     databaseConfigured: databaseConfigured(),
     rateLimitDriver: rateLimitDriver(),
+    telegramConfigured: telegramConfigured(),
+    scanTriggerConfigured: Boolean(process.env.SCAN_TRIGGER_SECRET?.trim()),
   };
 }
 
@@ -1228,15 +1239,24 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
 });
 
 // Require verified email on all workspace routes below
-app.use('/api/v1', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
-  if (!req.user!.isDemo && !req.user!.emailVerified) {
-    res.status(403).json({
-      code: 'EMAIL_NOT_VERIFIED',
-      error: 'Veuillez vérifier votre adresse e-mail avant d’accéder à l’espace de travail.',
-    });
+app.use('/api/v1', (req: Request, res: Response, next: NextFunction) => {
+  // Route machine à machine : pas de session, elle s'authentifie par
+  // SCAN_TRIGGER_SECRET dans son propre gestionnaire.
+  if (req.method === 'POST' && req.path === '/internal/run-scheduled-scans') {
+    next();
     return;
   }
-  next();
+  requireAuth(req as AuthedRequest, res, () => {
+    const user = (req as AuthedRequest).user!;
+    if (!user.isDemo && !user.emailVerified) {
+      res.status(403).json({
+        code: 'EMAIL_NOT_VERIFIED',
+        error: 'Veuillez vérifier votre adresse e-mail avant d’accéder à l’espace de travail.',
+      });
+      return;
+    }
+    next();
+  });
 });
 
 // ==========================================
@@ -1405,6 +1425,69 @@ app.patch('/api/v1/settings', requireAuth, (req: AuthedRequest, res: Response) =
   saveStore();
   appendAuditEvent(u.id, maskEmail(u.email), 'SETTINGS_UPDATED', 'SUCCESS', 'Préférences mises à jour');
   res.json({ user: sanitizeUser(u) });
+});
+
+// ==========================================
+// ALERTES TELEGRAM
+// ==========================================
+app.post('/api/v1/settings/telegram', requireAuth, (req: AuthedRequest, res: Response) => {
+  const u = req.user!;
+  const { chatId, enabled } = req.body ?? {};
+
+  if (!telegramConfigured()) {
+    res.status(503).json({
+      error: 'Envoi Telegram non configuré sur ce serveur (TELEGRAM_BOT_TOKEN manquant).',
+      code: 'TELEGRAM_NOT_CONFIGURED',
+    });
+    return;
+  }
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(400).json({ error: 'chat_id Telegram invalide : identifiant numérique attendu (ex. 123456789).' });
+    return;
+  }
+
+  // Le chat_id est chiffré comme les identifiants exchange : jamais en clair en base.
+  u.telegramChatIdEncrypted = encryptSecretEnvelope(chatId.trim());
+  u.telegramEnabled = enabled !== false;
+  u.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(
+    u.id,
+    maskEmail(u.email),
+    'TELEGRAM_SETTINGS',
+    'SUCCESS',
+    `chat_id enregistré (chiffré), alertes ${u.telegramEnabled ? 'activées' : 'désactivées'}`
+  );
+  res.json({ user: sanitizeUser(u) });
+});
+
+app.post('/api/v1/settings/telegram/test', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const u = req.user!;
+  if (!u.telegramChatIdEncrypted) {
+    res.status(400).json({ error: 'Aucun chat_id enregistré. Enregistrez-le d’abord.' });
+    return;
+  }
+  const chatId = decryptSecretEnvelope(u.telegramChatIdEncrypted);
+  if (!chatId) {
+    res.status(500).json({ error: 'chat_id illisible : la clé maîtresse a changé depuis l’enregistrement.' });
+    return;
+  }
+  const result = await sendTelegramMessage(
+    chatId,
+    `USDT Growth Agent — message de test (${new Date().toISOString()})`
+  );
+  appendAuditEvent(
+    u.id,
+    maskEmail(u.email),
+    'TELEGRAM_TEST',
+    result.ok ? 'SUCCESS' : 'ERROR',
+    result.ok ? 'Message de test envoyé' : `Échec: ${result.error ?? 'inconnu'}`
+  );
+  if (!result.ok) {
+    res.status(502).json({ error: `Envoi impossible : ${result.error ?? 'erreur inconnue'}` });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 // ==========================================
@@ -2210,34 +2293,131 @@ app.delete('/api/v1/trading/lab', requireAuth, (req: AuthedRequest, res: Respons
 // ==========================================
 // REPORTS, ALERTS, AUDIT, RISK SCAN & GEMINI ASSISTANT
 // ==========================================
+// ==========================================
+// SCANS PLANIFIÉS (déclenchés par Cron Cloudflare / QStash)
+// ==========================================
+const SCAN_INTERVALS_MS: Record<string, number> = {
+  DAILY: 24 * 3600_000,
+  EVERY_12H: 12 * 3600_000,
+  EVERY_6H: 6 * 3600_000,
+};
+
+app.post('/api/v1/internal/run-scheduled-scans', async (req: Request, res: Response) => {
+  const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'SCAN_TRIGGER_SECRET absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-scan-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret de déclenchement invalide.' });
+    return;
+  }
+
+  // Un seul scan planifié à la fois, même avec plusieurs instances.
+  if (!(await acquireLock('scheduled-scan', 900))) {
+    res.status(409).json({ error: 'Un scan planifié est déjà en cours.' });
+    return;
+  }
+
+  const now = Date.now();
+  const results: Array<{ userId: string; status: 'SCANNED' | 'SKIPPED'; reportId?: string; confirmed?: number }> = [];
+
+  try {
+    for (const user of store.users.filter((u) => !u.isDemo)) {
+      const interval = SCAN_INTERVALS_MS[user.scanFrequency] ?? SCAN_INTERVALS_MS.DAILY;
+      const lastRun = user.lastScheduledScanAtUtc ? Date.parse(user.lastScheduledScanAtUtc) : 0;
+      if (Number.isFinite(lastRun) && lastRun > 0 && now - lastRun < interval) {
+        results.push({ userId: user.id, status: 'SKIPPED' });
+        continue;
+      }
+
+      const outcome = runOpportunityScan(user, store.opportunities, 'Scan planifié des opportunités');
+      user.lastScheduledScanAtUtc = outcome.report.finishedAtUtc;
+      user.updatedAtUtc = outcome.report.finishedAtUtc;
+      store.reports.unshift(outcome.report);
+      trimUserReports(user.id);
+      store.alerts.unshift({
+        id: `alt-${crypto.randomUUID()}`,
+        userId: user.id,
+        type: 'DAILY_SUMMARY',
+        title: 'Scan planifié terminé',
+        message: outcome.report.summaryText,
+        severity: 'INFO',
+        read: false,
+        createdAtUtc: outcome.report.finishedAtUtc,
+        isDemo: false,
+      });
+      appendAuditEvent(
+        user.id,
+        maskEmail(user.email),
+        'SCAN_SCHEDULED',
+        'SUCCESS',
+        `${outcome.evaluated} opportunité(s) analysée(s), ${outcome.confirmed} confirmée(s)`
+      );
+      await notifyTelegram(user, `USDT Growth Agent\n${outcome.report.summaryText}`);
+      results.push({ userId: user.id, status: 'SCANNED', reportId: outcome.report.id, confirmed: outcome.confirmed });
+    }
+
+    saveStore();
+    res.json({
+      ok: true,
+      scanned: results.filter((r) => r.status === 'SCANNED').length,
+      skipped: results.filter((r) => r.status === 'SKIPPED').length,
+      results,
+    });
+  } finally {
+    await releaseLock('scheduled-scan');
+  }
+});
+
 app.get('/api/v1/reports', requireAuth, (req: AuthedRequest, res: Response) => {
   const alerts = store.alerts.filter((a) => a.userId === req.user!.id);
   const auditEvents = store.auditEvents.filter((a) => a.userId === req.user!.id);
-  res.json({ reports: store.reports, alerts, auditEvents });
+  // Les rapports système (sans userId) restent partagés ; ceux d'un scan
+  // utilisateur ne sont visibles que par leur auteur.
+  const reports = store.reports.filter((r) => !r.userId || r.userId === req.user!.id);
+  res.json({ reports, alerts, auditEvents });
 });
 
-app.post('/api/v1/reports/run-scan', requireAuth, (req: AuthedRequest, res: Response) => {
-  const started = Date.now();
-  const enriched = enrichOpportunitiesForUser(req.user!);
-  const verifiedCount = enriched.filter((o) => o.eligibility === 'CONFIRMED').length;
-  const now = new Date().toISOString();
-  const report = {
-    id: `job-${crypto.randomUUID()}`,
-    jobName: 'Scan manuel d’opportunités & contrôle éligibilité',
-    startedAtUtc: new Date(started).toISOString(),
-    finishedAtUtc: now,
-    durationMs: Math.max(180, Date.now() - started + 240),
-    status: 'SUCCESS' as const,
-    sourcesSucceeded: ['OKX Official Announcements', 'Base Governance Portal', 'CoinGecko Public API'],
-    sourcesFailed: [],
-    opportunitiesVerifiedCount: verifiedCount,
-    summaryText:
-      verifiedCount === 0
-        ? '0 opportunité vérifiée éligible pour votre profil actuel (aucune source en erreur).'
-        : `${verifiedCount} opportunité(s) éligible(s) confirmée(s) pour le pays ${req.user!.country}.`,
-    isDemo: true,
-  };
+/** Conserve les 50 derniers rapports d'un utilisateur, sans toucher aux autres. */
+function trimUserReports(userId: string): void {
+  const mine = store.reports.filter((r) => r.userId === userId);
+  if (mine.length <= 50) return;
+  const excess = new Set(mine.slice(50).map((r) => r.id));
+  store.reports = store.reports.filter((r) => !excess.has(r.id));
+}
+
+/** Push Telegram si le compte l'a activé ; une panne d'envoi ne casse pas le scan. */
+async function notifyTelegram(user: StoredUser, text: string): Promise<void> {
+  if (!user.telegramEnabled || !user.telegramChatIdEncrypted || !telegramConfigured()) return;
+  const chatId = decryptSecretEnvelope(user.telegramChatIdEncrypted);
+  if (!chatId) {
+    appendAuditEvent(user.id, maskEmail(user.email), 'TELEGRAM_SEND', 'ERROR', 'chat_id indéchiffrable');
+    return;
+  }
+  const result = await sendTelegramMessage(chatId, text);
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'TELEGRAM_SEND',
+    result.ok ? 'SUCCESS' : 'ERROR',
+    result.ok ? 'Alerte Telegram envoyée' : `Échec Telegram: ${result.error ?? 'inconnu'}`
+  );
+}
+
+app.post('/api/v1/reports/run-scan', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const outcome = runOpportunityScan(
+    req.user!,
+    store.opportunities,
+    'Scan manuel d’opportunités & contrôle éligibilité'
+  );
+  const { report } = outcome;
   store.reports.unshift(report);
+  trimUserReports(req.user!.id);
+
   store.alerts.unshift({
     id: `alt-${crypto.randomUUID()}`,
     userId: req.user!.id,
@@ -2246,10 +2426,19 @@ app.post('/api/v1/reports/run-scan', requireAuth, (req: AuthedRequest, res: Resp
     message: report.summaryText,
     severity: 'INFO',
     read: false,
-    createdAtUtc: now,
+    createdAtUtc: report.finishedAtUtc,
     isDemo: req.user!.isDemo,
   });
+
+  appendAuditEvent(
+    req.user!.id,
+    maskEmail(req.user!.email),
+    'SCAN_RUN',
+    'SUCCESS',
+    `${outcome.evaluated} opportunité(s) analysée(s), ${outcome.confirmed} confirmée(s)`
+  );
   saveStore();
+  await notifyTelegram(req.user!, `USDT Growth Agent\n${report.summaryText}`);
   res.status(201).json({ report });
 });
 
@@ -2284,7 +2473,7 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
       userCountry: req.user!.country,
       portfolio,
       opportunities,
-      reports: store.reports,
+      reports: store.reports.filter((r) => !r.userId || r.userId === req.user!.id),
     });
     appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'AI_RESEARCH_QUERY', 'SUCCESS', 'Réponse sourcée générée');
     res.json(result);

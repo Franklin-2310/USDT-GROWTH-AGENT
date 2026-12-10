@@ -385,6 +385,8 @@ export interface AlertItem {
 
 export interface JobRunReport {
   id: string;
+  /** Renseigné pour un scan déclenché par un utilisateur ; absent pour un rapport système. */
+  userId?: string;
   jobName: string;
   startedAtUtc: string;
   finishedAtUtc: string;

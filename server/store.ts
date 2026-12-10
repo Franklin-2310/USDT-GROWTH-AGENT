@@ -30,6 +30,10 @@ export interface StoredUser extends UserProfile {
   mfaSecret: string | null;
   /** Empreintes SHA-256 des codes de secours TOTP, à usage unique. */
   mfaBackupCodes?: string[];
+  /** chat_id Telegram chiffré (enveloppe AES-256-GCM), jamais renvoyé au client. */
+  telegramChatIdEncrypted?: string;
+  /** Dernier scan planifié exécuté pour ce compte. */
+  lastScheduledScanAtUtc?: string;
 }
 
 export interface StoredSession extends SessionInfo {

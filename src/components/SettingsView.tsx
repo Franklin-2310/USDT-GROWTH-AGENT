@@ -55,6 +55,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; currentTestCode: string } | null>(null);
   const [mfaCodeInput, setMfaCodeInput] = useState('');
   const [mfaPasswordInput, setMfaPasswordInput] = useState('');
+  const [telegramChatId, setTelegramChatId] = useState('');
+  const [telegramBusy, setTelegramBusy] = useState(false);
   const [mfaBackupCodes, setMfaBackupCodes] = useState<string[]>([]);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -133,6 +135,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setFeedback({ type: 'success', msg: 'MFA TOTP activée. Conservez vos codes de secours.' });
     } catch (err) {
       setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Code TOTP invalide' });
+    }
+  };
+
+  const handleTelegramSetup = async () => {
+    setTelegramBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{ user: UserProfile }>('/api/v1/settings/telegram', {
+        method: 'POST',
+        body: JSON.stringify({ chatId: telegramChatId, enabled: true }),
+      });
+      onUpdated(res.user);
+      const test = await apiFetch<{ ok: boolean }>('/api/v1/settings/telegram/test', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setFeedback({
+        type: 'success',
+        msg: test.ok
+          ? 'chat_id enregistré (chiffré) et message de test envoyé.'
+          : 'chat_id enregistré, mais le message de test a échoué.',
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Enregistrement Telegram impossible.' });
+    } finally {
+      setTelegramBusy(false);
     }
   };
 
@@ -375,6 +403,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             placeholder="@mon_handle"
             className="w-full min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
           />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">chat_id Telegram</label>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              inputMode="numeric"
+              value={telegramChatId}
+              onChange={(e) => setTelegramChatId(e.target.value)}
+              placeholder="123456789"
+              className="flex-1 min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] font-mono text-sm text-[var(--text-primary)]"
+            />
+            <button
+              type="button"
+              onClick={handleTelegramSetup}
+              disabled={telegramBusy || !/^-?\d{5,20}$/.test(telegramChatId.trim())}
+              className="min-h-[44px] px-4 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] disabled:opacity-60 shrink-0"
+            >
+              Enregistrer et tester
+            </button>
+          </div>
+          <p className="text-[11px] text-[var(--text-muted)] mt-1">
+            Obtenez-le via @userinfobot. Stocké chiffré, jamais renvoyé en clair.
+          </p>
         </div>
 
         <div className="md:col-span-2 lg:col-span-3 flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-[var(--border-subtle)]">

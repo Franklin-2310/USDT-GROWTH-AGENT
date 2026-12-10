@@ -192,6 +192,26 @@ export function encryptSecretEnvelope(plaintext: string): string {
   });
 }
 
+/**
+ * Déchiffre une enveloppe produite par `encryptSecretEnvelope`.
+ * Retourne null si l'enveloppe est illisible (clé différente, donnée corrompue).
+ */
+export function decryptSecretEnvelope(envelope: string): string | null {
+  try {
+    const parsed = JSON.parse(envelope) as { alg?: string; iv?: string; tag?: string; ct?: string };
+    if (!parsed?.iv || !parsed?.tag || !parsed?.ct) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENVELOPE_KEY, Buffer.from(parsed.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(parsed.ct, 'base64')),
+      decipher.final(),
+    ]);
+    return plaintext.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
 // RFC 6238 TOTP helper
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 

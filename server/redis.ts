@@ -282,6 +282,48 @@ export async function recordAuthFailure(key: string): Promise<LockoutState> {
   }
 }
 
+// ============================================================
+// Verrous distribués (scans planifiés)
+// ============================================================
+
+const memoryLocks = new Map<string, number>();
+
+/** Acquiert un verrou exclusif avec expiration. false si déjà détenu. */
+export async function acquireLock(name: string, ttlSec: number): Promise<boolean> {
+  const key = `lock:${name}`;
+  if (!redisConfigured()) {
+    const now = Date.now();
+    for (const [entry, expiresAt] of memoryLocks) {
+      if (expiresAt <= now) memoryLocks.delete(entry);
+    }
+    if (memoryLocks.has(key)) return false;
+    memoryLocks.set(key, now + ttlSec * 1000);
+    return true;
+  }
+  try {
+    const [result] = await pipeline([['SET', key, String(Date.now()), 'NX', 'EX', ttlSec]]);
+    return result?.result === 'OK';
+  } catch (error) {
+    lastUpstashError = error instanceof Error ? error.message : String(error);
+    // Sans Upstash, on prend le verrou mémoire : mieux vaut un doublon rare qu'aucun scan.
+    const now = Date.now();
+    if (memoryLocks.has(key) && (memoryLocks.get(key) ?? 0) > now) return false;
+    memoryLocks.set(key, now + ttlSec * 1000);
+    return true;
+  }
+}
+
+export async function releaseLock(name: string): Promise<void> {
+  const key = `lock:${name}`;
+  memoryLocks.delete(key);
+  if (!redisConfigured()) return;
+  try {
+    await pipeline([['DEL', key]]);
+  } catch {
+    // le verrou expirera de lui-même
+  }
+}
+
 /**
  * Anti-rejeu TOTP : un même pas de temps (±1) ne peut être consommé qu'une
  * fois, y compris entre instances. Retourne false si le code a déjà servi.

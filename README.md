@@ -38,6 +38,8 @@ Renseigner ensuite `.env` :
 | `GEMINI_API_KEY` | selon usage | appels Gemini |
 | `RESEND_API_KEY` ou `BREVO_API_KEY` | pour l'e-mail | vérification d'adresse, reset |
 | `EMAIL_FROM` | pour l'e-mail | expéditeur affiché |
+| `TELEGRAM_BOT_TOKEN` | pour Telegram | alertes et message de test (sans lui : 503) |
+| `SCAN_TRIGGER_SECRET` | pour les scans planifiés | secret partagé de `POST /api/v1/internal/run-scheduled-scans` |
 | `APP_URL` | oui | URL publique (liens d'e-mail, canonical) |
 | `DATABASE_URL` | oui en prod | PostgreSQL (Neon) ; sans elle, mode mémoire volatile |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | recommandé | rate limiting distribué ; sinon compteur mémoire local |
@@ -120,6 +122,21 @@ présent dans les réglages.
 15 minutes, compteur stocké dans Upstash sous l'empreinte de l'e-mail (pas d'adresse en
 clair). Le verrou s'applique aussi aux adresses inexistantes, donc il ne révèle pas
 l'existence d'un compte ; une connexion réussie remet le compteur à zéro.
+
+## Scans et alertes
+
+Le scan (`POST /api/v1/reports/run-scan`) et le scan planifié
+(`POST /api/v1/internal/run-scheduled-scans`) passent par le même moteur
+(`server/scanner.ts`) : il applique le moteur d'éligibilité aux opportunités réelles et
+produit un rapport à partir de ces résultats, sans durée ni source inventée.
+
+La route interne s'authentifie par l'en-tête `x-scan-secret` (variable
+`SCAN_TRIGGER_SECRET`, 16 caractères minimum), hors session utilisateur, et prend un verrou
+Upstash pour éviter deux exécutions concurrentes. Sans secret configuré elle répond `503`.
+
+Les alertes Telegram utilisent le champ `chat_id` enregistré dans les réglages ; il est
+chiffré comme les identifiants exchange et jamais renvoyé en clair. Un échec d'envoi est
+journalisé mais ne fait pas échouer le scan.
 
 ## Vérification de l'environnement
 

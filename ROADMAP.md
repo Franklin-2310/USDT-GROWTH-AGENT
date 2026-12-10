@@ -102,14 +102,25 @@ lectures/écritures par requête est une étape dédiée, à faire avant de mont
 
 Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
-- [ ] **Alertes Telegram** : `POST /api/v1/settings/telegram` (stockage du chat_id chiffré), envoi via Bot API, `POST …/telegram/test`, journalisation des envois ; les champs existent déjà côté UI (`src/components/SettingsView.tsx:344-372`)
-- [ ] **Scans planifiés** : lire `scanFrequency`, exposer `POST /api/v1/internal/run-scheduled-scans` protégé par secret partagé, le déclencher par Cron Cloudflare ou QStash ; verrou Redis pour éviter les exécutions concurrentes
+- [x] **Alertes Telegram** : `POST /api/v1/settings/telegram` (chat_id chiffré AES-256-GCM,
+      vérifié non présent en clair en base), `POST …/telegram/test`, envoi Bot API avec
+      timeout, échec d'envoi journalisé sans casser le scan ; champ chat_id + bouton
+      « Enregistrer et tester » côté réglages
+- [x] **Scans planifiés** : `POST /api/v1/internal/run-scheduled-scans`, authentifié par
+      `x-scan-secret` (comparaison à temps constant), respect de `scanFrequency` par
+      `lastScheduledScanAtUtc`, verrou `lock:scheduled-scan` (409 si déjà en cours),
+      un rapport et une alerte par utilisateur, notification Telegram si activée
+- [ ] Déclencher le Cron Cloudflare / QStash en production (configuration, phase 8)
 - [ ] **Sync exchange réelle** : intégrer CCXT (lecture seule, `fetchBalance`/`fetchMyTrades`), chiffrer les clés (enveloppe existante), remplacer la mise à jour de `lastSyncAtUtc` seule ; timeouts, retry, circuit breaker
 - [ ] **Données de marché réelles** : remplacer les générateurs OHLCV synthétiques (`server/engines.ts:263`, `:316`) par un fournisseur historique (CoinGecko en cache Redis, ou Binance klines) avec cache et quotas
 - [ ] **Ingestion d'opportunités** : source réelle ou import CSV/admin au lieu du seed
-- [ ] **Rapports** : filtrer `GET /api/v1/reports` par `userId` (fuite inter-comptes) ; faire produire le rapport de `run-scan` par le moteur et non par un objet fabriqué
+- [x] **Rapports** : le rapport de `run-scan` est produit par le moteur (`server/scanner.ts`) —
+      durée réelle, sources issues des preuves, compteurs d'éligibilité — au lieu d'un objet
+      fabriqué ; `JobRunReport.userId` distingue un scan utilisateur d'un rapport système, et
+      `GET /reports` ne renvoie que les rapports système + ceux du demandeur (vérifié : B ne
+      voit pas le rapport de A)
 - [ ] **Changement d'e-mail** : double confirmation (ancien + nouveau) avec code
-- [ ] **Désactivation MFA** : exiger le mot de passe actuel (aujourd'hui non redemandé)
+- [x] **Désactivation MFA** : mot de passe actuel exigé (fait en 4.2), champ dédié côté UI
 - [ ] Vérifier le modèle Gemini (`'gemini-4-hydrogen'`, `server/gemini.ts:88`) et prévoir un mode dégradé sans clé
 
 **Porte de sortie** : chaque écran de l'UI a un effet serveur réel, aucun bouton « décoratif ».
