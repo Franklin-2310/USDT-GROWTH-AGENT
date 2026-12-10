@@ -1,6 +1,13 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  closeDatabase,
+  databaseConfigured,
+  loadAllRecords,
+  loadRecentAuditEvents,
+  runMigrations,
+  writeChanges,
+} from './db.ts';
+import type { AuditRow, UpsertOp } from './db.ts';
 import type {
   AlertItem,
   AuditEvent,
@@ -69,8 +76,7 @@ export interface StoreState {
   auditEvents: AuditEvent[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.join(DATA_DIR, 'usdt_growth_store.json');
+const AUDIT_EVENT_LIMIT = 500;
 
 function buildSeedOpportunities(): Opportunity[] {
   const now = Date.now();
@@ -309,24 +315,31 @@ function buildSeedReports(): JobRunReport[] {
   ];
 }
 
-function loadStore(): StoreState {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (fs.existsSync(STORE_PATH)) {
-    try {
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as StoreState;
-      if (parsed && Array.isArray(parsed.opportunities)) {
-        return {
-          ...parsed,
-          emailVerificationTokens: Array.isArray(parsed.emailVerificationTokens) ? parsed.emailVerificationTokens : [],
-          passwordResetTokens: Array.isArray(parsed.passwordResetTokens) ? parsed.passwordResetTokens : [],
-        };
-      }
-    } catch {
-      // Fallback to fresh store if corrupted
-    }
-  }
-  const initial: StoreState = {
+// Tables synchronisées vers Postgres. `auditEvents` est traité à part :
+// table dédiée, colonnes réelles, index sur l'utilisateur et la date.
+const TABLE_NAMES = [
+  'users',
+  'sessions',
+  'emailVerificationTokens',
+  'passwordResetTokens',
+  'exchanges',
+  'wallets',
+  'transfers',
+  'ledger',
+  'rewards',
+  'opportunities',
+  'opportunityActions',
+  'missions',
+  'backtests',
+  'paperOrders',
+  'alerts',
+  'reports',
+] as const;
+
+type TableName = (typeof TABLE_NAMES)[number];
+
+function createEmptyState(): StoreState {
+  return {
     users: [],
     sessions: [],
     emailVerificationTokens: [],
@@ -336,26 +349,223 @@ function loadStore(): StoreState {
     transfers: [],
     ledger: [],
     rewards: [],
-    opportunities: buildSeedOpportunities(),
+    opportunities: [],
     opportunityActions: [],
     missions: [],
     backtests: [],
     paperOrders: [],
     alerts: [],
-    reports: buildSeedReports(),
+    reports: [],
     auditEvents: [],
   };
-  saveStore(initial);
-  return initial;
 }
 
-export const store: StoreState = loadStore();
+/**
+ * Cache de travail en mémoire. Les handlers lisent et mutent ces tableaux
+ * de façon synchrone ; `saveStore()` planifie leur persistance.
+ * L'identité de l'objet est stable : on remplit les tableaux sur place.
+ */
+export const store: StoreState = createEmptyState();
 
-export function saveStore(state: StoreState = store): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpPath = `${STORE_PATH}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+let persistedSignatures = new Map<string, string>();
+let dirty = false;
+let flushTimer: NodeJS.Timeout | null = null;
+let flushChain: Promise<void> = Promise.resolve();
+
+function hashRecord(record: unknown): string {
+  return crypto.createHash('sha1').update(JSON.stringify(record) ?? '').digest('hex');
+}
+
+function recordIdentity(table: string, record: any): { key: string; id: string; userId: string | null } {
+  const userId = typeof record?.userId === 'string' ? record.userId : null;
+  if (typeof record?.id === 'string' && record.id.length > 0) {
+    return { key: `${table}:${record.id}`, id: record.id, userId };
+  }
+  if (table === 'opportunityActions' && record?.userId && record?.opportunityId) {
+    const id = `${record.userId}:${record.opportunityId}`;
+    return { key: `${table}:${id}`, id, userId };
+  }
+  const id = hashRecord(record);
+  return { key: `${table}:${id}`, id, userId };
+}
+
+function buildSignatures(): Map<string, string> {
+  const signatures = new Map<string, string>();
+  for (const table of TABLE_NAMES) {
+    for (const record of store[table] as any[]) {
+      signatures.set(recordIdentity(table, record).key, hashRecord(record));
+    }
+  }
+  for (const event of store.auditEvents) {
+    signatures.set(`auditEvents:${event.id}`, hashRecord(event));
+  }
+  return signatures;
+}
+
+export function storageDriver(): 'POSTGRES' | 'MEMORY' {
+  return databaseConfigured() ? 'POSTGRES' : 'MEMORY';
+}
+
+export function hasPendingWrites(): boolean {
+  return dirty;
+}
+
+/**
+ * Charge l'état depuis Postgres et applique les migrations.
+ * À appeler une seule fois, avant d'écouter le port HTTP.
+ */
+export async function initStore(): Promise<void> {
+  for (const table of TABLE_NAMES) {
+    (store as any)[table] = [];
+  }
+  store.auditEvents = [];
+
+  if (!databaseConfigured()) {
+    store.opportunities.push(...buildSeedOpportunities());
+    store.reports.push(...buildSeedReports());
+    console.warn('[store] DATABASE_URL absent : mode mémoire non persistant.');
+    return;
+  }
+
+  await runMigrations();
+
+  const rows = await loadAllRecords();
+  for (const row of rows) {
+    const table = (store as any)[row.store_name];
+    if (Array.isArray(table)) {
+      table.push(row.payload);
+    }
+  }
+
+  store.auditEvents = (await loadRecentAuditEvents(AUDIT_EVENT_LIMIT)).map((row) => ({
+    id: row.id,
+    userId: row.userId,
+    actorMasked: row.actorMasked,
+    action: row.action,
+    result: row.result,
+    detail: row.detail,
+    timestampUtc: row.createdAtUtc,
+  }));
+
+  // Les signatures reflètent l'état réellement lu en base : ce qui suit
+  // (seed initial) sera donc bien détecté comme non persisté.
+  persistedSignatures = buildSignatures();
+
+  // Première initialisation : on insère les données de démonstration.
+  if (store.opportunities.length === 0) {
+    store.opportunities.push(...buildSeedOpportunities());
+  }
+  if (store.reports.length === 0) {
+    store.reports.push(...buildSeedReports());
+  }
+
+  dirty = true;
+  await flushStore();
+
+  console.log(
+    `[store] état chargé depuis Postgres : ${store.users.length} utilisateur(s), ${store.auditEvents.length} événement(s) d'audit.`
+  );
+}
+
+async function persistSnapshot(): Promise<void> {
+  if (!databaseConfigured() || !dirty) return;
+  dirty = false;
+
+  const nextSignatures = new Map<string, string>();
+  const upserts: UpsertOp[] = [];
+  const auditUpserts: AuditRow[] = [];
+  const auditDeletes: string[] = [];
+  const deletesByStore = new Map<string, string[]>();
+
+  for (const table of TABLE_NAMES) {
+    for (const record of store[table] as any[]) {
+      const identity = recordIdentity(table, record);
+      const hash = hashRecord(record);
+      nextSignatures.set(identity.key, hash);
+      if (persistedSignatures.get(identity.key) === hash) continue;
+      upserts.push({
+        storeName: table,
+        id: identity.id,
+        userId: identity.userId,
+        payload: record,
+      });
+    }
+  }
+
+  for (const event of store.auditEvents) {
+    const key = `auditEvents:${event.id}`;
+    const hash = hashRecord(event);
+    nextSignatures.set(key, hash);
+    if (persistedSignatures.get(key) === hash) continue;
+    auditUpserts.push({
+      id: event.id,
+      userId: event.userId,
+      actorMasked: event.actorMasked,
+      action: event.action,
+      result: event.result,
+      detail: event.detail,
+      createdAtUtc: event.timestampUtc,
+    });
+  }
+
+  for (const key of persistedSignatures.keys()) {
+    if (nextSignatures.has(key)) continue;
+    const separator = key.indexOf(':');
+    const table = key.slice(0, separator);
+    const id = key.slice(separator + 1);
+    if (table === 'auditEvents') {
+      auditDeletes.push(id);
+      continue;
+    }
+    const bucket = deletesByStore.get(table) ?? [];
+    bucket.push(id);
+    deletesByStore.set(table, bucket);
+  }
+
+  try {
+    await writeChanges(upserts, auditUpserts, deletesByStore, auditDeletes);
+    persistedSignatures = nextSignatures;
+  } catch (error) {
+    dirty = true;
+    console.error('[store] échec de persistance, nouvelle tentative planifiée:', error);
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        void flushStore();
+      }, 2_000);
+    }
+  }
+}
+
+/**
+ * Persiste les changements en attente. Les appels sont sérialisés.
+ */
+export async function flushStore(): Promise<void> {
+  flushChain = flushChain.then(persistSnapshot, persistSnapshot);
+  return flushChain;
+}
+
+/**
+ * Marque l'état comme modifié et planifie une écriture groupée.
+ * Signature conservée : les handlers existants restent synchrones.
+ */
+export function saveStore(_state: StoreState = store): void {
+  dirty = true;
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flushStore();
+  }, 150);
+}
+
+/** Vide les écritures en attente puis ferme le pool. */
+export async function closeStore(): Promise<void> {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  await flushStore().catch(() => undefined);
+  await closeDatabase();
 }
 
 export function appendAuditEvent(
@@ -374,8 +584,8 @@ export function appendAuditEvent(
     detail,
     timestampUtc: new Date().toISOString(),
   });
-  if (store.auditEvents.length > 500) {
-    store.auditEvents.length = 500;
+  if (store.auditEvents.length > AUDIT_EVENT_LIMIT) {
+    store.auditEvents.length = AUDIT_EVENT_LIMIT;
   }
   saveStore();
 }

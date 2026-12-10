@@ -64,19 +64,35 @@ Rien ne se construit tant que `npm install` échoue.
 
 ## Phase 2 — Persistance réelle (Neon + Upstash)
 
-- [ ] Créer le projet Neon, récupérer la chaîne **poolée** (`-pooler`), créer une branche `preview`
-- [ ] Concevoir le schéma : `users`, `sessions`, `exchange_connections`, `opportunities`, `scans`, `reports`, `audit_events`, `verification_codes`, `password_resets`
-- [ ] Écrire `server/db.ts` (client `pg` ou `@neondatabase/serverless`) avec pool unique et `statement_timeout`
-- [ ] Migrations versionnées (SQL appliqués par script ou outil type `node-pg-migrate`)
-- [ ] Réécrire `server/store.ts` : conserver l'interface publique, remplacer `saveStore()`/`readFileSync` par des requêtes SQL ; supprimer les 5 opportunités seedées en dur (`server/store.ts:83+`) au profit d'un seed de démo explicite
-- [ ] Corriger la charge d'écriture : `appendAuditEvent` déclenche aujourd'hui un `saveStore()` par événement → une `INSERT` par événement, sans réécriture globale
-- [ ] Sessions : remplacer la signature stateless par un identifiant opaque en Upstash (TTL = durée de session), ce qui permet révocation et déconnexion globale
-- [ ] Rate limiting : remplacer la `Map` mémoire (`server.ts:153`, perdue à chaque cold start) par un compteur Upstash avec fenêtre glissante, par IP **et** par compte
-- [ ] Passage de `storageDriver: 'LOCAL_JSON_PREVIEW'` à `'POSTGRES'` dans `getSecurityReadiness()` (`server.ts:131`)
-- [ ] Script de migration des données locales existantes vers Postgres (si tu as des comptes de test à garder)
-- [ ] `healthcheck` : vérifier DB + Redis et renvoyer 503 si l'un est indisponible
+État : **implémenté et vérifié** contre PostgreSQL 18 (instance jetable locale). Il ne
+manque que la création du projet Neon et le renseignement de `DATABASE_URL`.
 
-**Porte de sortie** : redémarrer le serveur ne perd aucune donnée ; deux instances simultanées voient le même état.
+- [x] Schéma versionné [`db/schema.sql`](./db/schema.sql) : `app_records` (entités + index
+      par utilisateur), `audit_events` (colonnes réelles, append-only), `schema_migrations`
+- [x] Unicité e-mail insensible à la casse garantie par un index unique en base
+- [x] `server/db.ts` : pool unique `pg`, TLS hors localhost, migrations idempotentes au
+      démarrage, écritures groupées en une transaction
+- [x] `server/store.ts` réécrit : interface publique inchangée (`store`, `saveStore`,
+      `appendAuditEvent`), persistance incrémentale par différences
+- [x] Journal d'audit : une `INSERT` par événement, sans réécriture globale ; purge au-delà
+      de 500 entrées
+- [x] `storageDriver` expose `POSTGRES` ou `MEMORY` dans `getSecurityReadiness()`
+- [x] Rate limiting `server/redis.ts` : Upstash REST en pipeline `INCR` + `EXPIRE NX`,
+      repli mémoire explicite si non configuré ou en erreur (fail-open journalisé)
+- [x] `GET /healthz` et `GET /readyz` (503 si Postgres ou Upstash injoignable)
+- [ ] Créer le projet Neon, renseigner la chaîne **poolée** (`-pooler`) — action utilisateur
+- [ ] Rate limiting par **compte** en plus de l'IP (nécessite l'e-mail normalisé avant
+      l'appel, donc à faire avec la refonte de l'authentification en 4.2)
+- [ ] Sessions : la signature HMAC reste en place ; la session est persistée en base et
+      donc survit au redémarrage. Le passage à un identifiant opaque révocable est traité
+      en 4.2, avec le reste de l'authentification
+- [ ] Script de migration des données locales : sans objet, aucun fichier
+      `data/usdt_growth_store.json` n'était présent
+
+**Porte de sortie** : atteinte pour la durabilité (redémarrage sans perte, vérifié :
+inscription → redémarrage → connexion OK). **Non atteinte** pour le multi-instances :
+le cache est par processus, il faut une seule instance serveur. Le passage à des
+lectures/écritures par requête est une étape dédiée, à faire avant de monter en charge.
 
 ---
 

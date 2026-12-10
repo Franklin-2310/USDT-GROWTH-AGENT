@@ -6,11 +6,16 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   appendAuditEvent,
+  closeStore,
+  initStore,
   saveStore,
+  storageDriver,
   store,
   type StoredExchange,
   type StoredUser,
 } from './server/store.ts';
+import { databaseConfigured, pingDatabase } from './server/db.ts';
+import { checkRateLimit, pingRedis, rateLimitDriver, redisConfigured } from './server/redis.ts';
 import {
   encryptSecretEnvelope,
   generateSixDigitCode,
@@ -133,7 +138,9 @@ function getSecurityReadiness() {
     persistentEnvelopeKey: Boolean(process.env.ENVELOPE_MASTER_KEY),
     mailProvider: getMailProviderName(),
     mailConfigured: isMailProviderConfigured(),
-    storageDriver: 'LOCAL_JSON_PREVIEW' as const,
+    storageDriver: storageDriver(),
+    databaseConfigured: databaseConfigured(),
+    rateLimitDriver: rateLimitDriver(),
   };
 }
 
@@ -150,20 +157,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 app.use(express.json({ limit: '1mb' }));
 
-// Simple in-memory rate limiter for auth routes
-const authAttempts = new Map<string, { count: number; resetAt: number }>();
-function rateLimitAuth(req: Request, res: Response, next: NextFunction): void {
-  const key = req.ip || 'unknown';
-  const now = Date.now();
-  const entry = authAttempts.get(key);
-  if (entry && entry.resetAt > now) {
-    if (entry.count >= 25) {
-      res.status(429).json({ error: 'Trop de tentatives. Réessayez dans une minute.' });
-      return;
-    }
-    entry.count++;
-  } else {
-    authAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+// Rate limiting des routes d'authentification.
+// Compteur distribué via Upstash ; repli mémoire si non configuré ou en erreur.
+async function rateLimitAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const result = await checkRateLimit(`auth:${req.ip || 'unknown'}`, 25, 60);
+  if (!result.allowed) {
+    res.setHeader('Retry-After', String(result.retryAfterSec));
+    res.status(429).json({ error: 'Trop de tentatives. Réessayez dans une minute.' });
+    return;
   }
   next();
 }
@@ -269,6 +270,23 @@ async function issueEmailVerificationForUser(req: Request, user: StoredUser) {
 
 app.get('/api/v1/health', (_req: Request, res: Response) => {
   res.json({ ok: true, securityStatus: getSecurityReadiness() });
+});
+
+// Sonde de vie : le processus répond.
+app.get('/healthz', (_req: Request, res: Response) => {
+  res.json({ ok: true, uptimeSec: Math.round(process.uptime()) });
+});
+
+// Sonde de disponibilité : dépendances réellement joignables.
+app.get('/readyz', async (_req: Request, res: Response) => {
+  const databaseOk = databaseConfigured() ? await pingDatabase() : false;
+  const redisOk = redisConfigured() ? await pingRedis() : false;
+  const ready = databaseOk && (redisConfigured() ? redisOk : true);
+  res.status(ready ? 200 : 503).json({
+    ready,
+    database: databaseConfigured() ? (databaseOk ? 'up' : 'down') : 'not_configured',
+    rateLimit: redisConfigured() ? (redisOk ? 'upstash' : 'degraded') : 'memory',
+  });
 });
 
 app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Response) => {
@@ -2188,6 +2206,9 @@ app.get('/sitemap.xml', (req: Request, res: Response) => {
 async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
 
+  // Chargement de l'état persistant avant d'accepter la moindre requête.
+  await initStore();
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2211,6 +2232,17 @@ async function startServer(): Promise<void> {
       }
     });
   }
+
+  const shutdown = (signal: string) => {
+    console.log(`[server] ${signal} reçu : arrêt en cours.`);
+    httpServer.close(() => {
+      void closeStore().finally(() => process.exit(0));
+    });
+    // Filet de sécurité si une connexion reste ouverte.
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`USDT Growth Agent server running on http://0.0.0.0:${PORT}`);

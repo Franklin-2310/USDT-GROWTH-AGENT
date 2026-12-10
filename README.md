@@ -39,6 +39,9 @@ Renseigner ensuite `.env` :
 | `RESEND_API_KEY` ou `BREVO_API_KEY` | pour l'e-mail | vérification d'adresse, reset |
 | `EMAIL_FROM` | pour l'e-mail | expéditeur affiché |
 | `APP_URL` | oui | URL publique (liens d'e-mail, canonical) |
+| `DATABASE_URL` | oui en prod | PostgreSQL (Neon) ; sans elle, mode mémoire volatile |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | recommandé | rate limiting distribué ; sinon compteur mémoire local |
+| `DATABASE_POOL_MAX` | non | défaut `5` |
 | `PORT` | non | défaut `3000` |
 
 Génération d'un secret :
@@ -66,10 +69,28 @@ npm run test:qa
 Il n'existe pas encore de suite de tests unitaires : `test:qa` est le seul test automatisé.
 Les tests d'intégration API arrivent en phase 7.
 
+## Persistance
+
+Les données vivent dans PostgreSQL (Neon). Le serveur charge l'état en mémoire au
+démarrage, sert les requêtes depuis ce cache, puis persiste les changements par lots
+(150 ms de regroupement) dans une transaction : table `app_records` pour les entités,
+table `audit_events` pour le journal d'audit (append-only, indexé par utilisateur).
+
+Le schéma est appliqué automatiquement au démarrage depuis [`db/schema.sql`](./db/schema.sql)
+(script idempotent, versionné dans `schema_migrations`). Les données de démonstration
+sont insérées à la première initialisation d'une base vide.
+
+Limite assumée de cette étape : le cache est par processus. Une seule instance serveur
+à la fois ; le passage multi-instances (lecture/écriture par requête) fera l'objet d'une
+étape ultérieure. Sans `DATABASE_URL`, le serveur démarre en mode mémoire et le signale.
+
 ## Vérification de l'environnement
 
-`GET /api/v1/security/readiness` (authentifié) indique si les secrets persistants et le
-fournisseur d'e-mail sont configurés, et quel est le driver de stockage actif.
+- `GET /healthz` — le processus répond (sonde de vie Render).
+- `GET /readyz` — PostgreSQL et Upstash réellement joignables ; `503` sinon (sonde de
+  disponibilité).
+- `GET /api/v1/security/readiness` (authentifié) — secrets persistants, fournisseur
+  d'e-mail, drivers de stockage et de rate limiting.
 
 ## Déploiement
 
@@ -79,5 +100,7 @@ Voir phases 8 et 9 de [`ROADMAP.md`](./ROADMAP.md).
 ## Sécurité
 
 Aucun secret ne doit être commité : `.gitignore` exclut déjà `.env*` et `data/`.
+L'unicité des e-mails (insensible à la casse) est garantie par un index unique en base,
+pas seulement par la logique applicative.
 La phase 4 de la roadmap détaille le durcissement (fail-fast des secrets, CSP, sessions
 révocables, RGPD).
