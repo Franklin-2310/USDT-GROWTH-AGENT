@@ -1610,6 +1610,13 @@ app.post('/api/v1/settings/telegram', requireAuth, (req: AuthedRequest, res: Res
   const u = req.user!;
   const { chatId, enabled } = req.body ?? {};
 
+  // Un compte DEMO est créé sans mot de passe : il ne doit jamais pouvoir
+  // faire envoyer des messages par le bot réel (vecteur de spam).
+  if (u.isDemo) {
+    res.status(400).json({ error: 'Action indisponible en mode DEMO.' });
+    return;
+  }
+
   if (!telegramConfigured()) {
     res.status(503).json({
       error: 'Envoi Telegram non configuré sur ce serveur (TELEGRAM_BOT_TOKEN manquant).',
@@ -1639,6 +1646,10 @@ app.post('/api/v1/settings/telegram', requireAuth, (req: AuthedRequest, res: Res
 
 app.post('/api/v1/settings/telegram/test', requireAuth, async (req: AuthedRequest, res: Response) => {
   const u = req.user!;
+  if (u.isDemo) {
+    res.status(400).json({ error: 'Action indisponible en mode DEMO.' });
+    return;
+  }
   if (!u.telegramChatIdEncrypted) {
     res.status(400).json({ error: 'Aucun chat_id enregistré. Enregistrez-le d’abord.' });
     return;

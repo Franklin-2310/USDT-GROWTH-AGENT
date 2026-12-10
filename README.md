@@ -171,6 +171,15 @@ le bot doit être membre et administrateur pour un canal).
 Sans `TELEGRAM_BOT_TOKEN`, la route `/api/v1/settings/telegram/test` répond `503` : c'est
 le comportement attendu, pas une panne.
 
+Le bot de ce projet existe déjà : **@usdt_growth_bot** (nom affiché « USDT Growth Agent »),
+identifiant `9085364810`. Seul le jeton doit être fourni au serveur, via
+`TELEGRAM_BOT_TOKEN` ; il n'est jamais écrit dans le code.
+
+Les comptes DEMO ne peuvent pas configurer Telegram : les routes `/api/v1/settings/telegram`
+et `/api/v1/settings/telegram/test` répondent `400` (`Action indisponible en mode DEMO.`).
+Un compte de démonstration se crée sans mot de passe ; sans cette règle, n'importe quel
+visiteur pourrait faire envoyer des messages par le bot réel.
+
 ## Synchronisation exchange et données de marché
 
 - **Soldes exchange** : `POST /api/v1/exchanges/:id/sync` appelle CCXT en lecture seule
