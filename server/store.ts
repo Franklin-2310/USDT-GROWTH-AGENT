@@ -32,6 +32,9 @@ export interface StoredUser extends UserProfile {
 
 export interface StoredSession extends SessionInfo {
   userId: string;
+  /** Empreinte HMAC du jeton opaque ; le jeton en clair n'est jamais stocké. */
+  tokenHash: string;
+  expiresAtUtc: string;
 }
 
 export interface StoredExchange extends ExchangeConnection {

@@ -90,6 +90,22 @@ Limite assumée de cette étape : le cache est par processus. Une seule instance
 à la fois ; le passage multi-instances (lecture/écriture par requête) fera l'objet d'une
 étape ultérieure. Sans `DATABASE_URL`, le serveur démarre en mode mémoire et le signale.
 
+## Authentification
+
+**Sessions** — le client reçoit un jeton opaque de 256 bits (aucune donnée lisible, aucune
+signature stateless). La table `sessions` conserve seulement l'empreinte HMAC du jeton et
+une date d'expiration (7 jours). Conséquence : supprimer la ligne révoque réellement le
+jeton, et `tokenHash` n'est jamais renvoyé par l'API.
+
+**Mot de passe** — 10 caractères minimum, refus des mots de passe courants et des mots de
+passe contenant l'adresse e-mail (`server/authPolicy.ts`). La règle s'applique à
+l'inscription, au changement et à la réinitialisation.
+
+**Verrouillage progressif** — 5 échecs consécutifs sur un compte bloquent la connexion
+15 minutes, compteur stocké dans Upstash sous l'empreinte de l'e-mail (pas d'adresse en
+clair). Le verrou s'applique aussi aux adresses inexistantes, donc il ne révèle pas
+l'existence d'un compte ; une connexion réussie remet le compteur à zéro.
+
 ## Vérification de l'environnement
 
 - `GET /healthz` — le processus répond (sonde de vie Render).

@@ -12,34 +12,41 @@ import {
   storageDriver,
   store,
   type StoredExchange,
+  type StoredSession,
   type StoredUser,
 } from './server/store.ts';
 import { databaseConfigured, getLastDatabaseError, pingDatabase } from './server/db.ts';
 import {
+  AUTH_FAILURE_THRESHOLD,
   checkRateLimit,
+  clearAuthFailures,
   getLastRedisError,
+  getLockout,
   pingRedis,
   rateLimitDriver,
+  recordAuthFailure,
   redisConfigured,
 } from './server/redis.ts';
 import {
   assertProductionSecrets,
   auditSecrets,
   encryptSecretEnvelope,
+  generateSessionToken,
   generateSixDigitCode,
   generateTotpCode,
   generateTotpSecret,
   generateUrlToken,
   hashPassword,
+  hashSessionToken,
+  sessionExpiryFromNow,
   warnIfEphemeralSecrets,
   maskEmail,
   maskKeyId,
   sha256Hex,
-  signSessionToken,
   verifyPassword,
-  verifySessionToken,
   verifyTotpCode,
 } from './server/crypto.ts';
+import { PASSWORD_POLICY_TEXT, validatePassword } from './server/authPolicy.ts';
 import {
   getMailProviderName,
   isMailProviderConfigured,
@@ -194,6 +201,39 @@ function stripExchangeSecret(ex: StoredExchange): ExchangeConnection {
   return safe;
 }
 
+/**
+ * Crée une session révocable : le client reçoit un jeton opaque, la base
+ * conserve uniquement son empreinte HMAC et une date d'expiration.
+ */
+function createSession(req: Request, userId: string): { session: StoredSession; token: string } {
+  const now = new Date().toISOString();
+  const token = generateSessionToken();
+  const session: StoredSession = {
+    id: `ses-${crypto.randomUUID()}`,
+    userId,
+    tokenHash: hashSessionToken(token),
+    expiresAtUtc: sessionExpiryFromNow(),
+    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
+    createdAtUtc: now,
+    lastActiveAtUtc: now,
+    isCurrent: true,
+  };
+  store.sessions.push(session);
+  return { session, token };
+}
+
+/** Vue publique d'une session : jamais l'empreinte du jeton. */
+function publicSessionView(session: StoredSession, currentSessionId?: string) {
+  return {
+    id: session.id,
+    userAgent: session.userAgent,
+    createdAtUtc: session.createdAtUtc,
+    lastActiveAtUtc: session.lastActiveAtUtc,
+    expiresAtUtc: session.expiresAtUtc,
+    isCurrent: session.id === currentSessionId,
+  };
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization;
   const bearerToken = header && header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : null;
@@ -223,17 +263,19 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     }
   }
 
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Session expirée ou invalide.' });
-    return;
-  }
-  const session = store.sessions.find((s) => s.id === payload.sid && s.userId === payload.sub);
+  // Le jeton est opaque : seule son empreinte est comparée à la base.
+  const session = store.sessions.find((s) => s.tokenHash === hashSessionToken(token));
   if (!session) {
-    res.status(401).json({ error: 'Session révoquée.' });
+    res.status(401).json({ error: 'Session expirée ou révoquée.' });
     return;
   }
-  const user = store.users.find((u) => u.id === payload.sub);
+  if (new Date(session.expiresAtUtc).getTime() <= Date.now()) {
+    store.sessions = store.sessions.filter((s) => s.id !== session.id);
+    saveStore();
+    res.status(401).json({ error: 'Session expirée.' });
+    return;
+  }
+  const user = store.users.find((u) => u.id === session.userId);
   if (!user) {
     res.status(401).json({ error: 'Compte introuvable.' });
     return;
@@ -309,11 +351,12 @@ app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Respo
     res.status(400).json({ error: 'Adresse e-mail invalide.' });
     return;
   }
-  if (typeof password !== 'string' || password.trim().length < 8) {
-    res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
+  const normalizedEmail = email.trim().toLowerCase();
+  const passwordError = validatePassword(password, normalizedEmail);
+  if (passwordError) {
+    res.status(400).json({ error: passwordError, passwordPolicy: PASSWORD_POLICY_TEXT });
     return;
   }
-  const normalizedEmail = email.trim().toLowerCase();
   if (store.users.some((u) => u.email === normalizedEmail)) {
     res.status(409).json({ error: 'Un compte existe déjà avec cet e-mail.' });
     return;
@@ -348,16 +391,8 @@ app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Respo
     updatedAtUtc: now,
   };
 
-  const sessionId = `ses-${crypto.randomUUID()}`;
   store.users.push(newUser);
-  store.sessions.push({
-    id: sessionId,
-    userId,
-    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
-    createdAtUtc: now,
-    lastActiveAtUtc: now,
-    isCurrent: true,
-  });
+  const { session: newSession, token } = createSession(req, userId);
 
   store.alerts.unshift({
     id: `alt-${crypto.randomUUID()}`,
@@ -377,7 +412,7 @@ app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Respo
   } catch (err) {
     // Roll back user/session creation if production mail delivery fails
     store.users = store.users.filter((u) => u.id !== userId);
-    store.sessions = store.sessions.filter((s) => s.id !== sessionId);
+    store.sessions = store.sessions.filter((s) => s.id !== newSession.id);
     store.emailVerificationTokens = store.emailVerificationTokens.filter((t) => t.userId !== userId);
     store.alerts = store.alerts.filter((a) => a.userId !== userId);
     res.status(502).json({
@@ -394,42 +429,60 @@ app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Respo
     'SUCCESS',
     `Compte créé · vérification e-mail envoyée (${verificationDelivery.provider})`
   );
-  const token = signSessionToken(userId, sessionId);
   setSessionCookie(req, res, token);
   res.status(201).json({ token, user: sanitizeUser(newUser), verificationDelivery });
 });
 
-app.post('/api/v1/auth/login', rateLimitAuth, (req: Request, res: Response) => {
+app.post('/api/v1/auth/login', rateLimitAuth, async (req: Request, res: Response) => {
   const { email, password, totpCode } = req.body ?? {};
   if (typeof email !== 'string' || typeof password !== 'string') {
     res.status(400).json({ error: 'Identifiants requis.' });
     return;
   }
   const normalizedEmail = email.trim().toLowerCase();
+  // Clé de verrouillage : empreinte de l'e-mail, pour ne pas stocker d'e-mail
+  // en clair côté Upstash. Le verrou s'applique aussi aux comptes inexistants,
+  // sans révéler leur existence.
+  const lockoutKey = sha256Hex(normalizedEmail);
+  const existingLockout = await getLockout(lockoutKey);
+  if (existingLockout.locked) {
+    res.setHeader('Retry-After', String(existingLockout.retryAfterSec));
+    res.status(429).json({
+      error: 'Trop de tentatives échouées. Connexion temporairement bloquée.',
+      retryAfterSec: existingLockout.retryAfterSec,
+    });
+    return;
+  }
+
   const user = store.users.find((u) => u.email === normalizedEmail);
   if (!user || !verifyPassword(password, user.passwordHash)) {
-    res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
+    const state = await recordAuthFailure(lockoutKey);
+    if (state.locked) {
+      res.setHeader('Retry-After', String(state.retryAfterSec));
+      res.status(429).json({
+        error: 'Trop de tentatives échouées. Connexion temporairement bloquée.',
+        retryAfterSec: state.retryAfterSec,
+      });
+      return;
+    }
+    res.status(401).json({
+      error: 'E-mail ou mot de passe incorrect.',
+      attemptsRemaining: Math.max(0, AUTH_FAILURE_THRESHOLD - state.failures),
+    });
     return;
   }
   if (user.mfaEnabled && user.mfaSecret) {
     if (typeof totpCode !== 'string' || !verifyTotpCode(user.mfaSecret, totpCode)) {
+      const state = await recordAuthFailure(lockoutKey);
+      res.setHeader('Retry-After', String(state.retryAfterSec));
       res.status(403).json({ error: 'Code MFA TOTP requis ou invalide.', mfaRequired: true });
       return;
     }
   }
-  const now = new Date().toISOString();
-  const sessionId = `ses-${crypto.randomUUID()}`;
-  store.sessions.push({
-    id: sessionId,
-    userId: user.id,
-    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
-    createdAtUtc: now,
-    lastActiveAtUtc: now,
-    isCurrent: true,
-  });
+  await clearAuthFailures(lockoutKey);
+  const { token } = createSession(req, user.id);
   saveStore();
   appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_LOGIN', 'SUCCESS', 'Connexion session sécurisée');
-  const token = signSessionToken(user.id, sessionId);
   setSessionCookie(req, res, token);
   res.json({ token, user: sanitizeUser(user) });
 });
@@ -473,15 +526,7 @@ app.post('/api/v1/auth/demo', rateLimitAuth, (req: Request, res: Response) => {
   };
   store.users.push(demoUser);
 
-  const sessionId = `ses-${crypto.randomUUID()}`;
-  store.sessions.push({
-    id: sessionId,
-    userId,
-    userAgent: String(req.headers['user-agent'] || 'Workspace DEMO').slice(0, 120),
-    createdAtUtc: now,
-    lastActiveAtUtc: now,
-    isCurrent: true,
-  });
+  const { token: demoToken } = createSession(req, userId);
 
   // Seed DEMO OKX Read-only exchange
   store.exchanges.push({
@@ -729,9 +774,8 @@ app.post('/api/v1/auth/demo', rateLimitAuth, (req: Request, res: Response) => {
 
   saveStore();
   appendAuditEvent(userId, maskEmail(demoEmail), 'AUTH_DEMO_SESSION', 'SUCCESS', 'Session DEMO isolée ouverte');
-  const token = signSessionToken(userId, sessionId);
-  setSessionCookie(req, res, token);
-  res.json({ token, user: sanitizeUser(demoUser) });
+  setSessionCookie(req, res, demoToken);
+  res.json({ token: demoToken, user: sanitizeUser(demoUser) });
 });
 
 app.get('/api/v1/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -805,18 +849,9 @@ app.post('/api/v1/auth/verify-email-link', rateLimitAuth, (req: Request, res: Re
   user.emailVerified = true;
   user.updatedAtUtc = now;
 
-  const sessionId = `ses-${crypto.randomUUID()}`;
-  store.sessions.push({
-    id: sessionId,
-    userId: user.id,
-    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
-    createdAtUtc: now,
-    lastActiveAtUtc: now,
-    isCurrent: true,
-  });
+  const { token: sessionToken } = createSession(req, user.id);
   saveStore();
   appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_EMAIL_VERIFY_LINK', 'SUCCESS', 'E-mail confirmé par lien');
-  const sessionToken = signSessionToken(user.id, sessionId);
   setSessionCookie(req, res, sessionToken);
   res.json({ token: sessionToken, user: sanitizeUser(user) });
 });
@@ -923,7 +958,7 @@ app.post('/api/v1/auth/forgot-password', rateLimitAuth, async (req: Request, res
 
 app.post('/api/v1/auth/reset-password', rateLimitAuth, (req: Request, res: Response) => {
   const { email, code, token, newPassword } = req.body ?? {};
-  if (typeof newPassword !== 'string' || newPassword.trim().length < 8) {
+  if (typeof newPassword !== 'string' || newPassword.length < 8) {
     res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' });
     return;
   }
@@ -963,6 +998,12 @@ app.post('/api/v1/auth/reset-password', rateLimitAuth, (req: Request, res: Respo
     return;
   }
 
+  const resetPasswordError = validatePassword(newPassword, targetUser.email);
+  if (resetPasswordError) {
+    res.status(400).json({ error: resetPasswordError, passwordPolicy: PASSWORD_POLICY_TEXT });
+    return;
+  }
+
   const now = new Date().toISOString();
   record.usedAtUtc = now;
   targetUser.passwordHash = hashPassword(newPassword);
@@ -993,8 +1034,9 @@ app.post('/api/v1/auth/change-password', requireAuth, (req: AuthedRequest, res: 
     res.status(403).json({ error: 'Mot de passe actuel incorrect.' });
     return;
   }
-  if (typeof newPassword !== 'string' || newPassword.trim().length < 8) {
-    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' });
+  const changePasswordError = validatePassword(newPassword, user.email);
+  if (changePasswordError) {
+    res.status(400).json({ error: changePasswordError, passwordPolicy: PASSWORD_POLICY_TEXT });
     return;
   }
   user.passwordHash = hashPassword(newPassword);
@@ -1016,7 +1058,7 @@ app.post('/api/v1/auth/logout', requireAuth, (req: AuthedRequest, res: Response)
 app.get('/api/v1/auth/sessions', requireAuth, (req: AuthedRequest, res: Response) => {
   const sessions = store.sessions
     .filter((s) => s.userId === req.user!.id)
-    .map((s) => ({ ...s, isCurrent: s.id === req.sessionId }));
+    .map((s) => publicSessionView(s, req.sessionId));
   res.json({ sessions });
 });
 

@@ -133,10 +133,17 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ### 4.2 Authentification et sessions
 
-- [ ] scrypt conservé (déjà en place, `server/crypto.ts:10`) mais paramètres revus (N=2^15, sortie 64 o) et comparaison à temps constant partout
-- [ ] Politique de mot de passe (longueur, liste de mots de passe compromis) et blocage progressif après échecs
-- [ ] Cookies/sessions : identifiant opaque, `HttpOnly`/`Secure`/`SameSite=Lax` si migration cookie, sinon Bearer mémoire assumé + TTL court
-- [ ] Révocation globale des sessions + bouton « déconnecter tous les appareils »
+- [x] Politique de mot de passe (`server/authPolicy.ts`) : 10 caractères minimum, refus des
+      mots de passe courants et de ceux contenant l'adresse e-mail ; appliquée à
+      l'inscription, au changement et à la réinitialisation
+- [x] Blocage progressif : 5 échecs → 15 min, compteur Upstash par empreinte d'e-mail,
+      remis à zéro à la connexion réussie, identique pour les comptes inexistants
+- [x] Sessions : jeton opaque de 256 bits, empreinte HMAC seule en base, expiration 7 jours,
+      `tokenHash` jamais exposé par l'API
+- [x] Révocation : `POST /auth/logout`, `DELETE /auth/sessions/:id`, et suppression de toutes
+      les sessions au changement ou à la réinitialisation du mot de passe
+- [ ] scrypt conservé mais paramètres revus (N=2^15) et vérification à temps constant partout
+- [ ] Bouton « déconnecter tous les appareils » côté interface (route serveur à ajouter)
 - [ ] TOTP : fenêtre ±1 pas, codes de secours à usage unique, anti-rejeu Redis
 - [ ] Vérification d'e-mail obligatoire avant accès aux exchanges
 

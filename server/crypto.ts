@@ -114,37 +114,28 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, expectedBuf);
 }
 
-export interface TokenPayload {
-  sub: string;
-  sid: string;
-  exp: number;
+export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+
+/**
+ * Jeton de session opaque : 256 bits d'aléa, aucune donnée lisible côté client.
+ * L'autorité est la ligne `sessions` en base, pas le contenu du jeton —
+ * c'est ce qui rend la révocation réelle (supprimer la ligne suffit).
+ */
+export function generateSessionToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
 }
 
-export function signSessionToken(userId: string, sessionId: string, ttlMs = 1000 * 60 * 60 * 24 * 7): string {
-  const payload: TokenPayload = {
-    sub: userId,
-    sid: sessionId,
-    exp: Date.now() + ttlMs,
-  };
-  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
-  return `${data}.${sig}`;
+/**
+ * Empreinte stockée en base. HMAC avec SESSION_SECRET : le secret sert de
+ * poivre, donc une fuite de la table `sessions` ne donne pas de jetons
+ * utilisables tels quels.
+ */
+export function hashSessionToken(token: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(token, 'utf8').digest('hex');
 }
 
-export function verifySessionToken(token: string): TokenPayload | null {
-  try {
-    const [data, sig] = token.split('.');
-    if (!data || !sig) return null;
-    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expectedSig);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as TokenPayload;
-    if (!parsed.sub || !parsed.sid || parsed.exp < Date.now()) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+export function sessionExpiryFromNow(ttlMs = SESSION_TTL_MS): string {
+  return new Date(Date.now() + ttlMs).toISOString();
 }
 
 // Envelope encryption AES-256-GCM for exchange API secrets (never returned to client or logged)

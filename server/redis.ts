@@ -163,3 +163,132 @@ export async function resetRateLimit(bucket: string): Promise<void> {
 export function rateLimitDriver(): 'upstash' | 'memory' {
   return redisConfigured() ? 'upstash' : 'memory';
 }
+
+// ============================================================
+// Verrouillage progressif par compte (échecs d'authentification)
+// ============================================================
+
+/** Nombre d'échecs avant blocage. */
+export const AUTH_FAILURE_THRESHOLD = 5;
+
+/**
+ * Fenêtre d'observation des échecs. La même durée sert de blocage une fois le
+ * seuil atteint : au-delà, `getLockout` rejette sans enregistrer de nouvel
+ * échec, donc le verrou ne peut pas s'auto-étendre indéfiniment.
+ */
+const AUTH_LOCK_SECONDS = 15 * 60;
+
+export interface LockoutState {
+  locked: boolean;
+  failures: number;
+  retryAfterSec: number;
+  driver: 'upstash' | 'memory';
+}
+
+interface MemoryFailures {
+  count: number;
+  expiresAt: number;
+}
+
+const memoryFailures = new Map<string, MemoryFailures>();
+
+function failureKey(key: string): string {
+  return `authfail:${key}`;
+}
+
+function memoryLockoutState(key: string): LockoutState {
+  const entry = memoryFailures.get(key);
+  const now = Date.now();
+  if (!entry || entry.expiresAt <= now) {
+    if (entry) memoryFailures.delete(key);
+    return { locked: false, failures: 0, retryAfterSec: 0, driver: 'memory' };
+  }
+  return {
+    locked: entry.count >= AUTH_FAILURE_THRESHOLD,
+    failures: entry.count,
+    retryAfterSec: Math.max(1, Math.ceil((entry.expiresAt - now) / 1000)),
+    driver: 'memory',
+  };
+}
+
+/** État de verrouillage d'un compte (clé = empreinte de l'e-mail, pas l'e-mail). */
+export async function getLockout(key: string): Promise<LockoutState> {
+  if (!redisConfigured()) return memoryLockoutState(key);
+  try {
+    const [value, ttl] = await pipeline([
+      ['GET', failureKey(key)],
+      ['TTL', failureKey(key)],
+    ]);
+    const failures = Number(value?.result ?? 0);
+    const seconds = Number(ttl?.result ?? -2);
+    if (!Number.isFinite(failures) || failures <= 0 || !Number.isFinite(seconds) || seconds <= 0) {
+      return { locked: false, failures: 0, retryAfterSec: 0, driver: 'upstash' };
+    }
+    return {
+      locked: failures >= AUTH_FAILURE_THRESHOLD,
+      failures,
+      retryAfterSec: seconds,
+      driver: 'upstash',
+    };
+  } catch (error) {
+    lastUpstashError = error instanceof Error ? error.message : String(error);
+    return memoryLockoutState(key);
+  }
+}
+
+/** Enregistre un échec et renvoie l'état à jour (verrouillé ou non). */
+export async function recordAuthFailure(key: string): Promise<LockoutState> {
+  if (!redisConfigured()) {
+    const now = Date.now();
+    const entry = memoryFailures.get(key);
+    const current = entry && entry.expiresAt > now ? entry.count : 0;
+    const failures = current + 1;
+    const ttlSeconds = AUTH_LOCK_SECONDS;
+    memoryFailures.set(key, { count: failures, expiresAt: now + ttlSeconds * 1000 });
+    return {
+      locked: failures >= AUTH_FAILURE_THRESHOLD,
+      failures,
+      retryAfterSec: ttlSeconds,
+      driver: 'memory',
+    };
+  }
+
+  try {
+    const [incr] = await pipeline([['INCR', failureKey(key)]]);
+    const failures = Number(incr?.result ?? 1);
+    const ttlSeconds = AUTH_LOCK_SECONDS;
+    const [expire] = await pipeline([['EXPIRE', failureKey(key), ttlSeconds]]);
+    if (expire?.error) throw new Error(expire.error);
+    lastUpstashError = null;
+    return {
+      locked: failures >= AUTH_FAILURE_THRESHOLD,
+      failures,
+      retryAfterSec: ttlSeconds,
+      driver: 'upstash',
+    };
+  } catch (error) {
+    lastUpstashError = error instanceof Error ? error.message : String(error);
+    const now = Date.now();
+    const entry = memoryFailures.get(key);
+    const failures = (entry && entry.expiresAt > now ? entry.count : 0) + 1;
+    const ttlSeconds = AUTH_LOCK_SECONDS;
+    memoryFailures.set(key, { count: failures, expiresAt: now + ttlSeconds * 1000 });
+    return {
+      locked: failures >= AUTH_FAILURE_THRESHOLD,
+      failures,
+      retryAfterSec: ttlSeconds,
+      driver: 'memory',
+    };
+  }
+}
+
+/** Connexion réussie : remise à zéro du compteur d'échecs. */
+export async function clearAuthFailures(key: string): Promise<void> {
+  memoryFailures.delete(key);
+  if (!redisConfigured()) return;
+  try {
+    await pipeline([['DEL', failureKey(key)]]);
+  } catch {
+    // sans conséquence : la clé expirera d'elle-même
+  }
+}
