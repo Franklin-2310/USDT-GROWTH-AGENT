@@ -12,7 +12,11 @@
     "lint": "tsc --noEmit",
     "test:idor": "node tests/idor_check.mjs",
     "test:qa": "node tests/qa_verify.mjs",
-    "test:phase3": "node tests/phase3_check.mjs"
+    "test:phase3": "node tests/phase3_check.mjs",
+    "test:phase45": "tsx --env-file=.env tests/phase45_check.ts",
+    "backup": "node --env-file=.env scripts/backup-db.mjs",
+    "restore": "node --env-file=.env scripts/restore-db.mjs",
+    "restore:drill": "node --env-file=.env scripts/restore-drill.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

@@ -23,6 +23,8 @@ interface MemoryBucket {
   resetAt: number;
 }
 
+import { logError } from './logSafety.ts';
+
 const memoryBuckets = new Map<string, MemoryBucket>();
 let lastUpstashError: string | null = null;
 let lastErrorLogAt = 0;
@@ -143,7 +145,7 @@ export async function checkRateLimit(
     const now = Date.now();
     if (now - lastErrorLogAt > 60_000) {
       lastErrorLogAt = now;
-      console.error('[redis] rate limiting dégradé, repli mémoire:', lastUpstashError);
+      logError('redis', lastUpstashError);
     }
     return memoryLimit(bucket, limit, windowSec);
   }

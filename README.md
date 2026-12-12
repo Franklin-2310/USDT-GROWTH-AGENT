@@ -224,6 +224,53 @@ Sans clé, la route répond `200` avec une synthèse locale déterministe (`mode
 Cible : Render (API) + Cloudflare (SPA et planification) + Neon + Upstash + Brevo.
 Voir phases 8 et 9 de [`ROADMAP.md`](./ROADMAP.md).
 
+## Données sensibles (phase 4.5)
+
+**Chiffrement lié au compte.** Les clés API exchange et le `chat_id` Telegram
+sont chiffrés en AES-256-GCM avec une donnée associée (AAD) qui contient
+l'identifiant du compte et de l'objet (`exchange:<id>`, `telegram:chat_id`). Un
+chiffré copié sur la ligne d'un autre compte — ou d'une autre connexion — ne se
+déchiffre plus : la vérification du tag GCM échoue. Les enveloppes écrites avant
+cette phase (format v1, sans AAD) restent lisibles, puis migrent en v2 à la
+prochaine écriture.
+
+**Aucune clé en retour.** `maskKeyId` ne conserve que les 4 derniers caractères
+(`****94f2`) et `stripExchangeSecret` retire l'enveloppe chiffrée de toute
+réponse API.
+
+**Journaux rédigés.** `server/logSafety.ts` masque e-mails, jetons `Bearer`, clés
+(`xkeysib-`, `xsmtpsib-`, `re_`, …), hex et base64 longs, et remplace
+littéralement la valeur des secrets d'environnement. À utiliser via
+`logError(scope, err)` au lieu de `console.error`.
+
+**Droits des personnes** (détail dans [`PRIVACY.md`](./PRIVACY.md)) :
+
+| Route | Effet |
+|---|---|
+| `GET /api/v1/user/export.json` | export JSON complet (profil, exchanges sans secret, alertes, rapports, sessions, audit) |
+| `POST /api/v1/auth/delete-account` | suppression en cascade : mot de passe + saisie `SUPPRIMER` |
+
+Les deux boutons sont dans Réglages (« Exporter mes données », « Supprimer
+definitivement »).
+
+**Sauvegardes.** Neon Free ne garde que 6 h de PITR.
+
+```bash
+npm run backup          # pg_dump compressé + empreinte SHA-256 dans backups/
+npm run restore -- backups/<fichier>.sql.gz --yes
+npm run restore:drill   # crée une base de contrôle, restaure, compare les comptes, supprime
+```
+
+`pg_dump` et `psql` doivent être installés ; sur Windows, indiquer leur dossier :
+`PG_BIN="/c/Program Files/PostgreSQL/18/bin" npm run backup`. Le script utilise
+`sslmode=require` (trafic chiffré, certificat non vérifié) ; pour une
+vérification stricte, poser `DATABASE_SSLROOTCERT` (bundle CA) ou
+`DATABASE_SSLMODE=verify-full`.
+
+Planifier une sauvegarde par jour et une copie hors Neon (R2, `rclone` ou
+`wrangler r2 object put`) reste à faire : la copie hors site est la seule
+protection contre la perte du projet Neon.
+
 ## Sécurité
 
 Aucun secret ne doit être commité : `.gitignore` exclut déjà `.env*` et `data/`.

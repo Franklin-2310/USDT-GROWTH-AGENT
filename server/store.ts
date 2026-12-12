@@ -8,6 +8,7 @@ import {
   writeChanges,
 } from './db.ts';
 import type { AuditRow, UpsertOp } from './db.ts';
+import { logError } from './logSafety.ts';
 import type {
   AlertItem,
   AuditEvent,
@@ -554,7 +555,7 @@ async function persistSnapshot(): Promise<void> {
     persistedSignatures = nextSignatures;
   } catch (error) {
     dirty = true;
-    console.error('[store] échec de persistance, nouvelle tentative planifiée:', error);
+    logError('store', error);
     if (!flushTimer) {
       flushTimer = setTimeout(() => {
         flushTimer = null;

@@ -178,13 +178,25 @@ export function sessionExpiryFromNow(ttlMs = SESSION_TTL_MS): string {
 }
 
 // Envelope encryption AES-256-GCM for exchange API secrets (never returned to client or logged)
-export function encryptSecretEnvelope(plaintext: string): string {
+/**
+ * Donnée associée (AAD) d'une enveloppe : elle lie le chiffré à un compte et à
+ * un objet précis. Une enveloppe copiée d'une ligne à une autre, ou d'un compte
+ * à un autre, ne se déchiffre plus : la vérification GCM échoue.
+ */
+export function secretEnvelopeAad(userId: string, scope: string): string {
+  return `usdt-growth:envelope:v2:${userId}:${scope}`;
+}
+
+export function encryptSecretEnvelope(plaintext: string, aad?: string): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', ENVELOPE_KEY, iv);
+  if (aad) cipher.setAAD(Buffer.from(aad, 'utf8'));
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return JSON.stringify({
     alg: 'AES-256-GCM',
+    // v1 : anciennes enveloppes sans AAD, toujours lisibles. v2 : AAD obligatoire.
+    v: aad ? 2 : 1,
     iv: iv.toString('base64'),
     tag: tag.toString('base64'),
     ct: encrypted.toString('base64'),
@@ -196,11 +208,22 @@ export function encryptSecretEnvelope(plaintext: string): string {
  * Déchiffre une enveloppe produite par `encryptSecretEnvelope`.
  * Retourne null si l'enveloppe est illisible (clé différente, donnée corrompue).
  */
-export function decryptSecretEnvelope(envelope: string): string | null {
+export function decryptSecretEnvelope(envelope: string, aad?: string): string | null {
   try {
-    const parsed = JSON.parse(envelope) as { alg?: string; iv?: string; tag?: string; ct?: string };
+    const parsed = JSON.parse(envelope) as {
+      alg?: string;
+      v?: number;
+      iv?: string;
+      tag?: string;
+      ct?: string;
+    };
     if (!parsed?.iv || !parsed?.tag || !parsed?.ct) return null;
+    const version = parsed.v ?? 1;
+    // Une enveloppe v2 exige son AAD : sans elle, on refuse plutôt que de
+    // déchiffrer sans contrôle de contexte.
+    if (version >= 2 && !aad) return null;
     const decipher = crypto.createDecipheriv('aes-256-gcm', ENVELOPE_KEY, Buffer.from(parsed.iv, 'base64'));
+    if (version >= 2 && aad) decipher.setAAD(Buffer.from(aad, 'utf8'));
     decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
     const plaintext = Buffer.concat([
       decipher.update(Buffer.from(parsed.ct, 'base64')),
@@ -305,9 +328,12 @@ export function maskEmail(email: string): string {
   return `${prefix}***@${domain}`;
 }
 
+// Seuls les 4 derniers caractères sont conservés : le préfixe d'une clé API
+// identifie déjà le type de clé et n'a aucune valeur d'affichage.
 export function maskKeyId(key: string): string {
-  if (key.length <= 8) return '****';
-  return `${key.slice(0, 4)}****${key.slice(-4)}`;
+  const trimmed = key.trim();
+  if (trimmed.length <= 4) return '****';
+  return `****${trimmed.slice(-4)}`;
 }
 
 export function sha256Hex(value: string): string {

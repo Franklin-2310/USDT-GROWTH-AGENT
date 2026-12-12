@@ -1,4 +1,4 @@
-import { decryptSecretEnvelope } from './crypto.ts';
+import { decryptSecretEnvelope, secretEnvelopeAad } from './crypto.ts';
 
 /**
  * Synchronisation réelle des soldes exchange via CCXT, en lecture seule.
@@ -91,7 +91,7 @@ export function isProviderSupported(provider: string): boolean {
  * @param prices instantané de prix pour valoriser les actifs
  */
 export async function syncExchangeBalances(
-  exchange: { id: string; provider: string; encryptedCredentialsRef: string },
+  exchange: { id: string; userId: string; provider: string; encryptedCredentialsRef: string },
   prices: { btcUsd: number; ethUsd: number; solUsd: number; bnbUsd: number; tonUsd: number; arbUsd: number }
 ): Promise<SyncOutcome> {
   const now = Date.now();
@@ -110,7 +110,12 @@ export async function syncExchangeBalances(
     return { ok: false, syncedCapitalUsdt: 0, assets: [], error: `Fournisseur non pris en charge par la synchronisation (${exchange.provider}).` };
   }
 
-  const plaintext = decryptSecretEnvelope(exchange.encryptedCredentialsRef);
+  // L'AAD lie l'enveloppe au compte et à la connexion : une copie de ligne
+  // (autre utilisateur, autre id) ne peut pas être rejouée ici.
+  const plaintext = decryptSecretEnvelope(
+    exchange.encryptedCredentialsRef,
+    secretEnvelopeAad(exchange.userId, `exchange:${exchange.id}`)
+  );
   if (!plaintext) {
     return { ok: false, syncedCapitalUsdt: 0, assets: [], error: 'Identifiants illisibles : la clé maîtresse a changé ou l’enveloppe est corrompue.' };
   }

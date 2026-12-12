@@ -45,6 +45,7 @@ import {
   auditSecrets,
   decryptSecretEnvelope,
   encryptSecretEnvelope,
+  secretEnvelopeAad,
   generateSessionToken,
   generateSixDigitCode,
   generateTotpCode,
@@ -65,6 +66,7 @@ import {
   verifyTotpCode,
 } from './server/crypto.ts';
 import { PASSWORD_POLICY_TEXT, validatePassword } from './server/authPolicy.ts';
+import { logError } from './server/logSafety.ts';
 import {
   getMailProviderName,
   isMailProviderConfigured,
@@ -307,6 +309,16 @@ function timingSafeEqualHex(a: string, b: string): boolean {
 function stripExchangeSecret(ex: StoredExchange): ExchangeConnection {
   const { encryptedCredentialsRef: _s, ...safe } = ex;
   return safe;
+}
+
+// Les enveloppes v1 (sans AAD) écrites avant la phase 4.5 restent lisibles ;
+// les nouvelles sont liées au compte et au champ `telegram:chat_id`.
+function decryptTelegramChatId(user: StoredUser): string | null {
+  if (!user.telegramChatIdEncrypted) return null;
+  return decryptSecretEnvelope(
+    user.telegramChatIdEncrypted,
+    secretEnvelopeAad(user.id, 'telegram:chat_id')
+  );
 }
 
 /**
@@ -718,7 +730,10 @@ app.post('/api/v1/auth/demo', rateLimitAuth, (req: Request, res: Response) => {
       { asset: 'USDT', amount: 14.2, valueUsdt: 14.2, priceTimestampUtc: hoursAgo(1) },
       { asset: 'ARB', amount: 4.28, valueUsdt: 4.2, priceTimestampUtc: hoursAgo(1) },
     ],
-    encryptedCredentialsRef: encryptSecretEnvelope('demo-readonly-reference'),
+    encryptedCredentialsRef: encryptSecretEnvelope(
+      'demo-readonly-reference',
+      secretEnvelopeAad(userId, 'exchange:demo-okx')
+    ),
   });
 
   // Seed DEMO Non-custodial wallet
@@ -1129,7 +1144,7 @@ app.post('/api/v1/auth/forgot-password', rateLimitAuth, async (req: Request, res
     // Même réponse qu'un envoi réussi : une panne du fournisseur d'e-mail ne
     // doit pas révéler qu'un compte existe pour cette adresse. Le détail part
     // dans le journal serveur et l'audit, jamais vers le client.
-    console.error('[auth] échec envoi e-mail de réinitialisation :', err instanceof Error ? err.message : err);
+    logError('auth', err);
     appendAuditEvent(
       user.id,
       maskEmail(user.email),
@@ -1331,15 +1346,24 @@ app.post('/api/v1/auth/mfa/disable', requireAuth, (req: AuthedRequest, res: Resp
   res.json({ user: sanitizeUser(req.user!) });
 });
 
+// Suppression définitive (droit à l'effacement). Tout ce qui porte le `userId`
+// disparaît, journal d'audit compris : aucune trace nominative ne reste.
 app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: Response) => {
   const { password, confirmationText } = req.body ?? {};
   const u = req.user!;
-  if (confirmationText !== 'SUPPRIMER') {
-    res.status(400).json({ error: 'Saisissez SUPPRIMER pour confirmer la suppression.' });
+  // Un compte DEMO n'a pas de mot de passe : il ne doit pas pouvoir effacer
+  // les données d'un autre compte par confusion de session.
+  if (u.isDemo) {
+    res.status(400).json({ error: 'Action indisponible en mode DEMO.' });
     return;
   }
-  if (!u.isDemo && (typeof password !== 'string' || !verifyPassword(password, u.passwordHash))) {
-    res.status(403).json({ error: 'Mot de passe requis pour supprimer le compte.' });
+  if (confirmationText !== 'SUPPRIMER') {
+    res.status(400).json({ code: 'CONFIRMATION_REQUIRED', error: 'Saisissez SUPPRIMER pour confirmer la suppression.' });
+    return;
+  }
+  if (typeof password !== 'string' || !verifyPassword(password, u.passwordHash)) {
+    appendAuditEvent(u.id, maskEmail(u.email), 'ACCOUNT_DELETE', 'REJECTED', 'Mot de passe incorrect');
+    res.status(403).json({ code: 'INVALID_PASSWORD', error: 'Mot de passe requis pour supprimer le compte.' });
     return;
   }
   const uid = u.id;
@@ -1347,19 +1371,25 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.sessions = store.sessions.filter((x) => x.userId !== uid);
   store.emailVerificationTokens = store.emailVerificationTokens.filter((x) => x.userId !== uid);
   store.passwordResetTokens = store.passwordResetTokens.filter((x) => x.userId !== uid);
+  store.emailChangeRequests = store.emailChangeRequests.filter((x) => x.userId !== uid);
   store.exchanges = store.exchanges.filter((x) => x.userId !== uid);
   store.wallets = store.wallets.filter((x) => x.userId !== uid);
   store.transfers = store.transfers.filter((x) => x.userId !== uid);
   store.ledger = store.ledger.filter((x) => x.userId !== uid);
   store.rewards = store.rewards.filter((x) => x.userId !== uid);
+  store.opportunityActions = store.opportunityActions.filter((x) => x.userId !== uid);
   store.missions = store.missions.filter((x) => x.userId !== uid);
   store.backtests = store.backtests.filter((x) => x.userId !== uid);
   store.paperOrders = store.paperOrders.filter((x) => x.userId !== uid);
   store.alerts = store.alerts.filter((x) => x.userId !== uid);
+  store.reports = store.reports.filter((x) => x.userId !== uid);
   store.auditEvents = store.auditEvents.filter((x) => x.userId !== uid);
   saveStore();
   clearSessionCookie(req, res);
-  res.json({ ok: true });
+  // Trace technique sans donnée personnelle : l'identifiant seul ne permet pas
+  // de réidentifier la personne une fois la ligne effacée.
+  console.log('[account] suppression demandée par un utilisateur authentifié', uid);
+  res.json({ ok: true, deleted: true });
 });
 
 // Require verified email on all workspace routes below
@@ -1738,7 +1768,10 @@ app.post('/api/v1/settings/telegram', requireAuth, (req: AuthedRequest, res: Res
   }
 
   // Le chat_id est chiffré comme les identifiants exchange : jamais en clair en base.
-  u.telegramChatIdEncrypted = encryptSecretEnvelope(chatId.trim());
+  u.telegramChatIdEncrypted = encryptSecretEnvelope(
+    chatId.trim(),
+    secretEnvelopeAad(u.id, 'telegram:chat_id')
+  );
   u.telegramEnabled = enabled !== false;
   u.updatedAtUtc = new Date().toISOString();
   saveStore();
@@ -1762,7 +1795,7 @@ app.post('/api/v1/settings/telegram/test', requireAuth, async (req: AuthedReques
     res.status(400).json({ error: 'Aucun chat_id enregistré. Enregistrez-le d’abord.' });
     return;
   }
-  const chatId = decryptSecretEnvelope(u.telegramChatIdEncrypted);
+  const chatId = decryptTelegramChatId(u);
   if (!chatId) {
     res.status(500).json({ error: 'chat_id illisible : la clé maîtresse a changé depuis l’enregistrement.' });
     return;
@@ -1931,16 +1964,21 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
     ? Number(simulatedDemoBalance)
     : 0;
 
+  // L'identifiant est généré avant le chiffrement : il entre dans l'AAD, donc
+  // une enveloppe copiée sur une autre connexion (autre compte, autre id) ne
+  // se déchiffre plus.
+  const exchangeId = `ex-${crypto.randomUUID()}`;
   const envelope = encryptSecretEnvelope(
     JSON.stringify({
       apiKey: apiKey.trim(),
       apiSecret: apiSecret.trim(),
       passphrase: typeof passphrase === 'string' ? passphrase.trim() : undefined,
-    })
+    }),
+    secretEnvelopeAad(req.user!.id, `exchange:${exchangeId}`)
   );
 
   const created: StoredExchange = {
-    id: `ex-${crypto.randomUUID()}`,
+    id: exchangeId,
     userId: req.user!.id,
     provider: providerId,
     providerName: providerMeta.name,
@@ -2788,7 +2826,7 @@ function trimUserReports(userId: string): void {
 /** Push Telegram si le compte l'a activé ; une panne d'envoi ne casse pas le scan. */
 async function notifyTelegram(user: StoredUser, text: string): Promise<void> {
   if (!user.telegramEnabled || !user.telegramChatIdEncrypted || !telegramConfigured()) return;
-  const chatId = decryptSecretEnvelope(user.telegramChatIdEncrypted);
+  const chatId = decryptTelegramChatId(user);
   if (!chatId) {
     appendAuditEvent(user.id, maskEmail(user.email), 'TELEGRAM_SEND', 'ERROR', 'chat_id indéchiffrable');
     return;
@@ -2926,10 +2964,14 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
   }
 });
 
+// Export RGPD complet (droits d'accès et de portabilité). Aucune valeur
+// chiffrée ni secret : `stripExchangeSecret` retire l'enveloppe des clés, les
+// empreintes de session et le `chat_id` Telegram ne sont pas exportés.
 app.get('/api/v1/user/export.json', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.user!.id;
   const summary = await computePortfolioSummary(req.user!);
   const payload = {
+    formatVersion: 1,
     exportedAtUtc: new Date().toISOString(),
     profile: sanitizeUser(req.user!),
     portfolioSummary: summary,
@@ -2938,11 +2980,22 @@ app.get('/api/v1/user/export.json', requireAuth, async (req: AuthedRequest, res:
     transfers: store.transfers.filter((t) => t.userId === uid),
     ledger: store.ledger.filter((l) => l.userId === uid),
     rewards: store.rewards.filter((r) => r.userId === uid),
+    opportunityActions: store.opportunityActions.filter((o) => o.userId === uid),
     missions: store.missions.filter((m) => m.userId === uid),
+    backtests: store.backtests.filter((b) => b.userId === uid),
+    paperOrders: store.paperOrders.filter((p) => p.userId === uid),
+    alerts: store.alerts.filter((a) => a.userId === uid),
+    reports: store.reports.filter((r) => r.userId === uid),
     auditEvents: store.auditEvents.filter((a) => a.userId === uid),
+    sessions: store.sessions
+      .filter((s) => s.userId === uid)
+      .map(({ tokenHash: _hash, ...rest }) => rest),
   };
+  appendAuditEvent(uid, maskEmail(req.user!.email), 'ACCOUNT_EXPORT', 'SUCCESS', 'Export RGPD téléchargé');
+  saveStore();
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="usdt-growth-agent-export.json"');
+  res.setHeader('Cache-Control', 'no-store');
   res.send(JSON.stringify(payload, null, 2));
 });
 

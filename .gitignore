@@ -24,3 +24,4 @@ data/
 *.p12
 *.jks
 *.keystore
+backups/

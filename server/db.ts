@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
+import { logError } from './logSafety.ts';
 
 const { Pool } = pg;
 
@@ -61,7 +62,7 @@ function getPool(): pg.Pool {
     });
     pool.on('error', (error) => {
       lastError = error.message;
-      console.error('[db] erreur de pool:', error.message);
+      logError('db', error.message);
     });
   }
   return pool;

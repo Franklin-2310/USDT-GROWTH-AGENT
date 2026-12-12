@@ -204,11 +204,11 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ### 4.5 Données sensibles
 
-- [ ] Enveloppe de chiffrement des secrets exchange (AES-256-GCM, AAD = `userId` + `connectionId`) — vérifier que l'AAD est bien lié, sinon un ciphertext volé est rejouable sur un autre compte
-- [ ] Jamais de clé API exchange renvoyée au client, même masquée partiellement (4 derniers caractères max)
-- [ ] Rédaction des logs (masquer e-mails, tokens, secrets)
-- [ ] Sauvegardes : `pg_dump` quotidien vers un stockage objet (R2 free) via cron ; **test de restauration** obligatoire (Neon Free = 6 h de PITR seulement)
-- [ ] RGPD : politique de confidentialité, base légale, endpoint d'export et de suppression de compte (effacement en cascade), DPA Brevo/Neon/Render
+- [x] Enveloppe de chiffrement des secrets exchange (AES-256-GCM, AAD = `userId` + `connectionId`) — vérifier que l'AAD est bien lié, sinon un ciphertext volé est rejouable sur un autre compte — format v2 (`secretEnvelopeAad`), v1 toujours lisible, testé dans `tests/phase45_check.ts`
+- [x] Jamais de clé API exchange renvoyée au client, même masquée partiellement (4 derniers caractères max) — `maskKeyId` ne garde que `****xxxx`
+- [x] Rédaction des logs (masquer e-mails, tokens, secrets) — `server/logSafety.ts` (`redactForLog`, `logError`) branché sur store, db, redis et les erreurs d'authentification
+- [x] Sauvegardes : `pg_dump` quotidien vers un stockage objet (R2 free) via cron ; **test de restauration** obligatoire (Neon Free = 6 h de PITR seulement) — `npm run backup`, `npm run restore`, `npm run restore:drill` (sauvegarde → base de contrôle → comparaison → suppression) ; envoi hors site et cron restent à brancher
+- [x] RGPD : politique de confidentialité, base légale, endpoint d'export et de suppression de compte (effacement en cascade), DPA Brevo/Neon/Render — `PRIVACY.md`, export `GET /api/v1/user/export.json`, suppression `POST /api/v1/auth/delete-account` (cascade + audit) ; signature des DPA à faire hors code
 
 ### 4.6 Chaîne logicielle
 
