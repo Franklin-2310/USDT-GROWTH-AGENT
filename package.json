@@ -16,7 +16,8 @@
     "test:phase45": "tsx --env-file=.env tests/phase45_check.ts",
     "backup": "node --env-file=.env scripts/backup-db.mjs",
     "restore": "node --env-file=.env scripts/restore-db.mjs",
-    "restore:drill": "node --env-file=.env scripts/restore-drill.mjs"
+    "restore:drill": "node --env-file=.env scripts/restore-drill.mjs",
+    "audit": "npm audit --audit-level=high"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -44,5 +45,8 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "ws": "^8.23.2"
   }
 }

@@ -212,12 +212,12 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ### 4.6 Chaîne logicielle
 
-- [ ] `npm audit` en CI, blocage sur `high`/`critical`
-- [ ] Lockfile commité, `npm ci` partout
-- [ ] Dependabot avec regroupement, revue des montées majeures
-- [ ] CodeQL (gratuit sur dépôt public) ou Semgrep en CI
-- [ ] Branche `main` protégée : PR obligatoire, 1 relecture, CI verte, pas de force-push
-- [ ] Revue de code sécurité finale + checklist OWASP ASVS niveau 2
+- [x] `npm audit` en CI, blocage sur `high`/`critical` — job `audit` de `ci.yml` ; faille `ws` de `ccxt` corrigée par `overrides`
+- [x] Lockfile commité, `npm ci` partout — le job `audit` vérifie aussi que `npm ci` ne modifie pas `package-lock.json`
+- [x] Dependabot avec regroupement, revue des montées majeures — `.github/dependabot.yml` (npm + actions, groupes hebdomadaires, majeures ignorées)
+- [x] CodeQL (gratuit sur dépôt public) ou Semgrep en CI — `.github/workflows/codeql.yml` (`javascript-typescript`, build-mode none)
+- [ ] Branche `main` protégée : PR obligatoire, 1 relecture, CI verte, pas de force-push — aucun dépôt distant à ce jour ; procédure écrite dans `SECURITY.md`
+- [x] Revue de code sécurité finale + checklist OWASP ASVS niveau 2 — `SECURITY.md`
 
 **Porte de sortie** : démarrage refusé sans secrets, test IDOR vert, CSP présente, audit deps propre, restauration de sauvegarde testée, checklist ASVS L2 remplie.
 

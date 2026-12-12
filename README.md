@@ -224,6 +224,23 @@ Sans clé, la route répond `200` avec une synthèse locale déterministe (`mode
 Cible : Render (API) + Cloudflare (SPA et planification) + Neon + Upstash + Brevo.
 Voir phases 8 et 9 de [`ROADMAP.md`](./ROADMAP.md).
 
+## Intégration continue (phase 4.6)
+
+Trois workflows dans `.github/workflows/` :
+
+| Workflow | Rôle | Bloque une PR si… |
+|---|---|---|
+| `ci.yml` (job `audit`) | `npm ci` puis `npm audit --audit-level=high`, lockfile inchangé après installation | une faille `high`/`critical`, ou `package-lock.json` désynchronisé |
+| `ci.yml` (job `build`) | `npm ci --ignore-scripts`, `npm run lint`, `npm run build`, artefact `dist` | erreur de type ou de build |
+| `codeql.yml` | analyse statique `javascript-typescript` | CodeQL signale une erreur de sécurité |
+
+`npm run audit` localement équivaut au contrôle de dépendances.
+`package.json` contient `overrides: { "ws": "^8.23.2" }` : `ccxt` tirait une
+version de `ws` vulnérable à un déni de service mémoire. Les avis `moderate`
+qui restent viennent de la chaîne de build PWA ; détail et justification dans
+[`SECURITY.md`](./SECURITY.md), avec la checklist OWASP ASVS niveau 2 et les
+réglages de protection de `main` à appliquer après création du dépôt distant.
+
 ## Données sensibles (phase 4.5)
 
 **Chiffrement lié au compte.** Les clés API exchange et le `chat_id` Telegram

@@ -5,11 +5,39 @@ on:
     branches: [main]
   pull_request:
 
+# Une seule exécution par branche : un push annule la CI précédente.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  audit:
+    name: Dépendances (audit high/critical)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Échoue si package-lock.json n'est pas à jour : sans lockfile cohérent,
+      # `npm ci` échoue aussi et les versions installées deviennent imprévisibles.
+      - name: Lockfile cohérent
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          git diff --exit-code -- package-lock.json
+
+      # Porte de sortie de la phase 4.6 : aucune vulnérabilité high ou critical.
+      # Les avis « moderate » restent visibles mais ne bloquent pas (dépendances
+      # de build, cf. SECURITY.md).
+      - name: npm audit
+        run: npm audit --audit-level=high
+
   build:
     name: Install, typecheck, build
     runs-on: ubuntu-latest
