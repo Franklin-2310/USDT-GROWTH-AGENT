@@ -35,6 +35,14 @@ export interface StoredUser extends UserProfile {
   telegramChatIdEncrypted?: string;
   /** Dernier scan planifié exécuté pour ce compte. */
   lastScheduledScanAtUtc?: string;
+  /**
+   * Posé par le webhook Brevo (phase 5) quand l'adresse rebondit ou signale un
+   * spam. On cesse alors d'envoyer des e-mails non transactionnels à cette
+   * adresse : Continuer abîmerait la réputation du domaine d'envoi.
+   */
+  emailDeliveryBlocked?: boolean;
+  emailDeliveryBlockedReason?: string;
+  emailDeliveryBlockedAtUtc?: string;
 }
 
 export interface StoredSession extends SessionInfo {

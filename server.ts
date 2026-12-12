@@ -72,8 +72,10 @@ import {
   isMailProviderConfigured,
   sendEmailChangeCodeEmail,
   sendPasswordResetEmail,
+  sendSecurityAlertEmail,
   sendVerificationEmail,
 } from './server/mailer.ts';
+import { OutboundLimitError } from './server/outbound.ts';
 import {
   analyzeRiskAndScam,
   computeOpportunityScore,
@@ -296,7 +298,19 @@ interface AuthedRequest extends Request {
 }
 
 function sanitizeUser(u: StoredUser): UserProfile {
-  const { passwordHash: _p, mfaSecret: _m, ...profile } = u;
+  // Champs serveur uniquement : jamais renvoyés au client, même chiffrés
+  // (le cryptogramme Telegram et les codes de secours n'ont aucune utilité
+  // côté navigateur).
+  const {
+    passwordHash: _p,
+    mfaSecret: _m,
+    mfaBackupCodes: _b,
+    telegramChatIdEncrypted: _t,
+    emailDeliveryBlocked: _e,
+    emailDeliveryBlockedReason: _r,
+    emailDeliveryBlockedAtUtc: _a,
+    ...profile
+  } = u;
   return profile;
 }
 
@@ -1249,6 +1263,8 @@ app.post('/api/v1/auth/change-password', requireAuth, (req: AuthedRequest, res: 
   saveStore();
   appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_PASSWORD_CHANGED', 'SUCCESS', 'Mot de passe modifié');
   res.json({ ok: true });
+  // Après la réponse : l'alerte e-mail ne retarde pas l'utilisateur.
+  void notifySecurityAlert(user, 'PASSWORD_CHANGED', 'Nouveau mot de passe enregistré');
 });
 
 app.post('/api/v1/auth/logout', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -1399,6 +1415,12 @@ app.use('/api/v1', (req: Request, res: Response, next: NextFunction) => {
   // Les routes internes /internal/* portent leur propre authentification par
   // secret partagé (voir plus bas) : elles ne passent pas par la session.
   if (req.method === 'POST' && req.path.startsWith('/internal/')) {
+    next();
+    return;
+  }
+  // Webhook Brevo : authentifié par jeton partagé dans son propre gestionnaire
+  // (Brevo n'a pas de session). Doit rester avant la garde d'authentification.
+  if (req.method === 'POST' && req.path === '/webhooks/brevo') {
     next();
     return;
   }
@@ -1571,6 +1593,9 @@ app.post('/api/v1/auth/email/change-confirm', requireAuth, rateLimitAuth, (req: 
   );
 
   res.json({ ok: true, email: user.email, sessionsRevoked: true });
+  // L'alerte part vers la nouvelle adresse : elle confirme le changement et
+  // sert d'avertissement si quelqu'un d'autre a validé les deux codes.
+  void notifySecurityAlert(user, 'EMAIL_CHANGED', `Ancienne adresse : ${maskEmail(previousEmail)}`);
 });
 
 // ==========================================
@@ -2691,6 +2716,70 @@ app.delete('/api/v1/trading/lab', requireAuth, (req: AuthedRequest, res: Respons
 // REPORTS, ALERTS, AUDIT, RISK SCAN & GEMINI ASSISTANT
 // ==========================================
 // ==========================================
+// WEBHOOK BREVO (rebonds et plaintes spam, phase 5)
+// ==========================================
+/**
+ * Brevo poste ici les événements de livraison (`hard_bounce`, `spam`,
+ * `blocked`, `invalid_email`, `unsubscribed`). On ne traite que les événements
+ * bloquants : ils marquent l'adresse comme non joignable pour ne pas continuer
+ * à dégrader la réputation du domaine d'envoi.
+ *
+ * Le jeton est comparé en temps constant et passé en en-tête ou en query
+ * (`?token=`) selon la configuration du webhook dans Brevo.
+ */
+const BREVO_BLOCKING_EVENTS = new Set(['hard_bounce', 'spam', 'blocked', 'invalid_email', 'unsubscribed']);
+
+app.post('/api/v1/webhooks/brevo', (req: Request, res: Response) => {
+  const expected = process.env.BREVO_WEBHOOK_TOKEN?.trim();
+  if (!expected || expected.length < 16) {
+    res.status(503).json({ error: 'BREVO_WEBHOOK_TOKEN absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-brevo-webhook-token'] ?? (typeof req.query.token === 'string' ? req.query.token : ''));
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    res.status(401).json({ error: 'Jeton de webhook invalide.' });
+    return;
+  }
+
+  const raw = Array.isArray(req.body) ? req.body : [req.body];
+  const events = raw.slice(0, 100) as Array<{ event?: unknown; email?: unknown; reason?: unknown }>;
+  let blocked = 0;
+  let ignored = 0;
+
+  for (const item of events) {
+    const event = typeof item?.event === 'string' ? item.event.toLowerCase() : '';
+    const email = typeof item?.email === 'string' ? item.email.trim().toLowerCase() : '';
+    if (!BREVO_BLOCKING_EVENTS.has(event) || !email) {
+      ignored += 1;
+      continue;
+    }
+    const user = store.users.find((u) => u.email.toLowerCase() === email);
+    if (!user) {
+      // Adresse inconnue (e-mail de test, ancien compte supprimé) : rien à faire.
+      ignored += 1;
+      continue;
+    }
+    user.emailDeliveryBlocked = true;
+    user.emailDeliveryBlockedReason = event;
+    user.emailDeliveryBlockedAtUtc = new Date().toISOString();
+    user.updatedAtUtc = user.emailDeliveryBlockedAtUtc;
+    blocked += 1;
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'EMAIL_DELIVERY_BLOCKED',
+      'SUCCESS',
+      `Webhook Brevo: ${event}${typeof item.reason === 'string' ? ` (${item.reason.slice(0, 80)})` : ''}`
+    );
+  }
+
+  if (blocked > 0) saveStore();
+  res.json({ ok: true, blocked, ignored });
+});
+
+// ==========================================
 // SCANS PLANIFIÉS (déclenchés par Cron Cloudflare / QStash)
 // ==========================================
 const SCAN_INTERVALS_MS: Record<string, number> = {
@@ -2821,6 +2910,39 @@ function trimUserReports(userId: string): void {
   if (mine.length <= 50) return;
   const excess = new Set(mine.slice(50).map((r) => r.id));
   store.reports = store.reports.filter((r) => !excess.has(r.id));
+}
+
+/**
+ * E-mail d'alerte après une modification sensible (phase 5). Ne bloque jamais
+ * l'action demandée : un échec est journalisé et audité, l'utilisateur garde le
+ * résultat de sa requête.
+ */
+async function notifySecurityAlert(
+  user: StoredUser,
+  kind: 'PASSWORD_CHANGED' | 'EMAIL_CHANGED',
+  detail: string
+): Promise<void> {
+  if (user.isDemo || user.emailDeliveryBlocked || !isMailProviderConfigured()) return;
+  try {
+    await sendSecurityAlertEmail({
+      to: user.email,
+      displayName: user.displayName || 'vous',
+      language: user.language,
+      kind,
+      detail,
+      occurredAtUtc: new Date().toISOString(),
+    });
+    appendAuditEvent(user.id, maskEmail(user.email), 'SECURITY_ALERT_EMAIL', 'SUCCESS', `Alerte ${kind} envoyée`);
+  } catch (error) {
+    logError('security-alert', error);
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'SECURITY_ALERT_EMAIL',
+      'ERROR',
+      error instanceof OutboundLimitError ? `${error.code} (${error.provider})` : 'échec d’envoi'
+    );
+  }
 }
 
 /** Push Telegram si le compte l'a activé ; une panne d'envoi ne casse pas le scan. */

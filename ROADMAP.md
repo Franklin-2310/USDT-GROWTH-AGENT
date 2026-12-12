@@ -225,10 +225,12 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ## Phase 5 — Intégrations externes
 
-- [ ] Brevo : domaine d'envoi vérifié (SPF, DKIM, DMARC), `EMAIL_FROM` sur le domaine, webhooks de bounce/spam
-- [ ] Gabarits d'e-mails (vérification, reset, alerte) avec version texte
-- [ ] Telegram : bot de prod, webhook ou polling, gestion des erreurs 429
-- [ ] Rate limiting sortant par fournisseur (Brevo ~300 e-mails/jour en free, Gemini, CoinGecko, CCXT) avec file d'attente et backoff
+- [ ] Brevo : domaine d'envoi vérifié (SPF, DKIM, DMARC), `EMAIL_FROM` sur le domaine — **bloqué** : aucune adresse sur domaine propre ; `npm run mail:preflight` mesure l'écart (3/6 aujourd'hui)
+- [x] Brevo : webhooks de bounce/spam — `POST /api/v1/webhooks/brevo` (jeton `BREVO_WEBHOOK_TOKEN`), adresse marquée `emailDeliveryBlocked`
+- [x] Gabarits d'e-mails (vérification, reset, alerte) avec version texte — `sendSecurityAlertEmail` ajouté, 5 langues, HTML + texte
+- [x] Telegram : gestion des erreurs 429 — `retry_after` respecté, file sortante 1 message/s
+- [ ] Telegram : bot de prod — `usdt_growth_bot` fonctionne (envoi réel vérifié) ; aucun webhook entrant n'est nécessaire, l'application n'émet que des messages
+- [x] Rate limiting sortant par fournisseur (Brevo ~300 e-mails/jour en free, Gemini, CoinGecko, CCXT) avec file d'attente et backoff — `server/outbound.ts`, plafonds 250 Brevo / 90 Resend / 1 msg/s Telegram
 
 **Porte de sortie** : e-mail réel reçu (pas en spam), alerte Telegram reçue, aucun dépassement de quota en test de 24 h.
 

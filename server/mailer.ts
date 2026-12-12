@@ -1,4 +1,5 @@
 import type { LanguageCode } from '../src/types/domain.ts';
+import { outboundFetch } from './outbound.ts';
 
 export type MailProviderKind = 'RESEND' | 'BREVO' | 'PREVIEW_OUTBOX';
 
@@ -171,7 +172,8 @@ async function dispatchEmail(params: {
   const from = process.env.EMAIL_FROM || 'USDT Growth Agent <onboarding@resend.dev>';
 
   if (provider === 'RESEND') {
-    const res = await fetch('https://api.resend.com/emails', {
+    // File sortante : un envoi à la fois, plafond quotidien et réessai sur 429.
+    const res = await outboundFetch('resend', 'https://api.resend.com/emails', () => ({
       method: 'POST',
       headers: {
         Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
@@ -184,7 +186,8 @@ async function dispatchEmail(params: {
         html: params.html,
         text: params.text,
       }),
-    });
+      signal: AbortSignal.timeout(10_000),
+    }));
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
       throw new Error(`Resend HTTP ${res.status}: ${errBody.slice(0, 160)}`);
@@ -196,7 +199,7 @@ async function dispatchEmail(params: {
     const senderMatch = from.match(/^(.*)<([^>]+)>$/);
     const senderName = senderMatch ? senderMatch[1].trim() : 'USDT Growth Agent';
     const senderEmail = senderMatch ? senderMatch[2].trim() : from;
-    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    const res = await outboundFetch('brevo', 'https://api.brevo.com/v3/smtp/email', () => ({
       method: 'POST',
       headers: {
         'api-key': String(process.env.BREVO_API_KEY),
@@ -209,7 +212,8 @@ async function dispatchEmail(params: {
         htmlContent: params.html,
         textContent: params.text,
       }),
-    });
+      signal: AbortSignal.timeout(10_000),
+    }));
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
       throw new Error(`Brevo HTTP ${res.status}: ${errBody.slice(0, 160)}`);
@@ -339,6 +343,98 @@ export async function sendEmailChangeCodeEmail(params: {
     html,
     text,
     codeForPreviewOnly: params.code,
+  });
+}
+
+export type SecurityAlertKind = 'PASSWORD_CHANGED' | 'EMAIL_CHANGED';
+
+/**
+ * E-mail d'alerte de sécurité (phase 5) : envoyé après un changement sensible.
+ * Une panne d'envoi ne doit jamais bloquer l'action déjà enregistrée, l'appelant
+ * décide de la tolérance.
+ */
+export async function sendSecurityAlertEmail(params: {
+  to: string;
+  displayName: string;
+  language: LanguageCode;
+  kind: SecurityAlertKind;
+  detail: string;
+  occurredAtUtc: string;
+}): Promise<EmailSendResult> {
+  const copy: Record<
+    LanguageCode,
+    { subject: string; title: string; intro: string; labels: Record<SecurityAlertKind, string>; footer: string }
+  > = {
+    fr: {
+      subject: 'Alerte de sécurité — USDT Growth Agent',
+      title: 'Votre compte a été modifié',
+      intro: 'Voici le changement enregistré à l’instant :',
+      labels: { PASSWORD_CHANGED: 'Mot de passe', EMAIL_CHANGED: 'Adresse e-mail' },
+      footer: 'Si vous n’êtes pas à l’origine de ce changement, réinitialisez votre mot de passe immédiatement.',
+    },
+    en: {
+      subject: 'Security alert — USDT Growth Agent',
+      title: 'Your account was changed',
+      intro: 'Here is the change that was just recorded:',
+      labels: { PASSWORD_CHANGED: 'Password', EMAIL_CHANGED: 'Email address' },
+      footer: 'If you did not make this change, reset your password immediately.',
+    },
+    es: {
+      subject: 'Alerta de seguridad — USDT Growth Agent',
+      title: 'Tu cuenta ha sido modificada',
+      intro: 'Este es el cambio registrado hace un instante:',
+      labels: { PASSWORD_CHANGED: 'Contraseña', EMAIL_CHANGED: 'Correo electrónico' },
+      footer: 'Si no realizaste este cambio, restablece tu contraseña de inmediato.',
+    },
+    pt: {
+      subject: 'Alerta de segurança — USDT Growth Agent',
+      title: 'Sua conta foi alterada',
+      intro: 'Esta é a alteração registrada agora:',
+      labels: { PASSWORD_CHANGED: 'Senha', EMAIL_CHANGED: 'Endereço de e-mail' },
+      footer: 'Se você não fez essa alteração, redefina sua senha imediatamente.',
+    },
+    ar: {
+      subject: 'تنبيه أمني — USDT Growth Agent',
+      title: 'تم تغيير حسابك',
+      intro: 'هذا هو التغيير الذي تم تسجيله للتو:',
+      labels: { PASSWORD_CHANGED: 'كلمة المرور', EMAIL_CHANGED: 'البريد الإلكتروني' },
+      footer: 'إذا لم تقم بهذا التغيير، فأعد تعيين كلمة المرور فوراً.',
+    },
+  };
+
+  const c = copy[params.language] || copy.fr;
+  const dir = params.language === 'ar' ? 'rtl' : 'ltr';
+  const appUrl = process.env.APP_BASE_URL?.trim() || 'https://localhost';
+  const safeDetail = escapeHtml(params.detail);
+  const safeWhen = escapeHtml(params.occurredAtUtc);
+  const html = `<!doctype html>
+<html dir="${dir}">
+<body style="margin:0;padding:24px;background:#F4F7FB;font-family:Inter,Arial,sans-serif;color:#0F172A;">
+  <div style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;padding:28px;">
+    <p style="margin:0 0 8px 0;font-size:12px;font-weight:700;letter-spacing:0.06em;color:#B91C1C;text-transform:uppercase;">⚠ ${escapeHtml(c.title)}</p>
+    <h1 style="margin:0 0 12px 0;font-size:20px;line-height:1.3;color:#0F172A;">${escapeHtml(c.labels[params.kind])}</h1>
+    <p style="margin:0 0 16px 0;font-size:14px;line-height:1.5;color:#334155;">Bonjour ${escapeHtml(params.displayName)},</p>
+    <p style="margin:0 0 16px 0;font-size:14px;line-height:1.5;color:#334155;">${escapeHtml(c.intro)}</p>
+    <div style="margin:0 0 20px 0;padding:16px;border-radius:12px;background:#FEF2F2;border:1px solid #FCA5A5;">
+      <p style="margin:0 0 6px 0;font-size:13px;color:#7F1D1D;"><strong>${escapeHtml(c.labels[params.kind])}</strong> : ${safeDetail}</p>
+      <p style="margin:0;font-size:13px;color:#7F1D1D;">UTC : ${safeWhen}</p>
+    </div>
+    <p style="margin:0 0 20px 0;text-align:center;">
+      <a href="${escapeHtml(appUrl)}" style="display:inline-block;padding:12px 22px;border-radius:10px;background:#5B46F6;color:#FFFFFF;font-size:14px;font-weight:600;text-decoration:none;">Ouvrir le compte</a>
+    </p>
+    <p style="margin:0;font-size:12px;line-height:1.5;color:#64748B;">${escapeHtml(c.footer)}</p>
+  </div>
+</body>
+</html>`;
+  const text = `${c.title}\n${c.labels[params.kind]} : ${params.detail}\nUTC : ${params.occurredAtUtc}\n\n${c.footer}\n${appUrl}`;
+  return dispatchEmail({
+    to: params.to,
+    subject: c.subject,
+    html,
+    text,
+    // Un e-mail d'alerte ne doit jamais révéler le code de vérification :
+    // hors fournisseur réel, rien n'est renvoyé au client.
+    codeForPreviewOnly: '',
   });
 }
 

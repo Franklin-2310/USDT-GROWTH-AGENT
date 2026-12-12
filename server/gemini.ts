@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import type { JobRunReport, Opportunity, PortfolioSummary } from '../src/types/domain.ts';
+import { withOutboundSlot } from './outbound.ts';
 
 /** Modèle par défaut, surchargeable sans redéploiement de code. */
 const DEFAULT_MODEL = 'gemini-4-hydrogen';
@@ -96,12 +97,25 @@ Strict rules:
 5. Respond concisely and clearly in ${langNames[params.language] || 'French'}.`;
 
   const model = getGeminiModel();
-  const response = await ai.models.generateContent({
-    model,
-    contents: `Contexte persisté vérifié :\n${JSON.stringify(groundedContext, null, 2)}\n\nQuestion utilisateur :\n${params.question}`,
-    config: {
-      systemInstruction,
-    },
+  // Un seul appel Gemini à la fois, et un réessai quand le quota minute est
+  // dépassé (429 / RESOURCE_EXHAUSTED) : le SDK ne le fait pas pour nous.
+  const response = await withOutboundSlot('gemini', async () => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents: `Contexte persisté vérifié :\n${JSON.stringify(groundedContext, null, 2)}\n\nQuestion utilisateur :\n${params.question}`,
+          config: {
+            systemInstruction,
+          },
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const quota = /429|RESOURCE_EXHAUSTED|quota/i.test(message);
+        if (!quota || attempt >= 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      }
+    }
   });
 
   const answer = response.text?.trim();

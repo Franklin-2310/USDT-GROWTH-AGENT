@@ -17,7 +17,9 @@
     "backup": "node --env-file=.env scripts/backup-db.mjs",
     "restore": "node --env-file=.env scripts/restore-db.mjs",
     "restore:drill": "node --env-file=.env scripts/restore-drill.mjs",
-    "audit": "npm audit --audit-level=high"
+    "audit": "npm audit --audit-level=high",
+    "mail:preflight": "node --env-file=.env scripts/mail-preflight.mjs",
+    "test:phase5": "tsx --env-file=.env tests/phase5_check.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

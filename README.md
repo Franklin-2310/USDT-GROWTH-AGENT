@@ -241,6 +241,58 @@ qui restent viennent de la chaîne de build PWA ; détail et justification dans
 [`SECURITY.md`](./SECURITY.md), avec la checklist OWASP ASVS niveau 2 et les
 réglages de protection de `main` à appliquer après création du dépôt distant.
 
+## Intégrations externes (phase 5)
+
+### File sortante par fournisseur
+
+Tous les appels sortants passent par `server/outbound.ts` : un seul appel en
+vol par fournisseur, un intervalle minimal, un réessai avec délai croissant sur
+`429`/`5xx` (le `Retry-After` du fournisseur est respecté) et un plafond
+quotidien applicatif.
+
+| Fournisseur | Intervalle | Plafond/jour UTC | Tentatives |
+|---|---|---|---|
+| Brevo | 150 ms | 250 (offre gratuite : 300) | 3 |
+| Resend | 150 ms | 90 (offre gratuite : 100) | 3 |
+| Telegram | 1 s | — | 3 |
+| Gemini | 250 ms | — | 2 |
+| Binance (bougies) | 120 ms | — | 2 |
+
+Un dépassement du plafond lève `OUTBOUND_DAILY_LIMIT` : l'action métier aboutit
+quand même, seul l'envoi est refusé (l'alerte e-mail est alors auditée en
+`ERROR`).
+
+### Webhook Brevo (rebonds et plaintes)
+
+`POST /api/v1/webhooks/brevo`, jeton partagé `BREVO_WEBHOOK_TOKEN` (16
+caractères minimum) en en-tête `x-brevo-webhook-token` ou en query `?token=`.
+Sans jeton configuré la route répond `503`, avec un mauvais jeton `401`.
+
+Événements traités : `hard_bounce`, `spam`, `blocked`, `invalid_email`,
+`unsubscribed`. L'adresse correspondante est marquée (`emailDeliveryBlocked`) et
+les alertes e-mail cessent ; un événement d'audit `EMAIL_DELIVERY_BLOCKED` est
+écrit. Les autres événements (`delivered`, `opened`…) sont ignorés.
+
+Configuration dans Brevo : *Transactional → Settings → Webhooks → Add a new
+webhook*, URL `https://<domaine>/api/v1/webhooks/brevo?token=<jeton>`, cocher
+les événements ci-dessus.
+
+### Alertes e-mail
+
+Un e-mail part après un changement de mot de passe et après un changement
+d'adresse (vers la nouvelle adresse). Une panne d'envoi ne bloque jamais
+l'action : elle est journalisée et auditée.
+
+### Contrôle du domaine d'envoi
+
+`npm run mail:preflight` vérifie SPF, DMARC, DKIM Brevo et la liste des
+expéditeurs validés du compte Brevo. Il sort en code 1 si un contrôle échoue.
+
+État actuel : `EMAIL_FROM` pointe sur une adresse `gmail.com`. Gmail ne permet
+ni DKIM ni DMARC personnalisés, donc le contrôle échoue volontairement. Pour
+passer la porte de sortie de la phase 5, il faut un domaine (par exemple chez
+Cloudflare Registrar) authentifié dans Brevo, puis `EMAIL_FROM` sur ce domaine.
+
 ## Données sensibles (phase 4.5)
 
 **Chiffrement lié au compte.** Les clés API exchange et le `chat_id` Telegram

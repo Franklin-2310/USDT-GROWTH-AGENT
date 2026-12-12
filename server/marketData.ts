@@ -1,4 +1,5 @@
 import type { MarketCandle } from '../src/types/domain.ts';
+import { outboundFetch } from './outbound.ts';
 
 /**
  * Bougies OHLCV réelles via l'API publique Binance (aucune clé requise).
@@ -37,9 +38,12 @@ export async function fetchKlines(
 
   const pair = symbol.replace('/', '').toUpperCase();
   try {
-    const res = await fetch(
+    // File sortante : un appel à la fois, 120 ms d'intervalle (quota public
+    // Binance 1200/min par IP) et un réessai si l'API répond 429/5xx.
+    const res = await outboundFetch(
+      'market',
       `https://api.binance.com/api/v3/klines?symbol=${pair}&interval=${timeframe}&limit=${limit}`,
-      { signal: AbortSignal.timeout(4_000) }
+      () => ({ signal: AbortSignal.timeout(6_000) })
     );
     if (!res.ok) return null;
     const rows = (await res.json()) as unknown;

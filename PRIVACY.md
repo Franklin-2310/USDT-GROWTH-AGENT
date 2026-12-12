@@ -34,6 +34,14 @@ données. Vérifier la région choisie et signer les DPA (accords de traitement)
 fournis par chacun avant l'ouverture au public. Un transfert hors UE doit être
 couvert par les clauses contractuelles types.
 
+## Rebonds et plaintes (webhook Brevo)
+
+Brevo nous transmet l'événement de livraison (rebond dur, plainte spam, blocage)
+et l'adresse concernée. Nous ne conservons que trois éléments sur le compte
+visé : un indicateur « adresse bloquée », le type d'événement et la date. Le
+contenu du message d'erreur du fournisseur n'est pas stocké. Les alertes e-mail
+cessent dès que l'adresse est marquée bloquée.
+
 ## Droits de la personne
 
 - **Accès et portabilité** : `GET /api/v1/user/export.json` (bouton
