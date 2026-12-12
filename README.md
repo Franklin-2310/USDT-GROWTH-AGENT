@@ -231,3 +231,49 @@ L'unicité des e-mails (insensible à la casse) est garantie par un index unique
 pas seulement par la logique applicative.
 La phase 4 de la roadmap détaille le durcissement (fail-fast des secrets, CSP, sessions
 révocables, RGPD).
+
+### En-têtes, CSRF, abus (phase 4.4)
+
+`helmet` pose les en-têtes suivants sur chaque réponse :
+
+- `Content-Security-Policy` stricte **en production seulement** : `default-src 'self'`,
+  `script-src 'self'` (aucun script inline, aucun `eval`), `frame-ancestors 'none'`.
+  Seuls les styles acceptent `'unsafe-inline'` (attributs `style` de React et Tailwind)
+  et les polices viennent de `fonts.googleapis.com` / `fonts.gstatic.com`.
+  En développement, la CSP est désactivée : Vite injecte du code inline et un WebSocket
+  de rechargement à chaud, qui seraient bloqués.
+- `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`,
+  `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`.
+- `Strict-Transport-Security: max-age=31536000; includeSubDomains` uniquement quand la
+  requête est réputée HTTPS (`req.secure`, donc derrière le proxy Render qui annonce
+  `x-forwarded-proto: https`). Jamais sur une réponse en clair.
+
+**Contrat CSRF.** Une requête qui change l'état (`POST`, `PUT`, `PATCH`, `DELETE`) et qui
+s'authentifie par le **cookie** `uga_session` doit envoyer l'en-tête
+`X-Requested-With: XMLHttpRequest` et une `Origin` identique à l'hôte de la requête.
+Sinon le serveur répond `403 {"code":"CSRF_REQUIRED"}`. Une requête authentifiée par
+`Authorization: Bearer <jeton>` en est dispensée : un autre site ne peut pas poser cet
+en-tête sans passer par un préflight CORS, que le serveur n'autorise pas.
+
+**Quotas par compte.**
+
+| Limite | Valeur | Réponse quand la limite est atteinte |
+|---|---|---|
+| Connexions exchange | 10 par compte | `409 EXCHANGE_QUOTA_REACHED` |
+| Scans manuels | 50 par jour (UTC) | `429 SCAN_QUOTA_REACHED` + `Retry-After` |
+| Taille d'un corps JSON | 100 Ko | `413` (réponse d'Express) |
+
+Les deux quotas sont aussi inscrits dans le journal d'audit (`REJECTED`).
+
+**Anti-énumération.** `POST /auth/login`, `POST /auth/forgot-password` et
+`POST /auth/resend-verification` ne permettent pas de savoir si une adresse possède un
+compte :
+
+- `login` renvoie toujours `401 E-mail ou mot de passe incorrect.` et paie le même coût
+  scrypt (empreinte factice) quand l'adresse est inconnue, pour que la durée de réponse
+  ne trahisse rien ;
+- `forgot-password` renvoie toujours `200` avec `Si un compte correspond à cet e-mail…`,
+  y compris pour une demande trop rapprochée (30 s) ou si l'envoi Brevo échoue. Le détail
+  d'une panne d'e-mail part dans `console.error` et l'audit `AUTH_PASSWORD_RESET_REQUEST`
+  (`ERROR`), jamais dans la réponse HTTP.

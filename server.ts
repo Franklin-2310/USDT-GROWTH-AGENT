@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import helmet from 'helmet';
 import {
   appendAuditEvent,
   closeStore,
@@ -102,6 +103,11 @@ import type {
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+// Quotas par compte (phase 4.4). Ils bornent l'abus d'un compte authentifié.
+const JSON_BODY_LIMIT = '100kb';
+const MAX_EXCHANGES_PER_USER = 10;
+const MAX_SCANS_PER_DAY = 50;
+
 const app = express();
 const SESSION_COOKIE_NAME = 'uga_session';
 
@@ -115,9 +121,39 @@ function getAppBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
+// `req.secure` est la seule source utilisée : il applique le réglage
+// `app.set('trust proxy', 1)`, donc seul le pair immédiat (le proxy Render) peut
+// annoncer HTTPS. Un client qui forge `x-forwarded-proto` n'obtient un
+// traitement HTTPS que pour sa propre requête, jamais pour celle d'un autre.
+// HSTS et cookie `Secure` ne sont donc émis que si la requête est réputée HTTPS.
 function isSecureRequest(req: Request): boolean {
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '').split(',')[0].trim().toLowerCase();
-  return req.secure || proto === 'https';
+  return req.secure;
+}
+
+// Empreinte factice : elle force un vrai calcul scrypt quand l'adresse est
+// inconnue. Le temps de réponse ne distingue alors plus un compte existant
+// d'un compte inexistant (anti-énumération par chronométrage).
+const DUMMY_PASSWORD_HASH = hashPassword('timing-equalizer-not-a-real-password');
+
+function todayStartUtc(): Date {
+  const d = new Date();
+  d.setUTCHours(0, 0, 0, 0);
+  return d;
+}
+
+// Quota de scans par compte et par jour (UTC). Protège le LLM, Binance et le
+// journal d'audit d'un utilisateur qui boucle sur le bouton de scan.
+function checkDailyScanQuota(user: StoredUser): { allowed: boolean; used: number; retryAfterSec: number } {
+  const start = todayStartUtc();
+  const used = store.reports.filter(
+    (r) => r.userId === user.id && new Date(r.finishedAtUtc).getTime() >= start.getTime()
+  ).length;
+  const nextDay = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return {
+    allowed: used < MAX_SCANS_PER_DAY,
+    used,
+    retryAfterSec: Math.max(1, Math.ceil((nextDay.getTime() - Date.now()) / 1000)),
+  };
 }
 
 function setSessionCookie(req: Request, res: Response, token: string): void {
@@ -189,16 +225,56 @@ function getSecurityReadiness() {
 
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
+// En-têtes de sécurité (phase 4.4).
+// CSP stricte en production : aucun script inline, aucun eval. En
+// développement, Vite injecte du code inline et un WebSocket HMR : la CSP y
+// serait immédiatement violée, elle est donc désactivée dans ce seul cas.
+app.use(
+  helmet({
+    contentSecurityPolicy: IS_PROD
+      ? {
+          useDefaults: false,
+          directives: {
+            defaultSrc: ["'self'"],
+            baseUri: ["'self'"],
+            objectSrc: ["'none'"],
+            frameAncestors: ["'none'"],
+            formAction: ["'self'"],
+            scriptSrc: ["'self'"],
+            // Tailwind et React posent des attributs `style` : `unsafe-inline`
+            // est requis sur les styles, jamais sur les scripts.
+            styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+            fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+            imgSrc: ["'self'", 'data:', 'blob:'],
+            connectSrc: ["'self'"],
+            manifestSrc: ["'self'"],
+            workerSrc: ["'self'"],
+          },
+        }
+      : false,
+    crossOriginOpenerPolicy: { policy: 'same-origin' },
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: 'same-origin' },
+    frameguard: { action: 'deny' },
+    // HSTS posé plus bas, uniquement quand le proxy annonce bien HTTPS.
+    hsts: false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    // `x-powered-by` est déjà retiré par `app.disable`.
+    xPoweredBy: false,
+  })
+);
 app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // HSTS seulement derrière un proxy de confiance qui annonce HTTPS ; jamais
+  // sur une réponse servie en clair (sinon le navigateur garde la consigne).
   if (isSecureRequest(req)) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
   next();
 });
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 // Rate limiting des routes d'authentification.
 // Compteur distribué via Upstash ; repli mémoire si non configuré ou en erreur.
@@ -309,8 +385,15 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
         originOk = false;
       }
     }
+    // Contrat CSRF documenté dans README.md : une session par cookie exige
+    // l'en-tête `X-Requested-With: XMLHttpRequest` et une `Origin` identique à
+    // l'hôte. Une session par `Authorization: Bearer` en est dispensée (un
+    // autre site ne peut pas poser cet en-tête sans préflight CORS).
     if (!hasCustomHeader || !originOk) {
-      res.status(403).json({ error: 'Protection CSRF : en-tête de sécurité requis.' });
+      res.status(403).json({
+        code: 'CSRF_REQUIRED',
+        error: 'Protection CSRF : en-tête de sécurité requis.',
+      });
       return;
     }
   }
@@ -507,6 +590,11 @@ app.post('/api/v1/auth/login', rateLimitAuth, async (req: Request, res: Response
   }
 
   const user = store.users.find((u) => u.email === normalizedEmail);
+  // Adresse inconnue : on paie le même coût scrypt qu'une adresse connue,
+  // sinon la durée de la réponse révèle l'existence du compte.
+  if (!user) {
+    verifyPassword(password, DUMMY_PASSWORD_HASH);
+  }
   if (!user || !verifyPassword(password, user.passwordHash)) {
     const state = await recordAuthFailure(lockoutKey);
     if (state.locked) {
@@ -990,8 +1078,15 @@ app.post('/api/v1/auth/forgot-password', rateLimitAuth, async (req: Request, res
   const latest = store.passwordResetTokens
     .filter((t) => t.userId === user.id)
     .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc))[0];
+  // Réponse identique à celle d'un compte inconnu : une demande trop
+  // rapprochée est ignorée sans erreur, donc le code HTTP ne révèle pas
+  // l'existence du compte.
   if (latest && Date.now() - new Date(latest.createdAtUtc).getTime() < 30_000) {
-    res.status(429).json({ error: 'Patientez 30 secondes avant de redemander un code.' });
+    res.json({
+      ok: true,
+      message: genericMsg,
+      delivery: { provider: getMailProviderName(), delivered: isMailProviderConfigured() },
+    });
     return;
   }
 
@@ -1031,8 +1126,21 @@ app.post('/api/v1/auth/forgot-password', rateLimitAuth, async (req: Request, res
     );
     res.json({ ok: true, message: genericMsg, delivery });
   } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? `Impossible d’envoyer l’e-mail : ${err.message}` : 'Échec d’envoi e-mail.',
+    // Même réponse qu'un envoi réussi : une panne du fournisseur d'e-mail ne
+    // doit pas révéler qu'un compte existe pour cette adresse. Le détail part
+    // dans le journal serveur et l'audit, jamais vers le client.
+    console.error('[auth] échec envoi e-mail de réinitialisation :', err instanceof Error ? err.message : err);
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'AUTH_PASSWORD_RESET_REQUEST',
+      'ERROR',
+      'Envoi e-mail impossible (détail côté serveur)'
+    );
+    res.json({
+      ok: true,
+      message: genericMsg,
+      delivery: { provider: getMailProviderName(), delivered: isMailProviderConfigured() },
     });
   }
 });
@@ -1752,6 +1860,23 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
   const providerMeta = EXCHANGE_PROVIDERS.find((p) => p.id === providerId);
   if (!providerMeta) {
     res.status(404).json({ error: 'Fournisseur exchange non supporté.' });
+    return;
+  }
+
+  // Quota par compte : borne le nombre de jeux de clés stockés et chiffrés.
+  const ownExchanges = store.exchanges.filter((e) => e.userId === req.user!.id);
+  if (ownExchanges.length >= MAX_EXCHANGES_PER_USER) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'EXCHANGE_CONNECT',
+      'REJECTED',
+      `Quota atteint (${MAX_EXCHANGES_PER_USER} connexions)`
+    );
+    res.status(409).json({
+      code: 'EXCHANGE_QUOTA_REACHED',
+      error: `Limite de ${MAX_EXCHANGES_PER_USER} connexions exchange atteinte. Supprimez une connexion avant d'en ajouter une autre.`,
+    });
     return;
   }
 
@@ -2679,6 +2804,25 @@ async function notifyTelegram(user: StoredUser, text: string): Promise<void> {
 }
 
 app.post('/api/v1/reports/run-scan', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const quota = checkDailyScanQuota(req.user!);
+  if (!quota.allowed) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'SCAN_RUN',
+      'REJECTED',
+      `Quota quotidien atteint (${quota.used}/${MAX_SCANS_PER_DAY})`
+    );
+    res.setHeader('Retry-After', String(quota.retryAfterSec));
+    res.status(429).json({
+      code: 'SCAN_QUOTA_REACHED',
+      error: `Limite de ${MAX_SCANS_PER_DAY} scans par jour atteinte. Le compteur se réinitialise à minuit UTC.`,
+      retryAfterSec: quota.retryAfterSec,
+      used: quota.used,
+      limit: MAX_SCANS_PER_DAY,
+    });
+    return;
+  }
   const outcome = runOpportunityScan(
     req.user!,
     store.opportunities,

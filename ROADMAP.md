@@ -196,11 +196,11 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ### 4.4 En-têtes, CSRF, abus
 
-- [ ] Ajouter `helmet` : CSP stricte (`default-src 'self'`, `script-src 'self'`, pas d'`unsafe-eval`), `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy`
-- [ ] HSTS uniquement derrière `x-forwarded-proto` fiable (Render le fournit ; vérifier `isSecureRequest`)
-- [ ] CSRF : le couple `Bearer` + `X-Requested-With` est acceptable, le documenter ; sinon double-submit cookie
-- [ ] Quotas par compte : nombre de connexions exchange, de scans/jour, taille des payloads (`express.json({ limit: '1mb' })` déjà là → 100 Ko suffit)
-- [ ] Anti-énumération : réponses identiques sur `login`, `forgot-password`, `resend-verification`
+- [x] Ajouter `helmet` : CSP stricte (`default-src 'self'`, `script-src 'self'`, pas d'`unsafe-eval`), `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy` — CSP appliquée en production seulement (Vite dev exige inline + HMR), `helmet@8`
+- [x] HSTS uniquement derrière `x-forwarded-proto` fiable (Render le fournit ; vérifier `isSecureRequest`) — `isSecureRequest` réduit à `req.secure`, donc au pair de confiance
+- [x] CSRF : le couple `Bearer` + `X-Requested-With` est acceptable, le documenter ; sinon double-submit cookie — documenté dans `README.md`, erreur typée `403 CSRF_REQUIRED`
+- [x] Quotas par compte : nombre de connexions exchange, de scans/jour, taille des payloads (`express.json({ limit: '1mb' })` déjà là → 100 Ko suffit) — 10 connexions, 50 scans/jour, corps 100 Ko (`413`)
+- [x] Anti-énumération : réponses identiques sur `login`, `forgot-password`, `resend-verification` — `login` paie le coût scrypt même sur adresse inconnue, `forgot-password` toujours `200` générique
 
 ### 4.5 Données sensibles
 
