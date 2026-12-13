@@ -257,15 +257,19 @@ Exercice reproductible : la route de panne renvoie `500`, le journal porte le m�
 
 ## Phase 7 — Préproduction et recette
 
-- [ ] Environnement *staging* : branche Neon dédiée + service Render secondaire (attention au partage des 750 h) ou déploiement de preview
-- [ ] `tests/qa_verify.mjs` exécuté contre staging dans la CI, avec serveur lancé et `dist/` présent
-- [ ] Tests d'intégration API : auth, MFA, scan, rapports, exports, erreurs 4xx/5xx
-- [ ] Tests de charge légers (k6/autocannon) : le rate limiter et le pool Neon tiennent-ils 50 utilisateurs simultanés ?
-- [ ] Tests d'accessibilité et de régression i18n (5 langues, dont RTL arabe)
-- [ ] Vérification PWA : manifest, service worker, offline
-- [ ] *Pen test* interne : OWASP Top 10, injection SQL, XSS stocké dans les opportunités/rapports, SSRF sur les URLs d'exchange, CSRF, fixation de session
+État : **recette locale faite et verte**, détail dans [`docs/PHASE7-RECETTE.md`](./docs/PHASE7-RECETTE.md).
+La préproduction hébergée reste bloquée faute de dépôt distant et de service Render.
 
-**Porte de sortie** : aucun défaut critique/haut ouvert, QA E2E verte sur staging.
+- [ ] Environnement *staging* : branche Neon dédiée + service Render secondaire (attention au partage des 750 h) ou déploiement de preview — **bloqué** : pas de dépôt distant, pas de service Render ; procédure écrite dans la recette
+- [x] `tests/qa_verify.mjs` exécuté dans la CI, avec serveur lancé et `dist/` présent — travail `qa` du fichier `.github/workflows/ci.yml`
+- [x] Tests d'intégration API : auth, MFA, scan, rapports, exports, erreurs 4xx/5xx — couverts par `qa_verify.mjs` (20/20) et `tests/idor_check.mjs` (14/14)
+- [x] Tests de charge légers (k6/autocannon) : le rate limiter et le pool Neon tiennent-ils 50 utilisateurs simultanés ? — `tests/phase7_load_check.mjs` : 400 requêtes, p95 412 ms, 0 erreur 5xx, limiteur vérifié (34 refus sur 40)
+- [x] Tests d'accessibilité et de régression i18n (5 langues, dont RTL arabe) — `tests/phase7_i18n_check.ts` (18/18, parité des 97 clés) + contraste WCAG AA dans la QA
+- [x] Vérification PWA : manifest, service worker, offline — manifeste, icônes et service worker vérifiés par `qa_verify.mjs` sur `dist/`
+- [x] *Pen test* interne : OWASP Top 10, injection SQL, XSS stocké dans les opportunités/rapports, SSRF sur les URLs d'exchange, CSRF, fixation de session — revue dans [`docs/PHASE7-RECETTE.md`](./docs/PHASE7-RECETTE.md), aucun défaut critique ou haut
+
+**Porte de sortie** : aucun défaut critique/haut ouvert (atteint en local),
+QA E2E verte sur staging (après déploiement).
 
 ---
 

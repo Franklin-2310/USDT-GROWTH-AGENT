@@ -72,6 +72,8 @@ rappelé au démarrage.
 | `npm run test:idor` | contrôle des accès horizontaux entre deux comptes — **exige un serveur lancé** |
 | `npm run test:qa` | audit E2E / SEO / WCAG — **exige `dist/` et un serveur déjà lancé** |
 | `npm run test:phase3` | 30 contrôles : bougies réelles, ingestion sourcée, double confirmation e-mail, assistant sans clé, sync CCXT — **exige un serveur lancé sans fournisseur e-mail ni clé Gemini** |
+| `npm run test:i18n` | parité des cinq langues et sens d'écriture (aucun serveur requis) |
+| `npm run test:load` | charge légère : 50 requêtes simultanées, p95 et limiteur de débit — **exige un serveur lancé** |
 
 ```bash
 npm run build
@@ -79,8 +81,9 @@ npm start &          # ou npm run dev
 npm run test:qa
 ```
 
-Il n'existe pas encore de suite de tests unitaires : `test:qa` est le seul test automatisé.
-Les tests d'intégration API arrivent en phase 7.
+Les suites de recette sont décrites dans [`docs/PHASE7-RECETTE.md`](./docs/PHASE7-RECETTE.md) :
+QA de bout en bout (20/20), accès horizontaux (14/14), traductions (18/18), charge
+(12/12). La CI les rejoue à chaque push sur un serveur en mémoire.
 
 ## Persistance
 

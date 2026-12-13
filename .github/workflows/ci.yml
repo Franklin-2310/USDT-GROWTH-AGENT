@@ -68,3 +68,52 @@ jobs:
           name: dist
           path: dist
           retention-days: 7
+
+  # Phase 7 : recette sans environnement de préproduction. Le serveur tourne en
+  # mémoire (aucune base à provisionner) et sans fournisseur d'e-mail, ce qui
+  # laisse le code de vérification visible dans la réponse.
+  qa:
+    name: Recette locale (QA, i18n, charge)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci --ignore-scripts
+
+      - name: Télécharger dist
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Démarrer le serveur
+        run: |
+          DISABLE_HMR=true BREVO_API_KEY= RESEND_API_KEY= nohup npx tsx server.ts > server.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/healthz > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          echo "Le serveur n'a pas démarré"; tail -30 server.log; exit 1
+
+      - name: QA de bout en bout
+        run: QA_BASE_URL=http://127.0.0.1:3000 npm run test:qa
+
+      - name: Accès horizontal (IDOR)
+        run: QA_BASE_URL=http://127.0.0.1:3000 npm run test:idor
+
+      - name: Traductions
+        run: npm run test:i18n
+
+      - name: Charge légère
+        run: QA_BASE_URL=http://127.0.0.1:3000 npm run test:load
+
+      - name: Journaux du serveur en cas d'échec
+        if: failure()
+        run: tail -100 server.log
