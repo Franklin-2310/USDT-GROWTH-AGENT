@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Phase 5 — Procédures de déblocage</title>
+<style>
+  @page { size: A4; margin: 16mm 14mm 18mm 14mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.2pt; line-height: 1.45; color: #1a1f2b; margin: 0; }
+  h1 { font-size: 21pt; margin: 0 0 4px 0; color: #0f2742; letter-spacing: -0.3px; }
+  h2 { font-size: 13.5pt; margin: 22px 0 8px 0; color: #0f2742; border-bottom: 2px solid #d7e3ee; padding-bottom: 4px; page-break-after: avoid; }
+  h3 { font-size: 11pt; margin: 14px 0 5px 0; color: #16405f; page-break-after: avoid; }
+  p { margin: 0 0 7px 0; }
+  ul, ol { margin: 0 0 8px 0; padding-left: 18px; }
+  li { margin-bottom: 4px; }
+  table { width: 100%; border-collapse: collapse; margin: 6px 0 10px 0; font-size: 9.2pt; page-break-inside: avoid; }
+  th { background: #eef4f9; text-align: left; padding: 5px 6px; border: 1px solid #c9d8e4; font-weight: 600; }
+  td { padding: 5px 6px; border: 1px solid #dbe4ec; vertical-align: top; }
+  code, pre { font-family: Consolas, "Courier New", monospace; }
+  code { background: #f1f4f7; padding: 1px 3px; border-radius: 2px; font-size: 9pt; }
+  pre { background: #f6f8fa; border: 1px solid #dbe4ec; border-left: 3px solid #16405f; padding: 7px 9px; font-size: 8.6pt; line-height: 1.35; white-space: pre-wrap; page-break-inside: avoid; margin: 6px 0 10px 0; }
+  .cover { border-bottom: 3px solid #16405f; padding-bottom: 10px; margin-bottom: 6px; }
+  .sub { color: #5a6b7d; font-size: 10pt; }
+  .meta { color: #5a6b7d; font-size: 8.8pt; margin-top: 6px; }
+  .badge { display: inline-block; font-size: 8.4pt; font-weight: 700; padding: 2px 7px; border-radius: 3px; }
+  .fail { background: #fdeaea; color: #a32020; }
+  .pass { background: #e8f6ec; color: #1b6b33; }
+  .box { border: 1px solid #dbe4ec; background: #fafcfe; padding: 8px 10px; margin: 8px 0 10px 0; page-break-inside: avoid; }
+  .warn { border-left: 3px solid #c98a00; background: #fffaf0; padding: 7px 10px; margin: 8px 0; }
+  .goal { border-left: 3px solid #1b6b33; background: #f2faf4; padding: 7px 10px; margin: 8px 0; }
+  .small { font-size: 8.8pt; color: #5a6b7d; }
+  .pagebreak { page-break-before: always; }
+  .toc li { margin-bottom: 2px; }
+  .kv { font-weight: 600; color: #16405f; }
+</style>
+</head>
+<body>
+
+<div class="cover">
+  <h1>Phase 5 — Procédures de déblocage</h1>
+  <div class="sub">Growth-Agent-for-USDT — sortie de la phase « Intégrations externes »</div>
+  <div class="meta">Document écrit le 12 décembre 2026 · état du dépôt : commit <code>f2c201a</code> · arbre propre</div>
+</div>
+
+<p>La phase 5 est finie côté code. Trois points restent bloqués. Ils demandent une action hors du dépôt : un domaine, un service hébergé, une fenêtre de 24 heures. Ce document donne la procédure complète pour chacun. Il compare aussi les ressources gratuites et indique celles qui tiennent après l'arrêt de votre machine.</p>
+
+<h3>Sommaire</h3>
+<ol class="toc">
+  <li>État réel de la phase 5</li>
+  <li>Blocage A — le domaine d'envoi</li>
+  <li>Prérequis commun — déployer sur Render</li>
+  <li>Blocage B — le webhook Brevo</li>
+  <li>Blocage C — le test de 24 heures</li>
+  <li>Cloudflare — planification stable, indépendante de votre machine</li>
+  <li>Ordre d'exécution, coûts, checklist</li>
+  <li>Annexe — commandes et sources</li>
+</ol>
+
+<h2>1. État réel de la phase 5</h2>
+
+<p>Le contrôle <code>npm run mail:preflight</code> vérifie six points. Voici le résultat obtenu aujourd'hui, avec <code>EMAIL_FROM = roosevelt231044@gmail.com</code> :</p>
+
+<table>
+  <tr><th style="width:32%">Contrôle</th><th style="width:12%">Résultat</th><th>Détail réel</th></tr>
+  <tr><td>Domaine d'envoi dédié</td><td><span class="badge fail">ÉCHEC</span></td><td>gmail.com est une boîte gratuite : SPF/DKIM/DMARC ne sont pas modifiables.</td></tr>
+  <tr><td>SPF présent</td><td><span class="badge pass">OK</span></td><td><code>v=spf1 redirect=_spf.google.com</code> — c'est le SPF de Google, pas le nôtre.</td></tr>
+  <tr><td>SPF inclut Brevo</td><td><span class="badge fail">ÉCHEC</span></td><td>Il faudrait <code>include:spf.sendinblue.com</code>. Impossible sur gmail.com.</td></tr>
+  <tr><td>DMARC présent</td><td><span class="badge pass">OK</span></td><td><code>v=DMARC1; p=none;</code> — règle de Google, pas la nôtre.</td></tr>
+  <tr><td>DKIM Brevo</td><td><span class="badge fail">ÉCHEC</span></td><td>Ni <code>mail._domainkey</code> ni <code>brevo._domainkey</code> ne répondent.</td></tr>
+  <tr><td>Expéditeur validé dans Brevo</td><td><span class="badge pass">OK</span></td><td>roosevelt231044@gmail.com (actif) — validation d'adresse seule, pas de domaine.</td></tr>
+</table>
+
+<div class="box">
+  <p><span class="kv">Résultat : 3/6.</span> La porte de sortie de la phase 5 demande 6/6. Le code, lui, est terminé et vérifié (24 contrôles sur 24 dans <code>tests/phase5_check.ts</code>).</p>
+</div>
+
+<p>Ce qui marche déjà : file d'attente sortante par fournisseur, respect du <code>Retry-After</code> sur les erreurs 429, backoff, plafonds (250 e-mails Brevo, 90 Resend, 1 message/s Telegram, 250 ms Gemini, 120 ms Binance), alertes de sécurité en cinq langues, webhook authentifié, blocage automatique des adresses en rebond dur.</p>
+
+<p>Ce qui ne peut pas être vérifié sans les trois actions ci-dessous : la réception fiable des alertes, le retour réel de Brevo vers notre route, la tenue des quotas sur une journée pleine.</p>
+
+<h2>2. Blocage A — le domaine d'envoi</h2>
+
+<h3>2.1 Pourquoi gmail.com ne peut pas être authentifié</h3>
+
+<p>Un fournisseur d'e-mail vérifie trois choses avant d'accepter un message. Gmail et Yahoo l'exigent depuis février 2024, Microsoft depuis mai 2025. Ces trois vérifications vivent dans le DNS du domaine. Le DNS de gmail.com appartient à Google.</p>
+
+<table>
+  <tr><th style="width:16%">Mécanisme</th><th style="width:42%">Ce qu'il fait</th><th>Pourquoi il échoue ici</th></tr>
+  <tr><td><b>SPF</b></td><td>Liste les serveurs autorisés à envoyer pour le domaine.</td><td>Le SPF de gmail.com dit « Google seulement ». On ne peut pas y ajouter Brevo.</td></tr>
+  <tr><td><b>DKIM</b></td><td>Pose une clé publique dans le DNS. Brevo signe chaque message avec la clé privée.</td><td>Il faudrait créer <code>mail._domainkey.&lt;domaine&gt;</code> chez Google. On n'a pas la main.</td></tr>
+  <tr><td><b>DMARC</b></td><td>Dit quoi faire si SPF ou DKIM échoue, et envoie des rapports.</td><td>La règle DMARC de gmail.com est celle de Google. Elle ne nous appartient pas.</td></tr>
+</table>
+
+<p>Conséquence mesurée : Brevo remplace l'adresse d'expéditeur non conforme par une adresse à lui. Le message part quand même. Mais il n'est pas aligné sur notre domaine. Il peut finir en spam, ou être refusé, selon le filtre du destinataire. Une alerte de sécurité critique ne peut pas dépendre de ce hasard.</p>
+
+<h3>2.2 Comparaison des ressources disponibles</h3>
+
+<p>Il n'existe pas de domaine gratuit qui permette une authentification e-mail crédible. Voici pourquoi, et ce que coûtent les options payantes les moins chères.</p>
+
+<table>
+  <tr><th style="width:24%">Option</th><th style="width:14%">Coût</th><th style="width:16%">DNS modifiable</th><th>Verdict</th></tr>
+  <tr><td><b>Cloudflare Registrar</b>, .com</td><td>11,17 $/an (≈ 10,50 €), renouvellement identique</td><td>Oui, gratuit, DNSSEC en un clic</td><td><b>Recommandé.</b> Prix coûtant, sans marge. WHOIS masqué inclus. DNS rapide et gratuit.</td></tr>
+  <tr><td>Cloudflare Registrar, .dev</td><td>8,20 $ la 1<sup>re</sup> année, 12,20 $ ensuite</td><td>Oui</td><td>Bon repli si le .com voulu est pris.</td></tr>
+  <tr><td>Cloudflare Registrar, .org</td><td>8,50 $ la 1<sup>re</sup> année, 11,20 $ ensuite</td><td>Oui</td><td>Correct.</td></tr>
+  <tr><td>Porkbun, Namecheap</td><td>8 à 15 €/an, renouvellement parfois plus cher</td><td>Oui</td><td>Correct. Vérifier le prix de renouvellement avant d'acheter.</td></tr>
+  <tr><td>Sous-domaine gratuit (DuckDNS, afraid.org)</td><td>0</td><td>Partiel</td><td><b>À écarter.</b> Ces services ne créent pas le nom exact <code>mail._domainkey.&lt;domaine&gt;</code>. La réputation est mauvaise : les filtres se méfient des domaines gratuits partagés.</td></tr>
+  <tr><td>Envoyer depuis le domaine partagé de Brevo</td><td>0</td><td>Non</td><td><b>À écarter.</b> Pas d'alignement, plafonds partagés, livraison imprévisible. C'est la situation actuelle.</td></tr>
+</table>
+
+<div class="warn">
+  <p><b>À retenir :</b> le seul coût inévitable de la phase 5 est le domaine, environ 11 $ par an. Tout le reste de la pile reste à 0 € : Neon, Upstash, Brevo, Cloudflare, Render.</p>
+</div>
+
+<h3>2.3 Procédure, étape par étape</h3>
+
+<ol>
+  <li><b>Acheter le domaine.</b> Créer un compte Cloudflare, puis <i>Domain Registration → Register Domains</i>. Choisir un nom court et lisible (par exemple <code>monagent.tld</code>). Payer par carte. Le domaine arrive directement dans votre compte, avec une zone DNS prête.</li>
+  <li><b>Vérifier la zone DNS.</b> Dans <i>Websites → votre domaine → DNS → Records</i>. La zone doit être « Active ». Cloudflare crée les serveurs de noms tout seul.</li>
+  <li><b>Déclarer le domaine dans Brevo.</b> Menu <i>Senders, Domains &amp; Dedicated IPs → Domains → Authenticate this domain</i>. Saisir le domaine, puis choisir l'envoi depuis le domaine racine (pas de sous-domaine, sauf besoin précis).</li>
+  <li><b>Copier les trois enregistrements.</b> Brevo affiche : le code Brevo (TXT ou CNAME), la clé DKIM (TXT sur <code>mail._domainkey</code>), la règle DMARC (TXT sur <code>_dmarc</code>). Ne pas les retaper à la main : copier-coller.</li>
+  <li><b>Créer les enregistrements dans Cloudflare.</b> <i>DNS → Records → Add record</i>. Mettre le type, le nom et la valeur donnés par Brevo. Pour un CNAME, laisser le proxy sur <b>DNS only</b> (nuage gris). Les enregistrements TXT ne sont jamais proxifiés.</li>
+  <li><b>Attendre la propagation.</b> Souvent moins d'une heure, jusqu'à 48 heures. Brevo a un bouton <i>Verify</i> : il passe au vert quand les trois enregistrements sont vus.</li>
+  <li><b>Ajouter l'adresse d'expédition.</b> Dans <i>Senders</i>, ajouter <code>alertes@votre-domaine</code>. Une fois le domaine authentifié, l'adresse est validée sans clic de confirmation.</li>
+  <li><b>Changer la configuration locale.</b> Dans <code>.env</code>, remplacer la ligne existante :
+<pre>EMAIL_FROM="USDT Growth Agent <alertes@votre-domaine>"
+BREVO_API_KEY="votre-cle-api"</pre>
+  </li>
+  <li><b>Relancer le contrôle.</b> <code>npm run mail:preflight</code> doit afficher <b>6/6</b>. Puis <code>npm run test:phase5</code> doit rester à 24/24.</li>
+  <li><b>Faire un envoi réel et vérifier côté Brevo.</b> Envoyer une alerte, puis contrôler la livraison :
+<pre>curl -s "https://api.brevo.com/v3/smtp/emails?email=votre-adresse@exemple.fr" \
+  -H "api-key: $BREVO_API_KEY" -H "accept: application/json"</pre>
+  </li>
+</ol>
+
+<h3>2.4 Valeurs DNS attendues (exemple de forme)</h3>
+
+<p>Les valeurs exactes viennent de Brevo. Voici la forme pour savoir ce que vous regardez :</p>
+
+<table>
+  <tr><th style="width:10%">Type</th><th style="width:26%">Nom</th><th>Contenu (exemple)</th></tr>
+  <tr><td>TXT</td><td><code>@</code></td><td><code>brevo-code:xxxxxxxxxxxxxxxxxxxxxxxx</code></td></tr>
+  <tr><td>TXT</td><td><code>mail._domainkey</code></td><td><code>k=rsa; p=MIGfMA0GCSq...IDAQAB</code></td></tr>
+  <tr><td>TXT</td><td><code>_dmarc</code></td><td><code>v=DMARC1; p=none; rua=mailto:dmarc@votre-domaine; pct=100</code></td></tr>
+  <tr><td>TXT</td><td><code>@</code></td><td><code>v=spf1 include:spf.sendinblue.com ~all</code> — fusionner avec un SPF existant, jamais deux SPF.</td></tr>
+</table>
+
+<div class="warn">
+  <p><b>Pièges fréquents.</b> Deux enregistrements SPF sur le même nom : le second est ignoré, l'authentification échoue. Un CNAME derrière le proxy Cloudflare (nuage orange) : Brevo ne voit pas la valeur. Un domaine acheté sans renouvellement automatique : tout casse au bout d'un an.</p>
+</div>
+
+<div class="goal">
+  <p><b>Critère de sortie A.</b> <code>npm run mail:preflight</code> affiche 6/6, et une alerte réelle arrive en boîte de réception (pas en spam) chez Gmail, chez Outlook et sur une adresse d'entreprise.</p>
+</div>
+
+<h2 class="pagebreak">3. Prérequis commun — déployer sur Render</h2>
+
+<p>Le webhook Brevo et le test de 24 heures demandent tous les deux une adresse publique. Render la fournit gratuitement.</p>
+
+<h3>3.1 Mettre le code sur GitHub</h3>
+
+<p>Le dépôt local n'a pas encore de dépôt distant. En créer un (privé ou public, les deux sont gratuits), puis :</p>
+
+<pre>git remote add origin https://github.com/&lt;compte&gt;/&lt;depot&gt;.git
+git push -u origin main</pre>
+
+<h3>3.2 Créer le service</h3>
+
+<ol>
+  <li>Sur Render : <i>New → Web Service</i>, connecter GitHub, choisir le dépôt.</li>
+  <li>Runtime <b>Node</b>. Region la plus proche (Frankfurt pour l'Europe).</li>
+  <li>Build command : <code>npm ci --include=dev &amp;&amp; npm run build</code></li>
+  <li>Start command : <code>npx tsx server.ts</code></li>
+  <li>Health check path : <code>/healthz</code></li>
+  <li>Instance type : <b>Free</b>.</li>
+</ol>
+
+<div class="warn">
+  <p><b>Pourquoi <code>tsx</code> et pas <code>node server.ts</code>.</b> Le serveur est un fichier TypeScript. Selon la version de Node, l'exécution directe marche ou échoue. <code>tsx</code> est déjà une dépendance du projet : il supprime ce doute. Et <code>--include=dev</code> est nécessaire : sans lui, une variable <code>NODE_ENV=production</code> ferait sauter Vite et le build échouerait.</p>
+</div>
+
+<h3>3.3 Variables d'environnement à saisir dans Render</h3>
+
+<table>
+  <tr><th style="width:34%">Variable</th><th>Rôle</th></tr>
+  <tr><td><code>NODE_ENV</code></td><td><code>production</code></td></tr>
+  <tr><td><code>APP_URL</code></td><td><code>https://&lt;service&gt;.onrender.com</code></td></tr>
+  <tr><td><code>DATABASE_URL</code></td><td>Chaîne Neon (connexion groupée, avec <code>?sslmode=require</code>).</td></tr>
+  <tr><td><code>UPSTASH_REDIS_REST_URL</code><br><code>UPSTASH_REDIS_REST_TOKEN</code></td><td>Verrous et limitation de débit persistants.</td></tr>
+  <tr><td><code>SESSION_SECRET</code></td><td>32 octets aléatoires minimum.</td></tr>
+  <tr><td><code>ENVELOPE_MASTER_KEY</code></td><td>Chiffrement des secrets par utilisateur.</td></tr>
+  <tr><td><code>BREVO_API_KEY</code>, <code>EMAIL_FROM</code></td><td>Envoi des e-mails.</td></tr>
+  <tr><td><code>BREVO_WEBHOOK_TOKEN</code></td><td>Jeton du webhook (48 caractères hexadécimaux). Doit être identique à celui de Brevo.</td></tr>
+  <tr><td><code>TELEGRAM_BOT_TOKEN</code></td><td>Alertes Telegram.</td></tr>
+  <tr><td><code>GEMINI_API_KEY</code>, <code>GEMINI_MODEL</code></td><td>Analyse et résumés.</td></tr>
+  <tr><td><code>SCAN_TRIGGER_SECRET</code></td><td>Secret des scans planifiés, 16 caractères minimum.</td></tr>
+  <tr><td><code>INGEST_SECRET</code></td><td><code>x-ingest-secret</code> pour l'import d'opportunités.</td></tr>
+</table>
+
+<div class="warn">
+  <p><b>À faire avant la mise en ligne.</b> Les clés Telegram, Brevo (API et SMTP), Neon et Upstash ont circulé en clair pendant la mise au point. Les régénérer, puis saisir les nouvelles valeurs uniquement dans Render et dans <code>.env</code>. Ne jamais commiter <code>.env</code>.</p>
+</div>
+
+<p>Une fois le service en ligne : <code>GET https://&lt;service&gt;.onrender.com/healthz</code> doit répondre 200, et <code>GET /readyz</code> doit répondre 200 seulement si Neon et Upstash répondent réellement.</p>
+
+<h2>4. Blocage B — le webhook Brevo</h2>
+
+<p>Brevo envoie les événements de livraison par un appel HTTP sortant. Une machine locale n'est pas joignable depuis Internet. La route existe, elle est protégée, mais personne ne peut l'appeler. Sur Render, elle devient joignable.</p>
+
+<h3>4.1 Procédure</h3>
+
+<ol>
+  <li>Vérifier d'abord que la route refuse un mauvais jeton :
+<pre>curl -i -X POST "https://&lt;service&gt;.onrender.com/api/v1/webhooks/brevo?token=faux" \
+  -H "content-type: application/json" -d '{"event":"hard_bounce","email":"x@y.z"}'
+# attendu : 401</pre>
+  </li>
+  <li>Dans Brevo : <i>compte → Integrations → Webhooks → Add webhook → Outbound webhook</i>, puis type <b>Transactional email</b>. (Raccourci : <code>app-smtp.brevo.com/webhook</code>.)</li>
+  <li>URL à saisir, jeton inclus :
+<pre>https://&lt;service&gt;.onrender.com/api/v1/webhooks/brevo?token=&lt;BREVO_WEBHOOK_TOKEN&gt;</pre>
+  Variante plus propre : même URL sans <code>?token=</code>, et un en-tête personnalisé <code>x-brevo-webhook-token: &lt;jeton&gt;</code>. Le serveur accepte les deux. Les en-têtes personnalisés se règlent par l'interface ou par l'API <code>POST /v3/webhooks</code>.</li>
+  <li>Événements à cocher, exactement ceux que le serveur traite : <b>hard_bounce</b>, <b>spam</b>, <b>blocked</b>, <b>invalid_email</b>, <b>unsubscribed</b>. Les autres sont ignorés sans erreur.</li>
+  <li>Enregistrer, puis déclencher un rebond réel : envoyer une alerte vers une adresse inexistante du type <code>rebond-test@votre-domaine</code>.</li>
+  <li>Contrôler la réponse. Le serveur répond <code>{"ok":true,"blocked":N,"ignored":M}</code>. L'événement <code>EMAIL_DELIVERY_BLOCKED</code> doit apparaître dans l'audit du compte concerné.</li>
+</ol>
+
+<div class="box">
+  <p><b>Comportement attendu pendant le test.</b> Le service gratuit Render s'endort après 15 minutes sans trafic. Un appel Brevo le réveille. Le premier appel peut donc prendre environ une minute. Brevo réessaie en cas d'échec, mais un délai d'une minute n'est pas idéal pour un événement de rebond. Deux réponses possibles : accepter ce délai, ou garder le service éveillé (voir section 6 pour l'impact sur les 750 heures gratuites).</p>
+</div>
+
+<div class="goal">
+  <p><b>Critère de sortie B.</b> Un rebond réel, déclenché depuis Brevo, marque l'adresse comme bloquée en base, écrit une ligne d'audit, et les alertes suivantes vers cette adresse ne partent plus.</p>
+</div>
+
+<h2>5. Blocage C — le test de 24 heures</h2>
+
+<p>Objectif : prouver qu'une journée pleine ne dépasse aucun quota, et que la file sortante tient la charge. En local, ce test ne vaut rien : la machine s'endort ou redémarre.</p>
+
+<h3>5.1 Préparation</h3>
+<ul>
+  <li>Service Render en ligne, avec les variables de production.</li>
+  <li>Compte de test avec e-mail vérifié et Telegram relié.</li>
+  <li>Accès au tableau de bord Brevo (compteur quotidien) et aux logs Render.</li>
+  <li>Un moniteur externe sur <code>/healthz</code>, par exemple UptimeRobot (gratuit, 50 moniteurs, contrôle toutes les 5 minutes).</li>
+</ul>
+
+<h3>5.2 Charge à appliquer</h3>
+<ul>
+  <li>Un scan planifié par heure via l'endpoint interne (section 6).</li>
+  <li>Trois alertes de sécurité par heure, pour solliciter Brevo et Telegram.</li>
+  <li>Un import d'opportunités toutes les deux heures, pour solliciter Binance et Gemini.</li>
+</ul>
+
+<h3>5.3 Indicateurs à relever</h3>
+<table>
+  <tr><th style="width:36%">Indicateur</th><th style="width:18%">Seuil</th><th>Où le lire</th></tr>
+  <tr><td>Réponses 429 reçues des fournisseurs</td><td>0 non absorbée</td><td>Logs Render, filtre <code>429</code></td></tr>
+  <tr><td>Messages en vol par fournisseur</td><td>≤ 1</td><td>Logs de la file, champ <code>inFlight</code></td></tr>
+  <tr><td>E-mails envoyés sur la journée</td><td>≤ 300</td><td>Tableau de bord Brevo</td></tr>
+  <tr><td>Erreurs 5xx de l'application</td><td>0</td><td>Logs Render</td></tr>
+  <tr><td>Latence d'attente en file</td><td>&lt; 2 s</td><td>Logs de la file</td></tr>
+  <tr><td>Disponibilité <code>/healthz</code></td><td>100 %</td><td>Moniteur externe</td></tr>
+</table>
+
+<h3>5.4 Budget Render à surveiller</h3>
+
+<p>Render offre 750 heures d'instance par mois. Un service éveillé 24 h/24 en consomme environ 744. La marge est donc très faible. Un contrôle toutes les 5 minutes garde le service éveillé en permanence. Pour le test de 24 heures, c'est acceptable. Ensuite, il faut choisir : accepter le réveil d'une minute, ou passer à une offre payante (7 $/mois).</p>
+
+<div class="warn">
+  <p><b>Ne pas dépasser 750 heures.</b> Si le quota tombe à zéro, Render suspend tous les services gratuits du compte jusqu'au mois suivant.</p>
+</div>
+
+<div class="goal">
+  <p><b>Critère de sortie C.</b> 24 heures continues, zéro erreur 5xx, zéro 429 non absorbée, compteur Brevo sous 300, file jamais au-delà d'un message en vol par fournisseur.</p>
+</div>
+
+<h2 class="pagebreak">6. Cloudflare — planification stable, indépendante de votre machine</h2>
+
+<p>Votre question est juste. Un planificateur qui tourne sur votre PC s'arrête dès que la machine redémarre, se met en veille ou perd le réseau. Il ne faut pas planifier depuis la machine. Il faut planifier depuis le réseau.</p>
+
+<h3>6.1 La bonne réponse : Cloudflare Workers Cron Trigger</h3>
+
+<p>Un Worker Cloudflare exécute une fonction selon un calendrier. Il tourne sur le réseau Cloudflare, pas chez vous. Il continue après un redémarrage, une coupure Internet ou un voyage. Il se déploie en une commande.</p>
+
+<table>
+  <tr><th style="width:30%">Caractéristique</th><th>Offre gratuite Cloudflare Workers</th></tr>
+  <tr><td>Déclencheurs cron</td><td>5 par compte (partagés entre tous les Workers)</td></tr>
+  <tr><td>Intervalle le plus court</td><td>1 minute, en UTC</td></tr>
+  <tr><td>Requêtes</td><td>100 000 par jour</td></tr>
+  <tr><td>Temps CPU par exécution</td><td>10 ms — suffisant : l'attente d'un <code>fetch</code> ne compte pas dans le CPU</td></tr>
+  <tr><td>Durée maximale d'une exécution</td><td>15 minutes</td></tr>
+  <tr><td>Coût</td><td>0 €</td></tr>
+</table>
+
+<h3>6.2 Déploiement, en cinq commandes</h3>
+
+<pre>mkdir cloudflare-cron &amp;&amp; cd cloudflare-cron
+npm init -y &amp;&amp; npm i -D wrangler
+npx wrangler login
+npx wrangler secret put SCAN_TRIGGER_SECRET   # coller le même secret que Render</pre>
+
+<p>Créer deux fichiers :</p>
+
+<pre>// wrangler.jsonc
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "usdt-growth-cron",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "triggers": { "crons": ["0 * * * *"] }
+}</pre>
+
+<pre>// src/index.ts
+export default {
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(
+      fetch(`${env.APP_URL}/api/v1/internal/run-scheduled-scans`, {
+        method: 'POST',
+        headers: { 'x-scan-secret': env.SCAN_TRIGGER_SECRET },
+      })
+    );
+  },
+};</pre>
+
+<p>Ajouter l'adresse du service Render comme variable :</p>
+
+<pre>npx wrangler secret put APP_URL     # https://&lt;service&gt;.onrender.com, sans barre finale
+npx wrangler deploy</pre>
+
+<p>Le calendrier <code>0 * * * *</code> déclenche un scan toutes les heures. Pour tester sans attendre, on peut appeler la route à la main avec le même en-tête <code>x-scan-secret</code>.</p>
+
+<div class="box">
+  <p><b>Résultat.</b> Le calendrier vit chez Cloudflare. Votre machine peut être éteinte, le scan part quand même. Aucun fichier local n'est nécessaire après le déploiement.</p>
+</div>
+
+<h3>6.3 Autres planificateurs gratuits, comparés</h3>
+
+<table>
+  <tr><th style="width:22%">Service</th><th style="width:22%">Offre gratuite</th><th style="width:18%">Intervalle</th><th>Limite à connaître</th></tr>
+  <tr><td><b>Cloudflare Workers cron</b></td><td>5 déclencheurs, 100 000 requêtes/jour</td><td>1 minute</td><td>Doit appeler une URL (pas d'accès direct à la base). 10 ms de CPU.</td></tr>
+  <tr><td><b>Upstash QStash</b></td><td>1 000 messages/jour, 10 calendriers actifs</td><td>1 minute</td><td>Réessaie seul, file de messages morts. Très bon pour la fiabilité.</td></tr>
+  <tr><td><b>cron-job.org</b></td><td>Illimité en pratique, usage raisonnable</td><td>1 minute</td><td>Pas de nouvel essai en cas d'échec. Délai maximal 30 s. Projet communautaire, sans garantie.</td></tr>
+  <tr><td><b>GitHub Actions (planifié)</b></td><td>Gratuit sur dépôt public</td><td>5 minutes</td><td>Retard fréquent de 5 à 30 minutes. Désactivé après 60 jours sans activité du dépôt. <b>À éviter</b> pour un scan horaire strict.</td></tr>
+  <tr><td>Render Cron Job</td><td>Pas d'offre gratuite</td><td>1 minute</td><td>1 $/mois minimum. Inutile ici.</td></tr>
+</table>
+
+<p><b>Choix retenu :</b> Cloudflare Workers cron. C'est gratuit, stable, sans machine, et cela prépare la phase 8. QStash est le repli si vous voulez des réessais automatiques sans écrire de code.</p>
+
+<h3>6.4 Et le webhook Brevo, alors ?</h3>
+
+<p>Un Worker ne remplace pas le webhook : c'est Brevo qui décide quand appeler. Le Worker sert au calendrier. Pour le webhook, l'adresse publique Render suffit ; Brevo réessaie en cas d'échec. Si le réveil d'une minute vous gêne, on peut ajouter un Worker qui reçoit l'appel de Brevo et le transmet, mais cela ajoute une pièce sans supprimer le besoin d'une URL publique. À garder pour plus tard.</p>
+
+<h2>7. Ordre d'exécution, coûts, checklist</h2>
+
+<table>
+  <tr><th style="width:8%">#</th><th style="width:38%">Action</th><th style="width:20%">Débloque</th><th>Durée</th></tr>
+  <tr><td>1</td><td>Pousser le dépôt sur GitHub, créer le service Render, saisir les variables</td><td>Webhook, test 24 h</td><td>30 min</td></tr>
+  <tr><td>2</td><td>Régénérer les secrets exposés, mettre à jour Render et <code>.env</code></td><td>Sécurité</td><td>20 min</td></tr>
+  <tr><td>3</td><td>Acheter le domaine, l'authentifier dans Brevo, poser les trois enregistrements</td><td>Blocage A</td><td>30 min + propagation</td></tr>
+  <tr><td>4</td><td>Changer <code>EMAIL_FROM</code>, relancer <code>mail:preflight</code> jusqu'à 6/6</td><td>Blocage A</td><td>10 min</td></tr>
+  <tr><td>5</td><td>Créer le webhook Brevo, provoquer un rebond, vérifier l'audit</td><td>Blocage B</td><td>20 min</td></tr>
+  <tr><td>6</td><td>Déployer le Worker Cloudflare, vérifier un scan horaire</td><td>Scans planifiés</td><td>20 min</td></tr>
+  <tr><td>7</td><td>Lancer le test de 24 h, relever les six indicateurs</td><td>Blocage C</td><td>24 h</td></tr>
+</table>
+
+<h3>Coût total de la phase 5</h3>
+<table>
+  <tr><th style="width:34%">Poste</th><th style="width:18%">Coût</th><th>Remarque</th></tr>
+  <tr><td>Domaine .com (Cloudflare Registrar)</td><td>11,17 $/an</td><td>Seul coût réel. Renouvellement au même prix.</td></tr>
+  <tr><td>Neon, Upstash, Brevo, Render, Cloudflare Workers</td><td>0 €</td><td>Offres gratuites suffisantes pour un usage personnel.</td></tr>
+  <tr><td><b>Total</b></td><td><b>≈ 11 $/an</b></td><td>Environ 10,50 €.</td></tr>
+</table>
+
+<h3>Checklist finale</h3>
+<ul>
+  <li>☐ <code>mail:preflight</code> affiche 6/6</li>
+  <li>☐ Une alerte arrive en boîte de réception chez Gmail, Outlook et une adresse d'entreprise</li>
+  <li>☐ <code>/healthz</code> et <code>/readyz</code> répondent 200 sur l'URL publique</li>
+  <li>☐ Le webhook refuse un faux jeton (401) et accepte le vrai (200)</li>
+  <li>☐ Un rebond réel écrit une ligne <code>EMAIL_DELIVERY_BLOCKED</code></li>
+  <li>☐ Le Worker Cloudflare déclenche un scan à l'heure prévue</li>
+  <li>☐ 24 heures sans erreur 5xx, sans 429 non absorbée, sous 300 e-mails</li>
+  <li>☐ Secrets exposés régénérés, aucune valeur secrète dans le dépôt</li>
+  <li>☐ <code>/healthz</code> surveillé par un moniteur externe gratuit</li>
+</ul>
+
+<h2>8. Annexe — commandes et sources</h2>
+
+<h3>Commandes utiles</h3>
+<pre># Contrôle du domaine d'envoi
+npm run mail:preflight
+
+# Contrôles complets de la phase 5 (serveur local démarré)
+npm run test:phase5
+
+# Vérifier un enregistrement DNS sans dig
+node -e "require('dns').resolveTxt('_dmarc.votre-domaine',(e,r)=>console.log(e||r))"
+
+# Déclencher un scan à la main, comme le fera le Worker
+curl -i -X POST "https://&lt;service&gt;.onrender.com/api/v1/internal/run-scheduled-scans" \
+  -H "x-scan-secret: $SCAN_TRIGGER_SECRET"</pre>
+
+<h3>Sources consultées le 12 décembre 2026</h3>
+<ul class="small">
+  <li>Brevo — limites de l'offre gratuite (300 envois/jour) : help.brevo.com/hc/en-us/articles/208580669</li>
+  <li>Brevo — authentification d'un domaine (code Brevo, DKIM, DMARC) : help.brevo.com/hc/en-us/articles/12163873383186</li>
+  <li>Brevo — webhooks sortants : help.brevo.com/hc/en-us/articles/27824932835474</li>
+  <li>Cloudflare Workers — limites (5 crons, 100 000 requêtes/jour, 10 ms CPU) : developers.cloudflare.com/workers/platform/limits</li>
+  <li>Cloudflare Workers — Cron Triggers : developers.cloudflare.com/workers/configuration/cron-triggers</li>
+  <li>Cloudflare Registrar — prix au coût, .com 11,17 $/an : pricing.registrar.cloudflare.com</li>
+  <li>Render — offre gratuite, mise en veille après 15 min, 750 heures/mois : render.com/docs/free</li>
+  <li>Upstash QStash — offre gratuite, 1 000 messages/jour, 10 calendriers : upstash.com/pricing/qstash</li>
+  <li>cron-job.org — gratuit, intervalle d'une minute : cron-job.org/en/faq</li>
+  <li>UptimeRobot — offre gratuite, 50 moniteurs, 5 minutes : uptimerobot.com/free-uptime-monitoring</li>
+</ul>
+
+<p class="small">Document interne. Les prix et limites changent : revérifier les pages citées avant tout achat.</p>
+
+</body>
+</html>

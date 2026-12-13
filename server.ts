@@ -68,6 +68,15 @@ import {
 import { PASSWORD_POLICY_TEXT, validatePassword } from './server/authPolicy.ts';
 import { logError } from './server/logSafety.ts';
 import {
+  getMetricsSnapshot,
+  logEvent,
+  recordRequestFailure,
+  recordScanFailure,
+  pseudonymizeUserId,
+  requestTelemetry,
+  setOpsAlertSender,
+} from './server/telemetry.ts';
+import {
   getMailProviderName,
   isMailProviderConfigured,
   sendEmailChangeCodeEmail,
@@ -279,6 +288,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 app.use(express.json({ limit: JSON_BODY_LIMIT }));
+
+// Phase 6 : identifiant de requête, latence, journal JSON et métriques.
+app.use(requestTelemetry);
 
 // Rate limiting des routes d'authentification.
 // Compteur distribué via Upstash ; repli mémoire si non configuré ou en erreur.
@@ -502,6 +514,27 @@ app.get('/readyz', async (_req: Request, res: Response) => {
     rateLimit: redisConfigured() ? (redisOk ? 'upstash' : 'degraded') : 'memory',
     rateLimitError: redisOk ? undefined : getLastRedisError() ?? undefined,
   });
+});
+
+/**
+ * Métriques d'exploitation (phase 6). Hors session : réservées au jeton
+ * `METRICS_TOKEN` (en-tête `x-metrics-token`), pour un tableau de bord ou une
+ * sonde externe. Jamais de données personnelles : identifiants pseudonymisés.
+ */
+app.get('/metrics', (req: Request, res: Response) => {
+  const expected = process.env.METRICS_TOKEN?.trim();
+  if (!expected || expected.length < 16) {
+    res.status(503).json({ error: 'METRICS_TOKEN absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-metrics-token'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    res.status(401).json({ error: 'Jeton de métriques invalide.' });
+    return;
+  }
+  res.json(getMetricsSnapshot());
 });
 
 app.post('/api/v1/auth/register', rateLimitAuth, async (req: Request, res: Response) => {
@@ -1402,9 +1435,8 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.auditEvents = store.auditEvents.filter((x) => x.userId !== uid);
   saveStore();
   clearSessionCookie(req, res);
-  // Trace technique sans donnée personnelle : l'identifiant seul ne permet pas
-  // de réidentifier la personne une fois la ligne effacée.
-  console.log('[account] suppression demandée par un utilisateur authentifié', uid);
+  // Trace technique sans donnée personnelle : identifiant pseudonymisé.
+  logEvent('info', 'account_deleted', { user: pseudonymizeUserId(uid) });
   res.json({ ok: true, deleted: true });
 });
 
@@ -2824,6 +2856,27 @@ app.post('/api/v1/internal/ingest-opportunities', (req: Request, res: Response) 
   });
 });
 
+/**
+ * Injection de panne (phase 6, runbook). Réservée au secret de scan : elle sert
+ * à répéter l'exercice « une panne simulée se diagnostique en moins de
+ * 10 minutes depuis les journaux ». Elle renvoie toujours 500.
+ */
+app.post('/api/v1/internal/diagnostics/fault', (req: Request, res: Response, next: NextFunction) => {
+  const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'SCAN_TRIGGER_SECRET absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-scan-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret de déclenchement invalide.' });
+    return;
+  }
+  next(new Error('Panne simulée demandée par le runbook (phase 6).'));
+});
+
 app.post('/api/v1/internal/run-scheduled-scans', async (req: Request, res: Response) => {
   const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
   if (!secret || secret.length < 16) {
@@ -2890,6 +2943,11 @@ app.post('/api/v1/internal/run-scheduled-scans', async (req: Request, res: Respo
       skipped: results.filter((r) => r.status === 'SKIPPED').length,
       results,
     });
+  } catch (error) {
+    // Un scan planifié qui casse ne doit pas laisser la requête pendue :
+    // compteur + ligne JSON, puis 500 explicite.
+    recordScanFailure('scheduled', error);
+    res.status(500).json({ error: 'Le scan planifié a échoué.', requestId: (req as Request & { requestId?: string }).requestId });
   } finally {
     await releaseLock('scheduled-scan');
   }
@@ -3154,6 +3212,23 @@ app.get('/sitemap.xml', (req: Request, res: Response) => {
 });
 
 // ==========================================
+// ERREURS NON RATTRAPÉES
+// ==========================================
+/**
+ * Filet de sécurité (phase 6) : toute erreur passée à `next(err)` sort en 500
+ * JSON avec son `requestId`, et laisse une ligne `request_failed` dans les
+ * journaux. Sans cela, Express 4 laisse la requête pendue.
+ */
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  const requestId = recordRequestFailure(req, err);
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  res.status(500).json({ error: 'Erreur interne du serveur.', requestId });
+});
+
+// ==========================================
 // VITE DEV / PRODUCTION STATIC SERVING
 // ==========================================
 async function startServer(): Promise<void> {
@@ -3161,10 +3236,32 @@ async function startServer(): Promise<void> {
   try {
     assertProductionSecrets();
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    logEvent('error', 'startup_refused', { error: error instanceof Error ? error.message : String(error) });
     process.exit(1);
   }
   warnIfEphemeralSecrets();
+
+  // Phase 6 : alerte d'exploitation sur 5xx, par Telegram, si un destinataire
+  // est configuré. Sans destinataire, l'alerte reste dans les journaux.
+  const opsChatId = process.env.OPS_TELEGRAM_CHAT_ID?.trim();
+  setOpsAlertSender(
+    opsChatId && telegramConfigured()
+      ? async (text: string) => {
+          const result = await sendTelegramMessage(opsChatId, text);
+          return { ok: result.ok, error: result.error };
+        }
+      : null
+  );
+
+  // Une promesse rejetée ne doit plus disparaître dans le silence.
+  process.on('unhandledRejection', (reason: unknown) => {
+    logEvent('error', 'unhandled_rejection', { error: reason });
+  });
+  process.on('uncaughtException', (error: Error) => {
+    logEvent('error', 'uncaught_exception', { error });
+    // Redémarrage par la plateforme : mieux vaut un processus neuf qu'un état douteux.
+    setTimeout(() => process.exit(1), 500).unref();
+  });
 
   const httpServer = http.createServer(app);
 
@@ -3196,7 +3293,7 @@ async function startServer(): Promise<void> {
   }
 
   const shutdown = (signal: string) => {
-    console.log(`[server] ${signal} reçu : arrêt en cours.`);
+    logEvent('info', 'server_stopping', { signal });
     httpServer.close(() => {
       void closeStore().finally(() => process.exit(0));
     });
@@ -3207,11 +3304,16 @@ async function startServer(): Promise<void> {
   process.on('SIGINT', () => shutdown('SIGINT'));
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`USDT Growth Agent server running on http://0.0.0.0:${PORT}`);
+    logEvent('info', 'server_started', {
+      port: PORT,
+      baseUrl: `http://0.0.0.0:${PORT}`,
+      node: process.version,
+      production: IS_PROD,
+    });
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  logEvent('error', 'server_start_failed', { error: err });
   process.exit(1);
 });

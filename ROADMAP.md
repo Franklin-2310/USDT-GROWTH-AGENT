@@ -238,14 +238,20 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 
 ## Phase 6 — Observabilité et exploitation
 
-- [ ] Logs structurés JSON (niveau, `requestId`, route, statut, latence, `userId` pseudonymisé)
-- [ ] Endpoint `GET /healthz` (process) et `GET /readyz` (Neon + Upstash)
-- [ ] Métriques minimales : latence p95, taux d'erreur, cold starts, échecs de scan
-- [ ] Suivi d'erreurs (Sentry free ou logs Render + alertes) et alerte sur 5xx
-- [ ] Moniteur uptime externe (Cloudflare/cron) sur `/healthz` — attention : un ping toutes les 14 min consomme ~720 h/mois sur les 750 h Render, à arbitrer avec l'acceptation du cold start (~1 min)
-- [ ] Runbook : incident DB, expiration de quota Render/Neon/Upstash, rotation de clé, restauration
+État : **code terminé et vérifié** (`npm run test:phase6`, 39 contrôles verts).
+Le branchement du moniteur externe reste à faire au déploiement (phase 8).
+
+- [x] Logs structurés JSON (niveau, `requestId`, route, statut, latence, `userId` pseudonymisé) — `server/telemetry.ts`, une ligne par requête, `X-Request-Id` renvoyé au client, tout masqué par `redactForLog`
+- [x] Endpoint `GET /healthz` (process) et `GET /readyz` (Neon + Upstash) — déjà livrés en phase 2, conservés
+- [x] Métriques minimales : latence p95, taux d'erreur, cold starts, échecs de scan — `GET /metrics` (jeton `METRICS_TOKEN`), p50/p95/p99, 2xx/3xx/4xx/5xx, routes, échecs de scan, file sortante
+- [x] Suivi d'erreurs (Sentry free ou logs Render + alertes) et alerte sur 5xx — ligne `ops_alert` + Telegram si `OPS_TELEGRAM_CHAT_ID`, plafonnée à une alerte / 5 min ; erreurs de route en `500` JSON avec `requestId`
+- [ ] Moniteur uptime externe (Cloudflare/cron) sur `/healthz` — procédure prête ([`docs/RUNBOOK.md`](./docs/RUNBOOK.md)) ; attention : un ping toutes les 14 min consomme ~720 h/mois sur les 750 h Render, à arbitrer avec l'acceptation du cold start (~1 min)
+- [x] Runbook : incident DB, expiration de quota Render/Neon/Upstash, rotation de clé, restauration — [`docs/RUNBOOK.md`](./docs/RUNBOOK.md)
+- [x] Injection de panne pour l'exercice : `POST /api/v1/internal/diagnostics/fault` (secret `x-scan-secret`)
 
 **Porte de sortie** : une panne simulée est diagnostiquée depuis les logs en < 10 min.
+Exercice reproductible : la route de panne renvoie `500`, le journal porte le même
+`requestId`, `/metrics` incrémente `5xx` et `opsAlerts`.
 
 ---
 

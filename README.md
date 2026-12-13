@@ -218,6 +218,42 @@ Sans clé, la route répond `200` avec une synthèse locale déterministe (`mode
   disponibilité).
 - `GET /api/v1/security/readiness` (authentifié) — secrets persistants, fournisseur
   d'e-mail, drivers de stockage et de rate limiting.
+- `GET /metrics` — métriques JSON (en-tête `x-metrics-token: $METRICS_TOKEN`, `503`
+  si le jeton n'est pas configuré).
+
+## Observabilité (phase 6)
+
+**Journaux.** Une ligne JSON par requête sur la sortie standard :
+
+```json
+{"ts":"2026-12-12T20:00:00.000Z","level":"info","event":"http_request","requestId":"a1d0fd95-...","method":"GET","route":"/api/v1/reports","status":200,"durationMs":14,"user":"3f9a1c02b7de"}
+```
+
+`requestId` est repris dans l'en-tête `X-Request-Id` (ou fourni par l'appelant),
+`user` est un pseudonyme de 12 caractères, et tout passe par `redactForLog` :
+ni e-mail, ni jeton, ni clé API en clair.
+
+**Métriques** (`GET /metrics`) : total de requêtes, répartition 2xx/3xx/4xx/5xx,
+taux d'erreur, latence p50/p95/p99, requêtes lentes, 25 routes les plus
+sollicitées, échecs de scan, compteurs d'alertes, et état de la file sortante par
+fournisseur.
+
+**Alertes.** Une erreur 5xx écrit une ligne `ops_alert`. Si
+`OPS_TELEGRAM_CHAT_ID` est configuré, un message Telegram part, au plus un toutes
+les 5 minutes. Sans destinataire, l'alerte reste dans les journaux et le compteur
+`opsAlerts.suppressed` l'indique.
+
+**Filet de sécurité.** Toute erreur passée à `next(err)` sort en `500` JSON avec
+son `requestId`. Les promesses rejetées et les exceptions non rattrapées sont
+journalisées.
+
+**Panne simulée.** `POST /api/v1/internal/diagnostics/fault` (en-tête
+`x-scan-secret`) renvoie toujours `500` : elle sert à répéter l'exercice du
+runbook. Les procédures d'incident sont dans [`docs/RUNBOOK.md`](./docs/RUNBOOK.md).
+
+```bash
+npm run test:phase6   # 39 contrôles, démarre son propre serveur
+```
 
 ## Déploiement
 
