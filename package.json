@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
@@ -22,7 +22,8 @@
     "test:phase5": "tsx --env-file=.env tests/phase5_check.ts",
     "test:phase6": "tsx --env-file=.env tests/phase6_check.ts",
     "test:i18n": "tsx tests/phase7_i18n_check.ts",
-    "test:load": "node tests/phase7_load_check.mjs"
+    "test:load": "node tests/phase7_load_check.mjs",
+    "test:cron": "node deploy/cloudflare-cron/smoke.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

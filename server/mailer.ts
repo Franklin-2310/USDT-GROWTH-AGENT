@@ -17,6 +17,18 @@ export function isMailProviderConfigured(): boolean {
   return getMailProviderName() !== 'PREVIEW_OUTBOX';
 }
 
+/**
+ * URL publique utilisée dans les liens des e-mails.
+ *
+ * `APP_URL` est le nom documenté (voir .env.example, README, vite.config).
+ * `APP_BASE_URL` reste accepté pour les anciennes configurations. Sans l'un des
+ * deux, le lien tombe sur `https://localhost`, visiblement faux à l'usage.
+ */
+export function publicAppUrl(): string {
+  const raw = process.env.APP_URL?.trim() || process.env.APP_BASE_URL?.trim() || '';
+  return raw ? raw.replace(/\/+$/, '') : 'https://localhost';
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replaceAll('&', '&amp;')
@@ -325,7 +337,7 @@ export async function sendEmailChangeCodeEmail(params: {
 
   const c = copy[params.language] || copy.fr;
   const dir = params.language === 'ar' ? 'rtl' : 'ltr';
-  const appUrl = process.env.APP_BASE_URL?.trim() || 'https://localhost';
+  const appUrl = publicAppUrl();
   const html = buildEmailHtml({
     title: c.title,
     displayName: params.displayName,
@@ -404,7 +416,7 @@ export async function sendSecurityAlertEmail(params: {
 
   const c = copy[params.language] || copy.fr;
   const dir = params.language === 'ar' ? 'rtl' : 'ltr';
-  const appUrl = process.env.APP_BASE_URL?.trim() || 'https://localhost';
+  const appUrl = publicAppUrl();
   const safeDetail = escapeHtml(params.detail);
   const safeWhen = escapeHtml(params.occurredAtUtc);
   const html = `<!doctype html>

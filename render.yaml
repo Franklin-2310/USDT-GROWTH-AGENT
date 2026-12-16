@@ -1,0 +1,77 @@
+# Blueprint Render — service web gratuit.
+#
+# Création : Render → New → Blueprint, choisir ce dépôt. Render lit ce fichier,
+# demande les variables marquées `sync: false`, puis construit le service.
+#
+# Ce qui n'est PAS ici : les scans planifiés. Un Cron Job Render est payant.
+# Ils passent par un Worker Cloudflare (voir deploy/cloudflare-cron/).
+services:
+  - type: web
+    name: usdt-growth-agent
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: main
+    # --include=dev : tsx et vite sont des dépendances de développement, mais
+    # le démarrage et le build en ont besoin.
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Node 22 : nécessaire pour `tsx` et pour `node --experimental-strip-types`.
+      - key: NODE_VERSION
+        value: 22.18.0
+
+      # URL publique du service, sans barre finale. À remplir après le premier
+      # déploiement (Render affiche l'adresse du type
+      # https://usdt-growth-agent.onrender.com). Sert aux liens des e-mails.
+      - key: APP_URL
+        sync: false
+
+      # Secrets obligatoires en production : sans eux le serveur refuse de
+      # démarrer (code 1) et la raison apparaît dans les journaux.
+      - key: SESSION_SECRET
+        sync: false
+      - key: ENVELOPE_MASTER_KEY
+        sync: false
+
+      # Neon Free : chaîne POOLÉE, avec sslmode=verify-full.
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_POOL_MAX
+        value: 5
+
+      # Upstash Free : compteurs de débit partagés et verrous.
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+
+      # Brevo Free : envoi d'e-mails par API HTTPS.
+      - key: BREVO_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: BREVO_WEBHOOK_TOKEN
+        sync: false
+
+      # Déclenchement externe des scans et import d'opportunités.
+      - key: SCAN_TRIGGER_SECRET
+        sync: false
+      - key: INGEST_SECRET
+        sync: false
+
+      # Observabilité : jeton de /metrics et destinataire des alertes 5xx.
+      - key: METRICS_TOKEN
+        sync: false
+      - key: OPS_TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+      # Facultatif : assistant IA. Sans clé, le mode déterministe s'applique.
+      - key: GEMINI_API_KEY
+        sync: false

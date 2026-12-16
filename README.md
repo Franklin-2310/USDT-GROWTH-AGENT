@@ -260,8 +260,14 @@ npm run test:phase6   # 39 contrôles, démarre son propre serveur
 
 ## Déploiement
 
-Cible : Render (API) + Cloudflare (SPA et planification) + Neon + Upstash + Brevo.
-Voir phases 8 et 9 de [`ROADMAP.md`](./ROADMAP.md).
+Render (Express + SPA) + Neon + Upstash + Brevo, avec un Worker Cloudflare pour
+les scans planifiés. Tout tient dans les offres gratuites.
+
+- [`render.yaml`](./render.yaml) : blueprint Render, variables listées.
+- [`deploy/cloudflare-cron/`](./deploy/cloudflare-cron/) : Worker du cron horaire et son contrôle (`npm run test:cron`).
+- [`docs/DEPLOIEMENT.md`](./docs/DEPLOIEMENT.md) : procédure pas à pas, de la génération des secrets au domaine.
+
+`APP_URL` est l'URL publique (liens des e-mails, balise canonical).
 
 ## Intégration continue (phase 4.6)
 

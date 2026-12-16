@@ -277,15 +277,22 @@ QA E2E verte sur staging (après déploiement).
 
 Ordre d'exécution :
 
-1. [ ] Neon : projet prod + branche `main`, schéma migré, `DATABASE_URL` poolée
-2. [ ] Upstash : base Redis, token REST, test de connexion depuis Render
-3. [ ] Brevo : domaine authentifié, clé API, `EMAIL_FROM`
-4. [ ] Render : `render.yaml` (ou service manuel) — `build: npm ci && npm run build`, `start: node server.ts` (ou `tsx`), `healthCheckPath: /healthz`, variables d'env complètes, `NODE_ENV=production`
-5. [ ] Cloudflare : Worker d'assets servant `dist/`, domaine + TLS, en-têtes de sécurité en périphérie, cache immutable sur `/assets/*`
-6. [ ] Cloudflare Cron Trigger : appel signé de `/api/v1/internal/run-scheduled-scans`
-7. [ ] DNS : `app.` → Worker, `api.` → Render (CNAME), ou proxy Worker `/api/*` → Render pour un domaine unique
-8. [ ] Vérifications post-déploiement : `/healthz`, inscription, vérification e-mail, MFA, scan, alerte Telegram, PWA, Lighthouse, `qa_verify.mjs` sur l'URL prod
+La préparation est faite, procédure complète dans [`docs/DEPLOIEMENT.md`](./docs/DEPLOIEMENT.md).
+Les cases restantes demandent les comptes (Neon, Render, Upstash, Brevo, Cloudflare).
+
+1. [ ] Neon : projet prod + branche `main`, schéma migré, `DATABASE_URL` poolée — *à faire avec le compte*
+2. [ ] Upstash : base Redis, token REST, test de connexion depuis Render — *à faire avec le compte*
+3. [ ] Brevo : domaine authentifié, clé API, `EMAIL_FROM` — *envoi réel déjà vérifié en phase 5 ; domaine à l'étape 10 du guide*
+4. [x] Render : `render.yaml` prêt — `npm ci --include=dev && npm run build`, `start: tsx server.ts`, `healthCheckPath: /healthz`, variables listées, `NODE_ENV=production`. Démarrage de production répété en local : `/healthz` 200, CSP et HSTS, `/readyz` 503 sans base, `/metrics` 401 sans jeton / 200 avec
+5. [~] Cloudflare : Worker d'assets — **écarté** : Render sert le SPA avec CSP et cache ; à reprendre si le trafic le justifie
+6. [x] Cloudflare Cron Trigger : Worker prêt dans `deploy/cloudflare-cron/` (cron horaire `0 * * * *`), contrôle `npm run test:cron` vert (7/7) contre un serveur local — *reste `wrangler deploy` avec le compte*
+7. [ ] DNS : `app.` → Render (CNAME) ou domaine unique — *après achat du domaine, étape 10 du guide*
+8. [ ] Vérifications post-déploiement : `/healthz`, inscription, vérification e-mail, MFA, scan, alerte Telegram, PWA, Lighthouse, `qa_verify.mjs` sur l'URL prod — *liste prête dans le guide*
 9. [ ] Bascule finale, gel des déploiements, tag `v1.0.0`
+
+Corrigé au passage : les liens d'e-mail utilisaient `APP_BASE_URL` alors que le reste
+lit `APP_URL` ; ils tombaient sur `https://localhost`. `publicAppUrl()` lit `APP_URL`
+avec `APP_BASE_URL` en alias, sans barre finale.
 
 **Porte de sortie** : parcours complet réalisé par deux comptes distincts sur l'URL publique, sans erreur console ni 5xx.
 

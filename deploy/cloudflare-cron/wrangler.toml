@@ -1,0 +1,16 @@
+# Worker Cloudflare : scans planifiés toutes les heures.
+#
+# Le serveur vérifie lui-même la fréquence choisie par chaque compte (6 h, 12 h
+# ou 24 h) : un appel horaire suffit et ne déclenche un scan que pour les
+# comptes dus. Coût : Cloudflare Workers Free, 100 000 requêtes par jour.
+
+name = "usdt-growth-agent-cron"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[triggers]
+crons = ["0 * * * *"]
+
+[observability]
+enabled = true
