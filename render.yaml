@@ -25,11 +25,11 @@ services:
       - key: NODE_VERSION
         value: 22.18.0
 
-      # URL publique du service, sans barre finale. À remplir après le premier
-      # déploiement (Render affiche l'adresse du type
-      # https://usdt-growth-agent.onrender.com). Sert aux liens des e-mails.
+      # URL publique du service, sans barre finale. Sert aux liens des e-mails.
+      # Si le service est recréé sous un autre nom, remplacer par sa nouvelle
+      # adresse dans Render → Environment, ou ici puis redéployer.
       - key: APP_URL
-        sync: false
+        value: https://usdt-growth-agent-6ug0.onrender.com
 
       # Secrets obligatoires en production : sans eux le serveur refuse de
       # démarrer (code 1) et la raison apparaît dans les journaux.
