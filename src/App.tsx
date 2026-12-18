@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   Bot,
   Compass,
+  DollarSign,
   FileBarChart2,
   FlaskConical,
   Globe,
@@ -41,6 +42,7 @@ import { PortfolioView } from './components/PortfolioView';
 import { OpportunitiesView } from './components/OpportunitiesView';
 import { CapitalSimulationView } from './components/CapitalSimulationView';
 import { BotTradingView } from './components/BotTradingView';
+import { RealTradingView } from './components/RealTradingView';
 import { MissionsView } from './components/MissionsView';
 import { MarketScannerView } from './components/MarketScannerView';
 import { TradingLabView } from './components/TradingLabView';
@@ -324,6 +326,7 @@ export default function App() {
     { id: 'market', label: t.nav.market, icon: Activity },
     { id: 'trading', label: t.nav.trading, icon: FlaskConical },
     { id: 'bots', label: t.nav.bots, icon: Bot },
+    { id: 'real', label: t.nav.real, icon: DollarSign },
     { id: 'reports', label: t.nav.reports, icon: FileBarChart2 },
     { id: 'settings', label: t.nav.settings, icon: Settings },
   ];
@@ -534,6 +537,7 @@ export default function App() {
           {activeTab === 'market' && <MarketScannerView user={user} />}
           {activeTab === 'trading' && <TradingLabView user={user} />}
           {activeTab === 'bots' && <BotTradingView user={user} />}
+          {activeTab === 'real' && <RealTradingView user={user} />}
           {activeTab === 'reports' && (
             <ReportsAssistantView
               user={user}

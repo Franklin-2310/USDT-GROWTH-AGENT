@@ -47,6 +47,18 @@ import {
   tickBotRun,
 } from './server/botEngine.ts';
 import {
+  cancelRealOrderWithClient,
+  createRealExchangeClient,
+  evaluateRealOrderGuardrails,
+  executeRealOrder,
+  getRealTradingConfig,
+  REAL_DISCLAIMER,
+  REAL_PHRASES,
+  realTradingDisabledReason,
+  sanitizeRealError,
+  validateRealOrderInput,
+} from './server/realTrading.ts';
+import {
   accruePosition,
   applyShockGuardrail,
   CAPITAL_DISCLAIMER,
@@ -131,6 +143,9 @@ import type {
   MissionTask,
   Opportunity,
   PaperOrder,
+  RealOrder,
+  RealTradingMandate,
+  RealTradingSnapshot,
   RewardRecord,
   TransferIntent,
   UserProfile,
@@ -1443,6 +1458,12 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.botBacktests = store.botBacktests.filter((x) => x.userId !== uid);
   store.botRuns = store.botRuns.filter((x) => x.userId !== uid);
   store.botTrades = store.botTrades.filter((x) => x.userId !== uid);
+  for (const conn of store.realConnections) {
+    if (conn.userId === uid) conn.encryptedCredentialsRef = '';
+  }
+  store.realConnections = store.realConnections.filter((x) => x.userId !== uid);
+  store.realMandates = store.realMandates.filter((x) => x.userId !== uid);
+  store.realOrders = store.realOrders.filter((x) => x.userId !== uid);
   store.missions = store.missions.filter((x) => x.userId !== uid);
   store.backtests = store.backtests.filter((x) => x.userId !== uid);
   store.paperOrders = store.paperOrders.filter((x) => x.userId !== uid);
@@ -2194,6 +2215,510 @@ app.delete('/api/v1/exchanges/:id', requireAuth, requireVerifiedEmail, (req: Aut
     ok: true,
     revocationGuide: `Secret purgé côté serveur. Pensez à supprimer définitivement la clé ${removed.maskedAccount} dans le portail API de ${removed.providerName}.`,
   });
+});
+
+// ==========================================
+// PHASE 12 — PASSAGE AU RÉEL (ORDRES MANUELS UNIQUEMENT)
+// ==========================================
+function stripRealSecret(conn: (typeof store.realConnections)[number]) {
+  const { encryptedCredentialsRef: _secret, ...safe } = conn;
+  return safe;
+}
+
+function pushRealAlert(
+  user: StoredUser,
+  title: string,
+  message: string,
+  severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED'
+): void {
+  store.alerts.unshift({
+    id: `alt-${crypto.randomUUID()}`,
+    userId: user.id,
+    type: 'REAL_TRADING_EVENT',
+    title,
+    message,
+    severity,
+    read: false,
+    createdAtUtc: new Date().toISOString(),
+    isDemo: user.isDemo,
+  });
+}
+
+function buildRealSnapshot(user: StoredUser): RealTradingSnapshot {
+  const config = getRealTradingConfig();
+  const disabledReason = user.isDemo
+    ? 'Compte DEMO : le trading réel est interdit. Créez un compte réel vérifié.'
+    : config.enabled
+      ? null
+      : realTradingDisabledReason(config);
+  return {
+    enabled: config.enabled && !user.isDemo,
+    disabledReason,
+    limits: {
+      maxOrderUsdt: config.maxOrderUsdt,
+      maxDailyUsdt: config.maxDailyUsdt,
+      maxOrdersPerDay: config.maxOrdersPerDay,
+      mandateHours: config.mandateHours,
+    },
+    connections: store.realConnections.filter((c) => c.userId === user.id).map(stripRealSecret),
+    mandate: store.realMandates.find((m) => m.userId === user.id) ?? null,
+    orders: store.realOrders.filter((o) => o.userId === user.id).slice(0, 100),
+    phrases: REAL_PHRASES,
+    disclaimer: REAL_DISCLAIMER,
+  };
+}
+
+function revokeRealMandate(userId: string, reason: string): boolean {
+  const mandate = store.realMandates.find((m) => m.userId === userId);
+  if (!mandate || !mandate.active) return false;
+  mandate.active = false;
+  mandate.revokedAtUtc = new Date().toISOString();
+  mandate.revokeReason = reason;
+  return true;
+}
+
+app.get('/api/v1/real', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(buildRealSnapshot(req.user!));
+});
+
+app.post('/api/v1/real/connections/:provider/connect', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const config = getRealTradingConfig();
+  if (user.isDemo) {
+    res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
+    return;
+  }
+  if (!config.enabled) {
+    res.status(403).json({ error: realTradingDisabledReason(config), code: 'REAL_TRADING_DISABLED' });
+    return;
+  }
+  const providerId = req.params.provider as ExchangeProviderId;
+  const providerMeta = EXCHANGE_PROVIDERS.find((p) => p.id === providerId);
+  if (!providerMeta) {
+    res.status(404).json({ error: 'Fournisseur exchange non supporté.' });
+    return;
+  }
+  const own = store.realConnections.filter((c) => c.userId === user.id);
+  if (own.length >= 3) {
+    res.status(409).json({ error: 'Limite de 3 connexions réelles atteinte. Supprimez une connexion d’abord.' });
+    return;
+  }
+  const { label, apiKey, apiSecret, passphrase, ipWhitelist, requestedPermissions, acceptRisk, confirmText, password } = req.body ?? {};
+  if (typeof password !== 'string' || !verifyPassword(password, user.passwordHash)) {
+    res.status(403).json({ error: 'Mot de passe incorrect.' });
+    return;
+  }
+  if (acceptRisk !== true || typeof confirmText !== 'string' || confirmText.trim() !== REAL_PHRASES.connect) {
+    res.status(400).json({ error: `Cochez l’acceptation du risque et saisissez la phrase « ${REAL_PHRASES.connect} ».` });
+    return;
+  }
+  const perms: string[] = Array.isArray(requestedPermissions)
+    ? requestedPermissions.map((p) => String(p).toUpperCase())
+    : ['TRADE'];
+  if (perms.includes('WITHDRAW')) {
+    appendAuditEvent(user.id, maskEmail(user.email), 'REAL_CONNECT', 'REJECTED', `Permission WITHDRAW refusée (${providerMeta.name})`);
+    res.status(400).json({
+      code: 'FORBIDDEN_WITHDRAW',
+      error: 'Clé refusée : la permission WITHDRAW est strictement interdite. Créez une clé avec lecture et trading uniquement, sans retrait.',
+    });
+    return;
+  }
+  if (!perms.includes('TRADE') || perms.some((p) => !['READ', 'READ_ONLY', 'TRADE'].includes(p))) {
+    res.status(400).json({
+      code: 'INVALID_REAL_PERMISSIONS',
+      error: 'Déclarez une clé avec les permissions lecture et TRADE, sans WITHDRAW ni autre droit.',
+    });
+    return;
+  }
+  if (typeof apiKey !== 'string' || apiKey.trim().length < 6 || typeof apiSecret !== 'string' || apiSecret.trim().length < 8) {
+    res.status(400).json({ code: 'INVALID_CREDENTIALS', error: `Clé ou secret invalide pour ${providerMeta.name}.` });
+    return;
+  }
+  if (providerMeta.supportsPassphrase && (typeof passphrase !== 'string' || passphrase.trim().length < 3)) {
+    res.status(400).json({ code: 'INVALID_CREDENTIALS', error: `Passphrase requise pour ${providerMeta.name}.` });
+    return;
+  }
+  const credentials = {
+    apiKey: apiKey.trim(),
+    apiSecret: apiSecret.trim(),
+    passphrase: typeof passphrase === 'string' && passphrase.trim() ? passphrase.trim() : undefined,
+  };
+  const secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+  let client: Awaited<ReturnType<typeof createRealExchangeClient>> | null = null;
+  let quoteBalance: number | null = null;
+  try {
+    client = await createRealExchangeClient(providerId, credentials);
+    const balance = await client.fetchBalance();
+    const total = balance?.total ?? {};
+    const quote = ['USDT', 'USDC', 'FDUSD'].reduce((sum, asset) => {
+      const value = Number(total[asset]);
+      return sum + (Number.isFinite(value) ? value : 0);
+    }, 0);
+    quoteBalance = Number(quote.toFixed(4));
+  } catch (error) {
+    const message = sanitizeRealError(error instanceof Error ? error.message : String(error), secrets);
+    appendAuditEvent(user.id, maskEmail(user.email), 'REAL_CONNECT', 'ERROR', `${providerMeta.name} : validation des clés impossible (${message})`);
+    res.status(502).json({ error: `Validation des clés impossible auprès de ${providerMeta.name} : ${message}` });
+    return;
+  } finally {
+    try {
+      client?.close?.();
+    } catch {
+      // fermeture best-effort
+    }
+  }
+  const exchangeId = `rconn-${crypto.randomUUID()}`;
+  const now = new Date().toISOString();
+  const created = {
+    id: exchangeId,
+    userId: user.id,
+    provider: providerId,
+    providerName: providerMeta.name,
+    label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 48) : `${providerMeta.name} Réel`,
+    maskedAccount: `${providerId}_${maskKeyId(credentials.apiKey)}`,
+    scopes: ['READ', 'TRADE'],
+    ipWhitelist: typeof ipWhitelist === 'string' && ipWhitelist.trim() ? ipWhitelist.trim() : null,
+    status: 'CONNECTED' as const,
+    errorMessage: null,
+    lastValidatedAtUtc: now,
+    lastBalanceUsdt: quoteBalance,
+    createdAtUtc: now,
+    encryptedCredentialsRef: encryptSecretEnvelope(
+      JSON.stringify(credentials),
+      secretEnvelopeAad(user.id, `real:${exchangeId}`)
+    ),
+  };
+  store.realConnections.push(created);
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'REAL_CONNECT', 'SUCCESS', `${providerMeta.name} réel connecté (${created.maskedAccount}), solde USDT/USDC : ${quoteBalance ?? 'n/d'}`);
+  pushRealAlert(user, 'Connexion réelle ajoutée', `${providerMeta.name} (${created.maskedAccount}) connecté pour le trading réel. Clé sans retrait exigée.`, 'WARNING');
+  res.status(201).json({ connection: stripRealSecret(created), snapshot: buildRealSnapshot(user) });
+});
+
+app.delete('/api/v1/real/connections/:id', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.isDemo) {
+    res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
+    return;
+  }
+  const idx = store.realConnections.findIndex((c) => c.id === req.params.id && c.userId === user.id);
+  if (idx < 0) {
+    res.status(404).json({ error: 'Connexion réelle introuvable.' });
+    return;
+  }
+  const removed = store.realConnections[idx];
+  removed.encryptedCredentialsRef = '';
+  store.realConnections.splice(idx, 1);
+  if (!store.realConnections.some((c) => c.userId === user.id && c.status === 'CONNECTED')) {
+    revokeRealMandate(user.id, 'Connexion réelle supprimée');
+  }
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'REAL_DISCONNECT', 'SUCCESS', `${removed.providerName} (${removed.maskedAccount}) purgé`);
+  res.json({ ok: true, snapshot: buildRealSnapshot(user) });
+});
+
+app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const config = getRealTradingConfig();
+  if (user.isDemo) {
+    res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
+    return;
+  }
+  if (!config.enabled) {
+    res.status(403).json({ error: realTradingDisabledReason(config), code: 'REAL_TRADING_DISABLED' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  if (typeof body.password !== 'string' || !verifyPassword(body.password, user.passwordHash)) {
+    res.status(403).json({ error: 'Mot de passe incorrect.' });
+    return;
+  }
+  if (typeof body.confirmText !== 'string' || body.confirmText.trim() !== REAL_PHRASES.arm) {
+    res.status(400).json({ error: `Saisissez la phrase « ${REAL_PHRASES.arm} » pour armer le mandat réel.` });
+    return;
+  }
+  const hasConnection = store.realConnections.some((c) => c.userId === user.id && c.status === 'CONNECTED');
+  if (!hasConnection) {
+    res.status(409).json({ error: 'Connectez d’abord une clé réelle valide (lecture + TRADE, sans WITHDRAW).' });
+    return;
+  }
+  const maxOrderUsdt = Number(body.maxOrderUsdt ?? config.maxOrderUsdt);
+  const maxDailyUsdt = Number(body.maxDailyUsdt ?? config.maxDailyUsdt);
+  const maxOrdersPerDay = Math.round(Number(body.maxOrdersPerDay ?? config.maxOrdersPerDay));
+  if (!Number.isFinite(maxOrderUsdt) || maxOrderUsdt <= 0 || maxOrderUsdt > config.maxOrderUsdt) {
+    res.status(400).json({ error: `Plafond par ordre invalide (maximum serveur : ${config.maxOrderUsdt} USDT).` });
+    return;
+  }
+  if (!Number.isFinite(maxDailyUsdt) || maxDailyUsdt < maxOrderUsdt || maxDailyUsdt > config.maxDailyUsdt) {
+    res.status(400).json({ error: `Plafond journalier invalide (entre le plafond par ordre et ${config.maxDailyUsdt} USDT).` });
+    return;
+  }
+  if (!Number.isFinite(maxOrdersPerDay) || maxOrdersPerDay < 1 || maxOrdersPerDay > config.maxOrdersPerDay) {
+    res.status(400).json({ error: `Nombre d’ordres par jour invalide (1 à ${config.maxOrdersPerDay}).` });
+    return;
+  }
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAtUtc = new Date(now.getTime() + config.mandateHours * 3600_000).toISOString();
+  const existing = store.realMandates.find((m) => m.userId === user.id);
+  let mandate: RealTradingMandate;
+  if (existing) {
+    existing.active = true;
+    existing.armedAtUtc = nowIso;
+    existing.expiresAtUtc = expiresAtUtc;
+    existing.maxOrderUsdt = maxOrderUsdt;
+    existing.maxDailyUsdt = maxDailyUsdt;
+    existing.maxOrdersPerDay = maxOrdersPerDay;
+    existing.revokedAtUtc = null;
+    existing.revokeReason = null;
+    mandate = existing;
+  } else {
+    mandate = {
+      id: `rtm-${crypto.randomUUID()}`,
+      userId: user.id,
+      active: true,
+      armedAtUtc: nowIso,
+      expiresAtUtc,
+      maxOrderUsdt,
+      maxDailyUsdt,
+      maxOrdersPerDay,
+      revokedAtUtc: null,
+      revokeReason: null,
+    };
+    store.realMandates.push(mandate);
+  }
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'REAL_ARM', 'SUCCESS', `Mandat réel armé : ${maxOrderUsdt} USDT/ordre, ${maxDailyUsdt} USDT/jour, ${maxOrdersPerDay} ordres/jour, expire ${expiresAtUtc}`);
+  pushRealAlert(user, 'Trading réel armé', `Mandat actif jusqu’à ${expiresAtUtc}. Plafond ${maxOrderUsdt} USDT par ordre.`, 'WARNING');
+  res.json({ mandate, snapshot: buildRealSnapshot(user) });
+});
+
+app.post('/api/v1/real/disarm', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const changed = revokeRealMandate(user.id, 'Désarmement manuel');
+  if (changed) {
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'REAL_DISARM', 'SUCCESS', 'Mandat réel désarmé');
+  }
+  res.json({ ok: true, changed, snapshot: buildRealSnapshot(user) });
+});
+
+app.post('/api/v1/real/halt', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const changed = revokeRealMandate(user.id, 'Arrêt d’urgence');
+  if (changed) {
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'REAL_HALT', 'SUCCESS', 'Arrêt d’urgence : mandat réel révoqué');
+    pushRealAlert(user, 'Arrêt d’urgence réel', 'Mandat révoqué : aucun nouvel ordre réel ne sera envoyé. Les ordres ouverts restent à annuler chez l’exchange.', 'ERROR');
+  }
+  res.json({ ok: true, changed, snapshot: buildRealSnapshot(user) });
+});
+
+app.post('/api/v1/real/orders', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const config = getRealTradingConfig();
+  if (user.isDemo) {
+    res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
+    return;
+  }
+  if (!config.enabled) {
+    res.status(403).json({ error: realTradingDisabledReason(config), code: 'REAL_TRADING_DISABLED' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  if (typeof body.password !== 'string' || !verifyPassword(body.password, user.passwordHash)) {
+    res.status(403).json({ error: 'Mot de passe incorrect.' });
+    return;
+  }
+  const validated = validateRealOrderInput(body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const now = new Date();
+  const dayKey = now.toISOString().slice(0, 10);
+  const todayOrders = store.realOrders.filter(
+    (o) => o.userId === user.id && o.createdAtUtc.slice(0, 10) === dayKey && !['FAILED', 'REJECTED', 'CANCELED'].includes(o.status)
+  );
+  const mandate = store.realMandates.find((m) => m.userId === user.id) ?? null;
+  const guard = evaluateRealOrderGuardrails({
+    config,
+    mandate: mandate ? { active: mandate.active, expiresAtUtc: mandate.expiresAtUtc, maxOrderUsdt: mandate.maxOrderUsdt, maxDailyUsdt: mandate.maxDailyUsdt, maxOrdersPerDay: mandate.maxOrdersPerDay } : null,
+    amountUsdt: validated.value.amountUsdt,
+    dayOrdersCount: todayOrders.length,
+    dayNotionalUsdt: todayOrders.reduce((sum, o) => sum + o.amountUsdt, 0),
+    now,
+  });
+  if (!guard.ok) {
+    res.status(409).json({ error: guard.error });
+    return;
+  }
+  const conn = store.realConnections.find((c) => c.id === body.connectionId && c.userId === user.id);
+  if (!conn) {
+    res.status(404).json({ error: 'Connexion réelle introuvable.' });
+    return;
+  }
+  if (conn.status !== 'CONNECTED') {
+    res.status(409).json({ error: `Connexion réelle indisponible (${conn.status}). Reconnectez une clé valide.` });
+    return;
+  }
+  let idempotencyKey = typeof body.idempotencyKey === 'string' && /^[A-Za-z0-9:_-]{8,80}$/.test(body.idempotencyKey)
+    ? body.idempotencyKey
+    : `manual-${crypto.randomUUID()}`;
+  const duplicate = store.realOrders.find((o) => o.userId === user.id && o.idempotencyKey === idempotencyKey);
+  if (duplicate) {
+    res.json({ order: duplicate, snapshot: buildRealSnapshot(user), duplicate: true });
+    return;
+  }
+  let credentials: { apiKey?: string; apiSecret?: string; passphrase?: string };
+  try {
+    const plaintext = decryptSecretEnvelope(conn.encryptedCredentialsRef, secretEnvelopeAad(user.id, `real:${conn.id}`));
+    if (!plaintext) throw new Error('empty');
+    credentials = JSON.parse(plaintext);
+  } catch {
+    res.status(500).json({ error: 'Identifiants réels illisibles. Reconnectez la clé.' });
+    return;
+  }
+  if (!credentials.apiKey || !credentials.apiSecret) {
+    res.status(500).json({ error: 'Identifiants réels incomplets. Reconnectez la clé.' });
+    return;
+  }
+  const secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+  const order: RealOrder = {
+    id: `rord-${crypto.randomUUID()}`,
+    userId: user.id,
+    connectionId: conn.id,
+    provider: conn.provider,
+    symbol: validated.value.symbol,
+    side: validated.value.side,
+    type: validated.value.type,
+    amountUsdt: validated.value.amountUsdt,
+    baseQuantity: 0,
+    limitPrice: validated.value.type === 'LIMIT' ? validated.value.limitPrice : null,
+    status: 'PENDING',
+    exchangeOrderId: null,
+    filledQuantity: 0,
+    averagePrice: null,
+    feeUsdt: null,
+    idempotencyKey,
+    errorMessage: null,
+    createdAtUtc: now.toISOString(),
+    updatedAtUtc: now.toISOString(),
+    isReal: true,
+  };
+  store.realOrders.unshift(order);
+  saveStore();
+  let client: Awaited<ReturnType<typeof createRealExchangeClient>> | null = null;
+  let result;
+  try {
+    client = await createRealExchangeClient(conn.provider, {
+      apiKey: credentials.apiKey,
+      apiSecret: credentials.apiSecret,
+      passphrase: credentials.passphrase,
+    });
+    result = await executeRealOrder(client, validated.value);
+  } catch (error) {
+    result = {
+      ok: false,
+      baseQuantity: 0,
+      referencePrice: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    try {
+      client?.close?.();
+    } catch {
+      // fermeture best-effort
+    }
+  }
+  order.updatedAtUtc = new Date().toISOString();
+  order.baseQuantity = result.baseQuantity;
+  if (result.ok) {
+    order.status = result.status ?? 'SUBMITTED';
+    order.exchangeOrderId = result.exchangeOrderId ?? null;
+    order.filledQuantity = result.filledQuantity ?? 0;
+    order.averagePrice = result.averagePrice ?? null;
+    order.feeUsdt = result.feeUsdt ?? null;
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'REAL_ORDER', 'SUCCESS', `${order.side} ${order.symbol} ${order.amountUsdt} USDT (${order.status}) sur ${conn.providerName}`);
+    pushRealAlert(user, 'Ordre réel envoyé', `${order.side} ${order.symbol} · ${order.amountUsdt} USDT → ${order.status} (${conn.providerName}).`, 'CONFIRMED');
+    res.status(201).json({ order, snapshot: buildRealSnapshot(user) });
+    return;
+  }
+  const sanitized = sanitizeRealError(result.error ?? 'Erreur inconnue', secrets) || 'Erreur exchange.';
+  order.status = result.credentialsRejected ? 'REJECTED' : 'FAILED';
+  order.errorMessage = sanitized;
+  if (result.credentialsRejected) {
+    conn.status = 'REVOKED';
+    conn.errorMessage = 'Clés refusées par l’exchange lors d’un ordre réel.';
+    revokeRealMandate(user.id, 'Clés réelles refusées');
+  }
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'REAL_ORDER', 'ERROR', `${order.side} ${order.symbol} ${order.amountUsdt} USDT : ${sanitized}`);
+  pushRealAlert(user, 'Ordre réel non exécuté', `${order.side} ${order.symbol} ${order.amountUsdt} USDT : ${sanitized}`, 'ERROR');
+  res.status(502).json({ error: `Ordre réel non exécuté : ${sanitized}`, order, snapshot: buildRealSnapshot(user) });
+});
+
+app.post('/api/v1/real/orders/:id/cancel', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.isDemo) {
+    res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
+    return;
+  }
+  const order = store.realOrders.find((o) => o.id === req.params.id && o.userId === user.id);
+  if (!order) {
+    res.status(404).json({ error: 'Ordre réel introuvable.' });
+    return;
+  }
+  if (!['SUBMITTED', 'PARTIALLY_FILLED'].includes(order.status) || !order.exchangeOrderId) {
+    res.status(409).json({ error: 'Cet ordre ne peut plus être annulé (statut terminal ou non envoyé).' });
+    return;
+  }
+  const conn = store.realConnections.find((c) => c.id === order.connectionId && c.userId === user.id);
+  if (!conn) {
+    res.status(409).json({ error: 'Connexion réelle introuvable pour cet ordre.' });
+    return;
+  }
+  let credentials: { apiKey?: string; apiSecret?: string; passphrase?: string };
+  try {
+    const plaintext = decryptSecretEnvelope(conn.encryptedCredentialsRef, secretEnvelopeAad(user.id, `real:${conn.id}`));
+    if (!plaintext) throw new Error('empty');
+    credentials = JSON.parse(plaintext);
+  } catch {
+    res.status(500).json({ error: 'Identifiants réels illisibles. Reconnectez la clé.' });
+    return;
+  }
+  if (!credentials.apiKey || !credentials.apiSecret) {
+    res.status(500).json({ error: 'Identifiants réels incomplets.' });
+    return;
+  }
+  const secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+  let client: Awaited<ReturnType<typeof createRealExchangeClient>> | null = null;
+  let outcome: { ok: boolean; error?: string } = { ok: false, error: 'Erreur inconnue.' };
+  try {
+    client = await createRealExchangeClient(conn.provider, credentials as { apiKey: string; apiSecret: string; passphrase?: string });
+    outcome = await cancelRealOrderWithClient(client, order.exchangeOrderId, order.symbol);
+  } catch (error) {
+    outcome = { ok: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    try {
+      client?.close?.();
+    } catch {
+      // fermeture best-effort
+    }
+  }
+  if (!outcome.ok) {
+    const sanitized = sanitizeRealError(outcome.error ?? 'Erreur inconnue', secrets);
+    appendAuditEvent(user.id, maskEmail(user.email), 'REAL_ORDER_CANCEL', 'ERROR', `${order.symbol} : ${sanitized}`);
+    res.status(502).json({ error: `Annulation impossible : ${sanitized}` });
+    return;
+  }
+  order.status = 'CANCELED';
+  order.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'REAL_ORDER_CANCEL', 'SUCCESS', `${order.symbol} ordre ${order.exchangeOrderId} annulé`);
+  pushRealAlert(user, 'Ordre réel annulé', `${order.symbol} · ordre ${order.exchangeOrderId} annulé.`, 'INFO');
+  res.json({ order, snapshot: buildRealSnapshot(user) });
 });
 
 // ==========================================

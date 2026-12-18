@@ -23,6 +23,9 @@ import type {
   MissionTask,
   Opportunity,
   PaperOrder,
+  RealOrder,
+  RealTradingConnection,
+  RealTradingMandate,
   RewardRecord,
   SessionInfo,
   SimulatedPosition,
@@ -58,6 +61,11 @@ export interface StoredSession extends SessionInfo {
 }
 
 export interface StoredExchange extends ExchangeConnection {
+  encryptedCredentialsRef: string;
+}
+
+export interface StoredRealConnection extends RealTradingConnection {
+  /** Enveloppe chiffrée AES-256-GCM des identifiants (jamais renvoyée au client). */
   encryptedCredentialsRef: string;
 }
 
@@ -112,6 +120,9 @@ export interface StoreState {
   botBacktests: BotBacktest[];
   botRuns: BotRun[];
   botTrades: BotTrade[];
+  realConnections: StoredRealConnection[];
+  realMandates: RealTradingMandate[];
+  realOrders: RealOrder[];
   missions: MissionTask[];
   backtests: BacktestRun[];
   paperOrders: PaperOrder[];
@@ -379,6 +390,9 @@ const TABLE_NAMES = [
   'botBacktests',
   'botRuns',
   'botTrades',
+  'realConnections',
+  'realMandates',
+  'realOrders',
   'missions',
   'backtests',
   'paperOrders',
@@ -407,6 +421,9 @@ function createEmptyState(): StoreState {
     botBacktests: [],
     botRuns: [],
     botTrades: [],
+    realConnections: [],
+    realMandates: [],
+    realOrders: [],
     missions: [],
     backtests: [],
     paperOrders: [],

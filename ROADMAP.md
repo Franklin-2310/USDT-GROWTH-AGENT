@@ -342,6 +342,20 @@ Détail complet : [`docs/PHASE11-ROBOTS.md`](./docs/PHASE11-ROBOTS.md).
 
 ---
 
+## Phase 12 (produit) — Passage au réel (faite)
+
+Détail complet : [`docs/PHASE12-REEL.md`](./docs/PHASE12-REEL.md).
+
+- [x] Drapeau `REAL_TRADING_ENABLED` désactivé par défaut et plafonds serveur (`REAL_MAX_ORDER_USDT`, `REAL_MAX_DAILY_USDT`, `REAL_MAX_ORDERS_PER_DAY`, `REAL_MANDATE_HOURS`)
+- [x] Connexions réelles chiffrées AES-256-GCM, clé lecture + `TRADE` obligatoire, `WITHDRAW` strictement refusée, validation en direct par CCXT
+- [x] Mandat temporaire armé par mot de passe + phrase, plafonds par ordre / jour / nombre d'ordres, désarmement et arrêt d'urgence
+- [x] Ordres réels manuels via CCXT (marché ou limite) : contrôle du solde, précision et minimums exchange, clé anti-doublon, annulation des ordres ouverts
+- [x] Alertes `REAL_TRADING_EVENT`, audit `REAL_*`, tables `realConnections` / `realMandates` / `realOrders`, nettoyage à la suppression de compte
+- [x] Écran « Trading réel » (5 langues pour la navigation)
+- [x] Recette : 50 contrôles unitaires, 23 contrôles de bout en bout, aucun ordre réel envoyé
+
+---
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

@@ -33,6 +33,7 @@ export type NavTabId =
   | 'market'
   | 'trading'
   | 'bots'
+  | 'real'
   | 'reports'
   | 'settings';
 

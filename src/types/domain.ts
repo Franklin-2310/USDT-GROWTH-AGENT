@@ -583,6 +583,88 @@ export interface BotWorkspaceSnapshot {
   isSimulationOnly: true;
 }
 
+// ==========================================
+// PHASE 12 — PASSAGE AU RÉEL (ordres manuels uniquement)
+// ==========================================
+export type RealConnectionStatus = 'CONNECTED' | 'REVOKED' | 'ERROR' | 'PERMISSION_MISMATCH';
+
+export interface RealTradingConnection {
+  id: string;
+  userId: string;
+  provider: ExchangeProviderId;
+  providerName: string;
+  label: string;
+  maskedAccount: string;
+  scopes: string[];
+  ipWhitelist: string | null;
+  status: RealConnectionStatus;
+  errorMessage: string | null;
+  lastValidatedAtUtc: string | null;
+  lastBalanceUsdt: number | null;
+  createdAtUtc: string;
+}
+
+export interface RealTradingMandate {
+  id: string;
+  userId: string;
+  active: boolean;
+  armedAtUtc: string;
+  expiresAtUtc: string;
+  maxOrderUsdt: number;
+  maxDailyUsdt: number;
+  maxOrdersPerDay: number;
+  revokedAtUtc: string | null;
+  revokeReason: string | null;
+}
+
+export type RealOrderStatus =
+  | 'PENDING'
+  | 'SUBMITTED'
+  | 'PARTIALLY_FILLED'
+  | 'FILLED'
+  | 'CANCELED'
+  | 'REJECTED'
+  | 'FAILED';
+
+export interface RealOrder {
+  id: string;
+  userId: string;
+  connectionId: string;
+  provider: ExchangeProviderId;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  type: 'MARKET' | 'LIMIT';
+  amountUsdt: number;
+  baseQuantity: number;
+  limitPrice: number | null;
+  status: RealOrderStatus;
+  exchangeOrderId: string | null;
+  filledQuantity: number;
+  averagePrice: number | null;
+  feeUsdt: number | null;
+  idempotencyKey: string;
+  errorMessage: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  isReal: true;
+}
+
+export interface RealTradingSnapshot {
+  enabled: boolean;
+  disabledReason: string | null;
+  limits: {
+    maxOrderUsdt: number;
+    maxDailyUsdt: number;
+    maxOrdersPerDay: number;
+    mandateHours: number;
+  };
+  connections: RealTradingConnection[];
+  mandate: RealTradingMandate | null;
+  orders: RealOrder[];
+  phrases: { connect: string; arm: string; order: string };
+  disclaimer: string;
+}
+
 export interface AlertItem {
   id: string;
   userId: string;
@@ -594,7 +676,8 @@ export interface AlertItem {
     | 'SYNC_FAILED'
     | 'DAILY_SUMMARY'
     | 'CAPITAL_EVENT'
-    | 'BOT_EVENT';
+    | 'BOT_EVENT'
+    | 'REAL_TRADING_EVENT';
   title: string;
   message: string;
   severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED';

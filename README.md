@@ -43,6 +43,9 @@ Renseigner ensuite `.env` :
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | facultatif | assistant IA, sinon mode dégradé local |
 | `MARKET_DATA_DISABLED` | facultatif | `true` force le repli synthétique des bougies |
 | `SCAN_TRIGGER_SECRET` | pour les scans planifiés | secret partagé de `POST /api/v1/internal/run-scheduled-scans` |
+| `REAL_TRADING_ENABLED` | non | `true` active les ordres réels manuels (désactivé par défaut) |
+| `REAL_MAX_ORDER_USDT` / `REAL_MAX_DAILY_USDT` | non | plafonds serveur par ordre (défaut 50) et par jour (défaut 200) |
+| `REAL_MAX_ORDERS_PER_DAY` / `REAL_MANDATE_HOURS` | non | ordres réels max par jour (défaut 5) et durée du mandat (défaut 8 h) |
 | `APP_URL` | oui | URL publique (liens d'e-mail, canonical) |
 | `DATABASE_URL` | oui en prod | PostgreSQL (Neon) ; sans elle, mode mémoire volatile |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | recommandé | rate limiting distribué ; sinon compteur mémoire local |
@@ -80,6 +83,8 @@ rappelé au démarrage.
 | `npm run test:phase10:e2e` | recette de bout en bout de la phase 10 — **exige un serveur local lancé** et `SCAN_TRIGGER_SECRET` |
 | `npm run test:phase11` | robots simulés : modèles, signaux, backtest, porte, tick papier, limites, arrêt d'urgence (aucun serveur requis) |
 | `npm run test:phase11:e2e` | recette de bout en bout de la phase 11 sur bougies réelles — **exige un serveur local lancé**, `SCAN_TRIGGER_SECRET` et Internet |
+| `npm run test:phase12` | passage au réel : défauts sûrs, plafonds, garde-fous, exécution CCXT avec client simulé (aucun serveur requis, aucun ordre réel) |
+| `npm run test:phase12:e2e` | recette de bout en bout de la phase 12 — **exige un serveur local lancé** avec `REAL_TRADING_ENABLED=true` (aucun ordre réel envoyé) |
 
 ```bash
 npm run build

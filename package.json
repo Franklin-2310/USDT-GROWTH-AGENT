@@ -29,7 +29,9 @@
     "test:phase10": "tsx tests/phase10_capital_check.ts",
     "test:phase10:e2e": "node tests/phase10_e2e_check.mjs",
     "test:phase11": "tsx tests/phase11_bots_check.ts",
-    "test:phase11:e2e": "node tests/phase11_e2e_check.mjs"
+    "test:phase11:e2e": "node tests/phase11_e2e_check.mjs",
+    "test:phase12": "tsx tests/phase12_real_check.ts",
+    "test:phase12:e2e": "node tests/phase12_e2e_check.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
