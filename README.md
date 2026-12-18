@@ -76,6 +76,8 @@ rappelé au démarrage.
 | `npm run test:load` | charge légère : 50 requêtes simultanées, p95 et limiteur de débit — **exige un serveur lancé** |
 | `npm run test:phase9` | confiance et preuves : règles, scores, vérité sociale, validation des faits (aucun serveur requis) |
 | `npm run test:phase9:e2e` | recette de bout en bout de la phase 9 — **exige un serveur local lancé** et `INGEST_SECRET` |
+| `npm run test:phase10` | simulation de capital : plan, répartition, projection, intérêts, garde-fous (aucun serveur requis) |
+| `npm run test:phase10:e2e` | recette de bout en bout de la phase 10 — **exige un serveur local lancé** et `SCAN_TRIGGER_SECRET` |
 
 ```bash
 npm run build

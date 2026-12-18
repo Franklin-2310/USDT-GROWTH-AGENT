@@ -27,6 +27,7 @@ export type NavTabId =
   | 'exchanges'
   | 'transfers'
   | 'portfolio'
+  | 'capital'
   | 'opportunities'
   | 'missions'
   | 'market'

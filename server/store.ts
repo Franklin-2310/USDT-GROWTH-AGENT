@@ -13,6 +13,7 @@ import type {
   AlertItem,
   AuditEvent,
   BacktestRun,
+  CapitalPlan,
   ExchangeConnection,
   JobRunReport,
   LedgerEvent,
@@ -21,6 +22,7 @@ import type {
   PaperOrder,
   RewardRecord,
   SessionInfo,
+  SimulatedPosition,
   TransferIntent,
   UserProfile,
   WalletConnection,
@@ -102,6 +104,8 @@ export interface StoreState {
   rewards: RewardRecord[];
   opportunities: Opportunity[];
   opportunityActions: OpportunityActionRecord[];
+  capitalPlans: CapitalPlan[];
+  simPositions: SimulatedPosition[];
   missions: MissionTask[];
   backtests: BacktestRun[];
   paperOrders: PaperOrder[];
@@ -364,6 +368,8 @@ const TABLE_NAMES = [
   'rewards',
   'opportunities',
   'opportunityActions',
+  'capitalPlans',
+  'simPositions',
   'missions',
   'backtests',
   'paperOrders',
@@ -387,6 +393,8 @@ function createEmptyState(): StoreState {
     rewards: [],
     opportunities: [],
     opportunityActions: [],
+    capitalPlans: [],
+    simPositions: [],
     missions: [],
     backtests: [],
     paperOrders: [],

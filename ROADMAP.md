@@ -312,6 +312,21 @@ Détail complet : [`docs/PHASE9-CONFIANCE.md`](./docs/PHASE9-CONFIANCE.md).
 
 ---
 
+## Phase 10 (produit) — Objectif de revenu et capital en simulation (faite)
+
+Détail complet : [`docs/PHASE10-CAPITAL.md`](./docs/PHASE10-CAPITAL.md).
+
+- [x] Profil de rendement `simulation` validé à l'ingestion (APR, fréquence, verrou, flexibilité)
+- [x] Plan de capital : capital initial, revenu mensuel visé, horizon, réserve, plafond par opportunité, seuil de perte
+- [x] Moteur de répartition et de projection : uniquement les opportunités `VERIFIED`, plafonds respectés, scénarios bas/base/haut, capital requis, couverture de l'objectif
+- [x] Positions simulées, intérêts au prorata (365 jours), échéance des verrous, arrêt manuel
+- [x] Garde-fous : sortie automatique si la confiance se dégrade, seuil de perte sur choc simulé, alertes `CAPITAL_EVENT`, journal d'audit
+- [x] Routes `/api/v1/capital*` + surveillance interne `POST /api/v1/internal/capital/monitor` appelée par le Worker Cloudflare
+- [x] Écran « Capital & Revenu » (5 langues pour la navigation)
+- [x] Recette : 48 contrôles unitaires, 30 contrôles de bout en bout, smoke test Worker 7/7
+
+---
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

@@ -1,4 +1,4 @@
-import type { Opportunity, OpportunityTrustInputs } from '../src/types/domain.ts';
+import type { Opportunity, OpportunitySimulationProfile, OpportunityTrustInputs } from '../src/types/domain.ts';
 
 /**
  * Ingestion d'opportunités vérifiées (import manuel, flux partenaire, scraping
@@ -56,6 +56,48 @@ function optionalBool(value: unknown, field: string): string | null {
 }
 
 /** Valide les faits optionnels utilisés par les règles de confiance (phase 9). */
+/** Valide le profil de rendement utilisé par la simulation (phase 10). */
+export function validateSimulationProfile(
+  raw: unknown
+): { ok: true; value: OpportunitySimulationProfile | undefined } | { ok: false; reason: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'simulation doit être un objet' };
+  const input = raw as Record<string, unknown>;
+  if (typeof input.aprPct !== 'number' || !Number.isFinite(input.aprPct) || input.aprPct <= 0 || input.aprPct > 300) {
+    return { ok: false, reason: 'simulation.aprPct requis, entre 0 exclu et 300 inclus' };
+  }
+  const frequencies: Array<OpportunitySimulationProfile['payoutFrequency']> = ['DAILY', 'MONTHLY', 'AT_MATURITY'];
+  const payoutFrequency = frequencies.includes(input.payoutFrequency as OpportunitySimulationProfile['payoutFrequency'])
+    ? (input.payoutFrequency as OpportunitySimulationProfile['payoutFrequency'])
+    : input.payoutFrequency === undefined || input.payoutFrequency === null
+      ? 'DAILY'
+      : null;
+  if (!payoutFrequency) {
+    return { ok: false, reason: `simulation.payoutFrequency invalide (${frequencies.join(', ')})` };
+  }
+  let lockDays = 0;
+  if (input.lockDays !== undefined && input.lockDays !== null) {
+    if (typeof input.lockDays !== 'number' || !Number.isFinite(input.lockDays) || input.lockDays < 0 || input.lockDays > 3650) {
+      return { ok: false, reason: 'simulation.lockDays invalide (0 à 3650)' };
+    }
+    lockDays = Math.round(input.lockDays);
+  }
+  const flexible = input.flexible === undefined || input.flexible === null ? lockDays === 0 : input.flexible;
+  if (typeof flexible !== 'boolean') return { ok: false, reason: 'simulation.flexible doit être un booléen' };
+  const capitalProtected = input.capitalProtected === undefined || input.capitalProtected === null ? false : input.capitalProtected;
+  if (typeof capitalProtected !== 'boolean') return { ok: false, reason: 'simulation.capitalProtected doit être un booléen' };
+  return {
+    ok: true,
+    value: {
+      aprPct: Math.round(input.aprPct * 100) / 100,
+      payoutFrequency,
+      lockDays,
+      flexible,
+      capitalProtected,
+    },
+  };
+}
+
 export function validateTrustInputs(
   raw: unknown
 ): { ok: true; value: OpportunityTrustInputs | undefined } | { ok: false; reason: string } {
@@ -185,6 +227,8 @@ export function validateOpportunityInput(raw: unknown): { ok: true; value: Oppor
 
   const trust = validateTrustInputs(input.trustInputs);
   if (!trust.ok) return { ok: false, reason: trust.reason };
+  const simulation = validateSimulationProfile(input.simulation);
+  if (!simulation.ok) return { ok: false, reason: simulation.reason };
 
   const steps = Array.isArray(input.steps)
     ? input.steps.map((step) => str(step, 200)).filter((step): step is string => Boolean(step)).slice(0, 12)
@@ -236,6 +280,7 @@ export function validateOpportunityInput(raw: unknown): { ok: true; value: Oppor
       },
       isDemo: false,
       ...(trust.value ? { trustInputs: trust.value } : {}),
+      ...(simulation.value ? { simulation: simulation.value } : {}),
     },
   };
 }

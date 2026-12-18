@@ -299,6 +299,14 @@ export interface OpportunityTrustInputs {
   };
 }
 
+export interface OpportunitySimulationProfile {
+  aprPct: number; // rendement annualisé simulé, 0..300
+  payoutFrequency: 'DAILY' | 'MONTHLY' | 'AT_MATURITY';
+  lockDays: number; // 0 = retrait à tout moment
+  flexible: boolean;
+  capitalProtected: boolean;
+}
+
 export interface OpportunityVerification {
   verdict: TrustVerdict;
   trustScore: number; // 0..100
@@ -337,6 +345,8 @@ export interface Opportunity {
   trustInputs?: OpportunityTrustInputs;
   /** Rapport de confiance calculé par le serveur (règles + preuves + score social). */
   verification?: OpportunityVerification;
+  /** Profil de rendement déclaré pour la simulation de capital (phase 10). */
+  simulation?: OpportunitySimulationProfile;
   // Computed per-user dynamically on server:
   eligibility?: EligibilityStatus;
   eligibilityReason?: string;
@@ -477,7 +487,8 @@ export interface AlertItem {
     | 'DEADLINE_SOON'
     | 'REWARD_RECEIVED'
     | 'SYNC_FAILED'
-    | 'DAILY_SUMMARY';
+    | 'DAILY_SUMMARY'
+    | 'CAPITAL_EVENT';
   title: string;
   message: string;
   severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED';
@@ -500,6 +511,86 @@ export interface JobRunReport {
   opportunitiesVerifiedCount: number;
   summaryText: string;
   isDemo: boolean;
+}
+
+export interface CapitalPlan {
+  id: string;
+  userId: string;
+  initialCapitalUsdt: number;
+  targetMonthlyIncomeUsdt: number;
+  horizonMonths: number;
+  reservePct: number; // part du capital jamais placée, 0..90
+  maxPerOpportunityPct: number; // plafond par opportunité, 1..100
+  stopLossPct: number; // seuil de perte déclenchant la sortie, 0.5..90
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  isSimulationOnly: true;
+}
+
+export interface CapitalAllocation {
+  opportunityId: string;
+  title: string;
+  platform: string;
+  aprPct: number;
+  amountUsdt: number;
+  weightPct: number; // part du capital initial
+  expectedMonthlyUsdt: number;
+  lockDays: number;
+  flexible: boolean;
+  trustScore: number;
+  scamRisk: number;
+}
+
+export interface CapitalProjection {
+  generatedAtUtc: string;
+  initialCapitalUsdt: number;
+  reservePct: number;
+  reserveUsdt: number;
+  unallocatedUsdt: number;
+  investableUsdt: number;
+  allocations: CapitalAllocation[];
+  weightedAprPct: number;
+  expectedMonthlyIncomeUsdt: number;
+  lowMonthlyIncomeUsdt: number; // scénario prudent : 50 % du rendement attendu
+  highMonthlyIncomeUsdt: number; // scénario favorable : 120 % du rendement attendu
+  targetMonthlyIncomeUsdt: number;
+  monthlyGapUsdt: number;
+  requiredCapitalUsdt: number | null;
+  coveragePct: number;
+  status: 'TARGET_REACHED' | 'PARTIAL' | 'NOT_FUNDABLE';
+  notes: string[];
+  isSimulationOnly: true;
+}
+
+export interface SimulatedPosition {
+  id: string;
+  userId: string;
+  opportunityId: string;
+  title: string;
+  platform: string;
+  principalUsdt: number;
+  aprPct: number;
+  lockDays: number;
+  flexible: boolean;
+  status: 'ACTIVE' | 'MATURED' | 'STOPPED';
+  startedAtUtc: string;
+  lastAccrualAtUtc: string;
+  accruedUsdt: number;
+  exitValueUsdt: number | null;
+  exitedAtUtc: string | null;
+  exitReason: string | null;
+  isSimulationOnly: true;
+}
+
+export interface CapitalSimulationSummary {
+  plan: CapitalPlan | null;
+  projection: CapitalProjection | null;
+  positions: SimulatedPosition[];
+  totalPrincipalUsdt: number;
+  totalAccruedUsdt: number;
+  totalValueUsdt: number;
+  disclaimer: string;
+  isSimulationOnly: true;
 }
 
 export interface AuditEvent {

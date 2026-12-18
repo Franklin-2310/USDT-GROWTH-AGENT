@@ -38,6 +38,16 @@ import { ingestOpportunities } from './server/opportunityIngest.ts';
 import { buildVerification } from './server/trust.ts';
 import { collectSocialTruth } from './server/socialCollect.ts';
 import {
+  accruePosition,
+  applyShockGuardrail,
+  CAPITAL_DISCLAIMER,
+  checkTrustGuardrail,
+  computeCapitalProjection,
+  previewPosition,
+  summarizePositions,
+  validateCapitalPlanInput,
+} from './server/capitalSim.ts';
+import {
   isValidTelegramChatId,
   sendTelegramMessage,
   telegramConfigured,
@@ -104,6 +114,7 @@ import {
   runResearchAssistant,
 } from './server/gemini.ts';
 import type {
+  CapitalSimulationSummary,
   ExchangeConnection,
   ExchangeProviderId,
   LedgerEvent,
@@ -1429,6 +1440,8 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.ledger = store.ledger.filter((x) => x.userId !== uid);
   store.rewards = store.rewards.filter((x) => x.userId !== uid);
   store.opportunityActions = store.opportunityActions.filter((x) => x.userId !== uid);
+  store.capitalPlans = store.capitalPlans.filter((x) => x.userId !== uid);
+  store.simPositions = store.simPositions.filter((x) => x.userId !== uid);
   store.missions = store.missions.filter((x) => x.userId !== uid);
   store.backtests = store.backtests.filter((x) => x.userId !== uid);
   store.paperOrders = store.paperOrders.filter((x) => x.userId !== uid);
@@ -2626,6 +2639,224 @@ app.post('/api/v1/opportunities/:id/action', requireAuth, (req: AuthedRequest, r
   res.json({ ok: true });
 });
 
+// ==========================================
+// OBJECTIF DE REVENU & CAPITAL EN SIMULATION (phase 10)
+// Aucun ordre réel : tout est virtuel, aucune clé d'exchange n'est utilisée.
+// ==========================================
+function opportunitiesWithVerification(): Opportunity[] {
+  return store.opportunities.map((opp) => (opp.verification ? opp : { ...opp, verification: buildVerification(opp, null) }));
+}
+
+function buildCapitalSnapshot(userId: string): CapitalSimulationSummary {
+  const plan = store.capitalPlans.find((p) => p.userId === userId) ?? null;
+  const projection = plan
+    ? computeCapitalProjection({ plan, opportunities: opportunitiesWithVerification() })
+    : null;
+  const now = new Date();
+  const positions = store.simPositions
+    .filter((p) => p.userId === userId)
+    .map((p) => previewPosition(p, now));
+  const totals = summarizePositions(positions);
+  return {
+    plan,
+    projection,
+    positions,
+    ...totals,
+    disclaimer: CAPITAL_DISCLAIMER,
+    isSimulationOnly: true,
+  };
+}
+
+function pushCapitalAlert(
+  user: StoredUser,
+  title: string,
+  message: string,
+  severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED'
+): void {
+  store.alerts.unshift({
+    id: `alt-${crypto.randomUUID()}`,
+    userId: user.id,
+    type: 'CAPITAL_EVENT',
+    title,
+    message,
+    severity,
+    read: false,
+    createdAtUtc: new Date().toISOString(),
+    isDemo: user.isDemo,
+  });
+}
+
+app.get('/api/v1/capital', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(buildCapitalSnapshot(req.user!.id));
+});
+
+app.put('/api/v1/capital/plan', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const parsed = validateCapitalPlanInput(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.reason });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  let plan = store.capitalPlans.find((p) => p.userId === user.id);
+  if (plan) {
+    Object.assign(plan, parsed.value, { updatedAtUtc: nowIso });
+  } else {
+    plan = {
+      id: `cap-${crypto.randomUUID()}`,
+      userId: user.id,
+      ...parsed.value,
+      createdAtUtc: nowIso,
+      updatedAtUtc: nowIso,
+      isSimulationOnly: true,
+    };
+    store.capitalPlans.push(plan);
+  }
+  // Le capital initial et le capital cible restent cohérents avec le profil.
+  user.initialCapital = parsed.value.initialCapitalUsdt;
+  user.targetCapital = Number(
+    (parsed.value.initialCapitalUsdt + parsed.value.targetMonthlyIncomeUsdt * parsed.value.horizonMonths).toFixed(2)
+  );
+  user.updatedAtUtc = nowIso;
+  saveStore();
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'CAPITAL_PLAN_UPDATE',
+    'SUCCESS',
+    `Capital simulé ${parsed.value.initialCapitalUsdt} USDT, objectif ${parsed.value.targetMonthlyIncomeUsdt} USDT/mois`
+  );
+  res.json(buildCapitalSnapshot(user.id));
+});
+
+app.post('/api/v1/capital/simulate/start', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const plan = store.capitalPlans.find((p) => p.userId === user.id);
+  if (!plan) {
+    res.status(409).json({ error: 'Enregistrez d’abord un plan de capital.' });
+    return;
+  }
+  const projection = computeCapitalProjection({ plan, opportunities: opportunitiesWithVerification() });
+  if (projection.allocations.length === 0) {
+    res.status(409).json({
+      error: 'Aucune opportunité VÉRIFIÉE avec un profil de rendement et une échéance future. La simulation ne peut pas démarrer.',
+      projection,
+    });
+    return;
+  }
+  const now = new Date();
+  const nowIso = now.toISOString();
+  for (const existing of store.simPositions) {
+    if (existing.userId === user.id && existing.status === 'ACTIVE') {
+      existing.status = 'STOPPED';
+      existing.exitValueUsdt = Number((existing.principalUsdt + existing.accruedUsdt).toFixed(2));
+      existing.exitedAtUtc = nowIso;
+      existing.exitReason = 'Remplacée par un nouveau démarrage de simulation';
+    }
+  }
+  for (const alloc of projection.allocations) {
+    store.simPositions.push({
+      id: `sim-${crypto.randomUUID()}`,
+      userId: user.id,
+      opportunityId: alloc.opportunityId,
+      title: alloc.title,
+      platform: alloc.platform,
+      principalUsdt: alloc.amountUsdt,
+      aprPct: alloc.aprPct,
+      lockDays: alloc.lockDays,
+      flexible: alloc.flexible,
+      status: 'ACTIVE',
+      startedAtUtc: nowIso,
+      lastAccrualAtUtc: nowIso,
+      accruedUsdt: 0,
+      exitValueUsdt: null,
+      exitedAtUtc: null,
+      exitReason: null,
+      isSimulationOnly: true,
+    });
+  }
+  pushCapitalAlert(
+    user,
+    'Simulation de capital démarrée',
+    `${projection.allocations.length} position(s) simulée(s) pour ${projection.allocations.reduce((acc, a) => acc + a.amountUsdt, 0).toFixed(2)} USDT placés. Aucun argent réel.`,
+    'INFO'
+  );
+  saveStore();
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'CAPITAL_SIMULATION_START',
+    'SUCCESS',
+    `${projection.allocations.length} position(s) simulée(s)`
+  );
+  res.json(buildCapitalSnapshot(user.id));
+});
+
+app.post('/api/v1/capital/simulate/accrue', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const now = new Date();
+  let changed = false;
+  store.simPositions = store.simPositions.map((position) => {
+    if (position.userId !== user.id || position.status !== 'ACTIVE') return position;
+    const accrued = accruePosition(position, now);
+    let next = accrued.position;
+    if (accrued.newlyAccruedUsdt > 0) changed = true;
+    if (next.status === 'MATURED') {
+      pushCapitalAlert(
+        user,
+        'Position simulée arrivée à échéance',
+        `${next.title} : verrou de ${next.lockDays} jours terminé. Capital + intérêts disponibles en simulation.`,
+        'INFO'
+      );
+      changed = true;
+    }
+    if (next.status === 'ACTIVE') {
+      const opp = store.opportunities.find((o) => o.id === next.opportunityId);
+      const guarded = checkTrustGuardrail(next, opp, now);
+      if (guarded.exited) {
+        next = guarded.position;
+        pushCapitalAlert(user, 'Sortie automatique (confiance)', `${next.title} : ${guarded.reason}`, 'WARNING');
+        appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_SIMULATION_AUTO_EXIT', 'SUCCESS', `${next.id} · ${next.exitReason}`);
+        changed = true;
+      }
+    }
+    return next;
+  });
+  if (changed) saveStore();
+  res.json(buildCapitalSnapshot(user.id));
+});
+
+app.post('/api/v1/capital/positions/:id/exit', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const now = new Date();
+  const index = store.simPositions.findIndex((p) => p.id === req.params.id && p.userId === user.id);
+  if (index < 0) {
+    res.status(404).json({ error: 'Position simulée introuvable.' });
+    return;
+  }
+  const preview = previewPosition(store.simPositions[index], now);
+  if (preview.status === 'STOPPED') {
+    res.status(409).json({ error: 'Cette position est déjà clôturée.' });
+    return;
+  }
+  store.simPositions[index] = {
+    ...preview,
+    status: 'STOPPED',
+    exitValueUsdt: Number((preview.principalUsdt + preview.accruedUsdt).toFixed(2)),
+    exitedAtUtc: now.toISOString(),
+    exitReason: 'Arrêt manuel',
+  };
+  pushCapitalAlert(
+    user,
+    'Position simulée clôturée',
+    `${preview.title} : arrêt manuel, ${(preview.principalUsdt + preview.accruedUsdt).toFixed(2)} USDT retournés en simulation.`,
+    'INFO'
+  );
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_SIMULATION_EXIT', 'SUCCESS', preview.id);
+  res.json(buildCapitalSnapshot(user.id));
+});
+
 app.get('/api/v1/missions', requireAuth, (req: AuthedRequest, res: Response) => {
   const now = Date.now();
   const missions = store.missions
@@ -2941,6 +3172,100 @@ app.post('/api/v1/internal/verification/refresh', async (req: Request, res: Resp
   );
 
   res.json({ refreshed: results.length, social: useSocial, results });
+});
+
+// SURVEILLANCE DU CAPITAL SIMULÉ (phase 10) — appelée par le cron (secret partagé).
+// Applique les intérêts courus, les sorties automatiques sur confiance dégradée
+// et, si `shockPct` est fourni (test de résistance), le seuil de perte du plan.
+app.post('/api/v1/internal/capital/monitor', (req: Request, res: Response) => {
+  // Même secret que le cron des scans : le Worker Cloudflare appelle cette
+  // route chaque heure avec l'en-tête x-scan-secret.
+  const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'SCAN_TRIGGER_SECRET absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-scan-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret de scan invalide.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as { shockPct?: unknown; asOfUtc?: unknown };
+  const now = new Date();
+  let asOf = now;
+  if (typeof body.asOfUtc === 'string') {
+    const parsed = new Date(body.asOfUtc);
+    const maxFuture = now.getTime() + 10 * 365 * 86400_000;
+    if (Number.isNaN(parsed.getTime()) || parsed.getTime() < now.getTime() - 86400_000 || parsed.getTime() > maxFuture) {
+      res.status(400).json({ error: 'asOfUtc invalide (date ISO, entre hier et +10 ans).' });
+      return;
+    }
+    asOf = parsed;
+  }
+  let shockPct = 0;
+  if (body.shockPct !== undefined && body.shockPct !== null) {
+    if (typeof body.shockPct !== 'number' || !Number.isFinite(body.shockPct) || body.shockPct < 0 || body.shockPct > 100) {
+      res.status(400).json({ error: 'shockPct invalide (0 à 100).' });
+      return;
+    }
+    shockPct = body.shockPct;
+  }
+
+  let processed = 0;
+  let accruedCount = 0;
+  let exitedTrust = 0;
+  let exitedShock = 0;
+  let matured = 0;
+
+  store.simPositions = store.simPositions.map((position) => {
+    if (position.status !== 'ACTIVE') return position;
+    processed += 1;
+    const user = store.users.find((u) => u.id === position.userId);
+    if (!user) return position;
+    const plan = store.capitalPlans.find((p) => p.userId === user.id);
+    const accrued = accruePosition(position, asOf);
+    let next = accrued.position;
+    if (accrued.newlyAccruedUsdt > 0) accruedCount += 1;
+    if (next.status === 'MATURED') {
+      matured += 1;
+      pushCapitalAlert(
+        user,
+        'Position simulée arrivée à échéance',
+        `${next.title} : verrou de ${next.lockDays} jours terminé. Capital + intérêts disponibles en simulation.`,
+        'INFO'
+      );
+    }
+    const opp = store.opportunities.find((o) => o.id === next.opportunityId);
+    const trustCheck = checkTrustGuardrail(next, opp, asOf);
+    if (trustCheck.exited) {
+      next = trustCheck.position;
+      exitedTrust += 1;
+      pushCapitalAlert(user, 'Sortie automatique (confiance)', `${next.title} : ${trustCheck.reason}`, 'WARNING');
+    } else if (next.status === 'ACTIVE' && shockPct > 0) {
+      const shockCheck = applyShockGuardrail(next, shockPct, plan?.stopLossPct ?? 10, asOf);
+      if (shockCheck.exited) {
+        next = shockCheck.position;
+        exitedShock += 1;
+        pushCapitalAlert(user, 'Sortie automatique (seuil de perte)', `${next.title} : ${shockCheck.reason}`, 'ERROR');
+      }
+    }
+    return next;
+  });
+
+  if (processed > 0) {
+    saveStore();
+    appendAuditEvent(
+      'system',
+      'internal:capital-monitor',
+      'CAPITAL_SIMULATION_MONITOR',
+      'SUCCESS',
+      `${processed} position(s), ${exitedTrust} sortie(s) confiance, ${exitedShock} sortie(s) seuil de perte, ${matured} échéance(s)`
+    );
+  }
+  res.json({ processed, accrued: accruedCount, exitedTrust, exitedShock, matured });
 });
 
 /**

@@ -58,6 +58,7 @@ export interface Translations {
     exchanges: string;
     transfers: string;
     portfolio: string;
+    capital: string;
     market: string;
     trading: string;
     reports: string;
@@ -171,6 +172,7 @@ const FR: Translations = {
     exchanges: 'Exchanges connectés',
     transfers: 'Centre de transferts',
     portfolio: 'Portefeuille & ledger',
+    capital: 'Capital & Revenu',
     market: 'Market Scanner',
     trading: 'Trading Lab',
     reports: 'Rapports & IA',
@@ -284,6 +286,7 @@ const EN: Translations = {
     exchanges: 'Connected Exchanges',
     transfers: 'Transfer Center',
     portfolio: 'Portfolio & Ledger',
+    capital: 'Capital & Income',
     market: 'Market Scanner',
     trading: 'Trading Lab',
     reports: 'Reports & AI',
@@ -394,6 +397,7 @@ const ES: Translations = {
     exchanges: 'Exchanges conectados',
     transfers: 'Centro de transferencias',
     portfolio: 'Cartera y ledger',
+    capital: 'Capital e ingresos',
     market: 'Escáner de mercado',
     trading: 'Laboratorio Trading',
     reports: 'Informes e IA',
@@ -504,6 +508,7 @@ const PT: Translations = {
     exchanges: 'Exchanges conectadas',
     transfers: 'Centro de transferências',
     portfolio: 'Portfólio e ledger',
+    capital: 'Capital e renda',
     market: 'Scanner de mercado',
     trading: 'Trading Lab',
     reports: 'Relatórios e IA',
@@ -615,6 +620,7 @@ const AR: Translations = {
     exchanges: 'المنصات المتصلة',
     transfers: 'مركز التحويلات',
     portfolio: 'المحفظة والسجل',
+    capital: 'رأس المال والدخل',
     market: 'ماسح السوق',
     trading: 'مختبر التداول',
     reports: 'التقارير والذكاء',

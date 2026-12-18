@@ -14,6 +14,7 @@ import {
   Moon,
   Settings,
   Sun,
+  TrendingUp,
   Wallet,
   X,
 } from 'lucide-react';
@@ -37,6 +38,7 @@ import { ExchangesView } from './components/ExchangesView';
 import { TransfersView } from './components/TransfersView';
 import { PortfolioView } from './components/PortfolioView';
 import { OpportunitiesView } from './components/OpportunitiesView';
+import { CapitalSimulationView } from './components/CapitalSimulationView';
 import { MissionsView } from './components/MissionsView';
 import { MarketScannerView } from './components/MarketScannerView';
 import { TradingLabView } from './components/TradingLabView';
@@ -316,6 +318,7 @@ export default function App() {
     { id: 'exchanges', label: t.nav.exchanges, icon: Link2 },
     { id: 'transfers', label: t.nav.transfers, icon: ArrowLeftRight },
     { id: 'portfolio', label: t.nav.portfolio, icon: Wallet },
+    { id: 'capital', label: t.nav.capital, icon: TrendingUp },
     { id: 'market', label: t.nav.market, icon: Activity },
     { id: 'trading', label: t.nav.trading, icon: FlaskConical },
     { id: 'reports', label: t.nav.reports, icon: FileBarChart2 },
@@ -510,6 +513,7 @@ export default function App() {
               onChanged={() => loadWorkspaceData().catch(() => {})}
             />
           )}
+          {activeTab === 'capital' && <CapitalSimulationView user={user} />}
           {activeTab === 'opportunities' && (
             <OpportunitiesView
               user={user}

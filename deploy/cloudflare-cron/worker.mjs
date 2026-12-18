@@ -15,9 +15,24 @@
  */
 
 const PATH = '/api/v1/internal/run-scheduled-scans';
+const MONITOR_PATH = '/api/v1/internal/capital/monitor';
 
 function trimmed(value) {
   return typeof value === 'string' ? value.replace(/\/+$/, '') : '';
+}
+
+async function callTarget(base, secret, path, body, successStatuses) {
+  const response = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'x-scan-secret': secret, 'content-type': 'application/json' },
+    body,
+  });
+  const text = await response.text();
+  return {
+    ok: successStatuses.includes(response.status),
+    status: response.status,
+    body: text.slice(0, 400),
+  };
 }
 
 async function trigger(env) {
@@ -27,16 +42,13 @@ async function trigger(env) {
     return { ok: false, status: 0, body: 'APP_URL ou SCAN_SECRET manquant dans le Worker.' };
   }
 
-  const response = await fetch(`${base}${PATH}`, {
-    method: 'POST',
-    headers: { 'x-scan-secret': secret, 'content-type': 'application/json' },
-    body: '{}',
-  });
-  const body = await response.text();
-
-  // 200 : scans passés. 409 : un scan tourne déjà, c'est un succès pour nous.
-  const ok = response.status === 200 || response.status === 409;
-  return { ok, status: response.status, body: body.slice(0, 400) };
+  // 1) Scans planifiés (200 : passés ; 409 : un scan tourne déjà).
+  const scans = await callTarget(base, secret, PATH, '{}', [200, 409]);
+  // 2) Surveillance du capital simulé : intérêts, sorties confiance/seuil.
+  const monitor = await callTarget(base, secret, MONITOR_PATH, '{}', [200]);
+  const ok = scans.ok && monitor.ok;
+  const body = JSON.stringify({ scans, monitor });
+  return { ok, status: scans.status === 200 || scans.status === 409 ? monitor.status : scans.status, body };
 }
 
 export default {
