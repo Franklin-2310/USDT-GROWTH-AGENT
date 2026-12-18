@@ -74,6 +74,8 @@ rappelé au démarrage.
 | `npm run test:phase3` | 30 contrôles : bougies réelles, ingestion sourcée, double confirmation e-mail, assistant sans clé, sync CCXT — **exige un serveur lancé sans fournisseur e-mail ni clé Gemini** |
 | `npm run test:i18n` | parité des cinq langues et sens d'écriture (aucun serveur requis) |
 | `npm run test:load` | charge légère : 50 requêtes simultanées, p95 et limiteur de débit — **exige un serveur lancé** |
+| `npm run test:phase9` | confiance et preuves : règles, scores, vérité sociale, validation des faits (aucun serveur requis) |
+| `npm run test:phase9:e2e` | recette de bout en bout de la phase 9 — **exige un serveur local lancé** et `INGEST_SECRET` |
 
 ```bash
 npm run build

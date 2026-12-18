@@ -298,6 +298,20 @@ avec `APP_BASE_URL` en alias, sans barre finale.
 
 ---
 
+## Phase 9 (produit) — Confiance et preuves (faite)
+
+Détail complet : [`docs/PHASE9-CONFIANCE.md`](./docs/PHASE9-CONFIANCE.md).
+
+- [x] Modèle de données : opportunité, preuve, règle (PASS/FAIL/UNKNOWN), verdict (VERIFIED / TO_VERIFY / SUSPICIOUS / FAKE / EXPIRED)
+- [x] Moteur de règles : source, échéance, gain, dépôt, texte anti-arnaque, marché, contrat, créateur, preuve de distribution
+- [x] Score de vérité sociale + risque d'arnaque (logique MIT du projet memecoin-discovery-engine, réécrite en TypeScript)
+- [x] Collecte réelle Bluesky + Mastodon + Lemmy, cache 10 min, échec d'une source isolé
+- [x] Ingestion étendue (`trustInputs`) et route interne `POST /api/v1/internal/verification/refresh`
+- [x] Interface : badge, filtre « Vérifiées », panneau règles / preuves / vérité sociale
+- [x] Recette : 43 contrôles unitaires, 18 contrôles de bout en bout, collecte réelle vérifiée
+
+---
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

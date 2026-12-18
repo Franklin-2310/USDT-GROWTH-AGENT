@@ -1,4 +1,4 @@
-import type { Opportunity } from '../src/types/domain.ts';
+import type { Opportunity, OpportunityTrustInputs } from '../src/types/domain.ts';
 
 /**
  * Ingestion d'opportunités vérifiées (import manuel, flux partenaire, scraping
@@ -41,6 +41,100 @@ function isoDate(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function boundedNumber(value: unknown, min: number, max: number): { ok: boolean; value?: number } {
+  if (value === undefined || value === null) return { ok: true };
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) return { ok: false };
+  return { ok: true, value };
+}
+
+function optionalBool(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'boolean') return `${field} doit être un booléen`;
+  return null;
+}
+
+/** Valide les faits optionnels utilisés par les règles de confiance (phase 9). */
+export function validateTrustInputs(
+  raw: unknown
+): { ok: true; value: OpportunityTrustInputs | undefined } | { ok: false; reason: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'trustInputs doit être un objet' };
+  const input = raw as Record<string, unknown>;
+  const result: OpportunityTrustInputs = {};
+
+  if (input.socialQuery !== undefined && input.socialQuery !== null) {
+    const query = str(input.socialQuery, 80);
+    if (!query || query.length < 3) return { ok: false, reason: 'trustInputs.socialQuery invalide (3 caractères minimum)' };
+    result.socialQuery = query;
+  }
+
+  if (input.market !== undefined && input.market !== null) {
+    if (typeof input.market !== 'object' || Array.isArray(input.market)) {
+      return { ok: false, reason: 'trustInputs.market doit être un objet' };
+    }
+    const m = input.market as Record<string, unknown>;
+    const market: NonNullable<OpportunityTrustInputs['market']> = {};
+    const checks: Array<[string, number, number]> = [
+      ['liquidityUsd', 0, 1e13],
+      ['liquidityChange5mPct', -100, 100000],
+      ['volume24hUsd', 0, 1e15],
+    ];
+    for (const [key, min, max] of checks) {
+      const check = boundedNumber(m[key], min, max);
+      if (!check.ok) return { ok: false, reason: `trustInputs.market.${key} invalide` };
+      if (check.value !== undefined) (market as Record<string, unknown>)[key] = check.value;
+    }
+    for (const key of ['liquidityLocked'] as const) {
+      const bad = optionalBool(m[key], `trustInputs.market.${key}`);
+      if (bad) return { ok: false, reason: bad };
+      if (typeof m[key] === 'boolean') market[key] = m[key] as boolean;
+    }
+    const sourceName = str(m.sourceName, 80);
+    if (sourceName) market.sourceName = sourceName;
+    const sourceUrl = str(m.sourceUrl, 400);
+    if (sourceUrl && !/^https:\/\/[^\s]+$/i.test(sourceUrl)) {
+      return { ok: false, reason: 'trustInputs.market.sourceUrl doit être une URL https' };
+    }
+    if (sourceUrl) market.sourceUrl = sourceUrl;
+    result.market = market;
+  }
+
+  if (input.contract !== undefined && input.contract !== null) {
+    if (typeof input.contract !== 'object' || Array.isArray(input.contract)) {
+      return { ok: false, reason: 'trustInputs.contract doit être un objet' };
+    }
+    const c = input.contract as Record<string, unknown>;
+    const contract: NonNullable<OpportunityTrustInputs['contract']> = {};
+    const chain = str(c.chain, 40);
+    if (chain) contract.chain = chain;
+    const address = str(c.address, 120);
+    if (address) {
+      if (!/^[a-zA-Z0-9:_-]{6,120}$/.test(address)) return { ok: false, reason: 'trustInputs.contract.address invalide' };
+      contract.address = address;
+    }
+    for (const key of ['verified', 'mintable', 'blacklist', 'proxy'] as const) {
+      const bad = optionalBool(c[key], `trustInputs.contract.${key}`);
+      if (bad) return { ok: false, reason: bad };
+      if (typeof c[key] === 'boolean') contract[key] = c[key] as boolean;
+    }
+    const numChecks: Array<[string, number, number]> = [
+      ['buyTaxPct', 0, 100],
+      ['sellTaxPct', 0, 100],
+      ['top10HoldersPct', 0, 100],
+      ['creatorAgeDays', 0, 100000],
+      ['creatorPrevRugCount', 0, 10000],
+    ];
+    for (const [key, min, max] of numChecks) {
+      const check = boundedNumber(c[key], min, max);
+      if (!check.ok) return { ok: false, reason: `trustInputs.contract.${key} invalide` };
+      if (check.value !== undefined) (contract as Record<string, unknown>)[key] = check.value;
+    }
+    result.contract = contract;
+  }
+
+  return { ok: true, value: Object.keys(result).length > 0 ? result : undefined };
 }
 
 export function validateOpportunityInput(raw: unknown): { ok: true; value: Opportunity } | { ok: false; reason: string } {
@@ -88,6 +182,9 @@ export function validateOpportunityInput(raw: unknown): { ok: true; value: Oppor
   const estimatedConversionCostUsdt = num(input.estimatedConversionCostUsdt);
   const netComputed =
     grossRewardUsdt - estimatedNetworkFeeUsdt - estimatedWithdrawFeeUsdt - estimatedConversionCostUsdt;
+
+  const trust = validateTrustInputs(input.trustInputs);
+  if (!trust.ok) return { ok: false, reason: trust.reason };
 
   const steps = Array.isArray(input.steps)
     ? input.steps.map((step) => str(step, 200)).filter((step): step is string => Boolean(step)).slice(0, 12)
@@ -138,6 +235,7 @@ export function validateOpportunityInput(raw: unknown): { ok: true; value: Oppor
         distributionProof: str(evidenceInput.distributionProof, 400) ?? null,
       },
       isDemo: false,
+      ...(trust.value ? { trustInputs: trust.value } : {}),
     },
   };
 }

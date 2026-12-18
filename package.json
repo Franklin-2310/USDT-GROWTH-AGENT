@@ -23,7 +23,9 @@
     "test:phase6": "tsx --env-file=.env tests/phase6_check.ts",
     "test:i18n": "tsx tests/phase7_i18n_check.ts",
     "test:load": "node tests/phase7_load_check.mjs",
-    "test:cron": "node deploy/cloudflare-cron/smoke.mjs"
+    "test:cron": "node deploy/cloudflare-cron/smoke.mjs",
+    "test:phase9": "tsx tests/phase9_trust_check.ts",
+    "test:phase9:e2e": "node tests/phase9_e2e_check.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

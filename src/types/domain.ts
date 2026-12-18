@@ -210,6 +210,105 @@ export interface OpportunityScoreBreakdown {
   deadline: number; // /5
 }
 
+export type TrustVerdict = 'VERIFIED' | 'TO_VERIFY' | 'SUSPICIOUS' | 'FAKE' | 'EXPIRED';
+export type TrustRuleStatus = 'PASS' | 'FAIL' | 'UNKNOWN';
+export type TrustRuleCategory = 'SOURCE' | 'DEADLINE' | 'REWARD' | 'DEPOSIT' | 'MARKET' | 'CONTRACT' | 'SOCIAL';
+
+export interface TrustRuleResult {
+  id: string;
+  label: string;
+  category: TrustRuleCategory;
+  status: TrustRuleStatus;
+  weight: number;
+  critical: boolean;
+  detail: string;
+  proofUrl: string | null;
+}
+
+export interface TrustProof {
+  id: string;
+  type: 'OFFICIAL_SOURCE' | 'MARKET_DATA' | 'ONCHAIN' | 'SOCIAL_MENTION';
+  title: string;
+  url: string | null;
+  capturedAtUtc: string;
+  excerpt: string;
+}
+
+export interface SocialSample {
+  source: 'BLUESKY' | 'MASTODON' | 'LEMMY';
+  author: string;
+  url: string;
+  createdAtUtc: string;
+  text: string;
+}
+
+export interface SocialSignal {
+  id: string;
+  label: string;
+  value: string;
+  risk: 'LOW' | 'MEDIUM' | 'HIGH';
+  detail: string;
+}
+
+export interface SocialSourceStatus {
+  source: SocialSample['source'];
+  ok: boolean;
+  count: number;
+  error: string | null;
+}
+
+export interface SocialTruthReport {
+  query: string;
+  collectedAtUtc: string;
+  sources: SocialSourceStatus[];
+  mentions: number;
+  uniqueAuthors: number;
+  spamRatio: number; // 0..1
+  burstRatio: number; // 0..1 (part des mentions dans la dernière heure)
+  suspiciousRatio: number; // 0..1
+  truthScore: number; // 0..100
+  scamRisk: number; // 0..100
+  verdict: 'REAL' | 'UNCERTAIN' | 'LIKELY_SCAM';
+  signals: SocialSignal[];
+  samples: SocialSample[];
+}
+
+/** Faits déclarés par la source ou l'import, utilisés par les règles de confiance. */
+export interface OpportunityTrustInputs {
+  socialQuery?: string;
+  market?: {
+    liquidityUsd?: number;
+    liquidityLocked?: boolean;
+    liquidityChange5mPct?: number;
+    volume24hUsd?: number;
+    sourceName?: string;
+    sourceUrl?: string;
+  };
+  contract?: {
+    chain?: string;
+    address?: string;
+    verified?: boolean;
+    mintable?: boolean;
+    blacklist?: boolean;
+    proxy?: boolean;
+    buyTaxPct?: number;
+    sellTaxPct?: number;
+    top10HoldersPct?: number;
+    creatorAgeDays?: number;
+    creatorPrevRugCount?: number;
+  };
+}
+
+export interface OpportunityVerification {
+  verdict: TrustVerdict;
+  trustScore: number; // 0..100
+  scamRisk: number; // 0..100
+  verifiedAtUtc: string;
+  rules: TrustRuleResult[];
+  proofs: TrustProof[];
+  social: SocialTruthReport | null;
+}
+
 export interface Opportunity {
   id: string;
   title: string;
@@ -234,6 +333,10 @@ export interface Opportunity {
   riskFlags: string[];
   evidence: EvidenceSnapshot;
   isDemo: boolean;
+  /** Faits déclarés (marché, contrat, sujet social) pour les règles de confiance. */
+  trustInputs?: OpportunityTrustInputs;
+  /** Rapport de confiance calculé par le serveur (règles + preuves + score social). */
+  verification?: OpportunityVerification;
   // Computed per-user dynamically on server:
   eligibility?: EligibilityStatus;
   eligibilityReason?: string;

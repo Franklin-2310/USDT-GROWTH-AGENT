@@ -35,6 +35,8 @@ import {
 import { runOpportunityScan } from './server/scanner.ts';
 import { isProviderSupported, syncExchangeBalances } from './server/exchangeSync.ts';
 import { ingestOpportunities } from './server/opportunityIngest.ts';
+import { buildVerification } from './server/trust.ts';
+import { collectSocialTruth } from './server/socialCollect.ts';
 import {
   isValidTelegramChatId,
   sendTelegramMessage,
@@ -2559,8 +2561,10 @@ function enrichOpportunitiesForUser(user: StoredUser): Opportunity[] {
       const elig = evaluateEligibility(opp, user);
       const score = computeOpportunityScore(opp, elig.status);
       const act = store.opportunityActions.find((a) => a.userId === user.id && a.opportunityId === opp.id);
+      const verification = opp.verification ?? buildVerification(opp, null);
       return {
         ...opp,
+        verification,
         eligibility: elig.status,
         eligibilityReason: elig.reason,
         score,
@@ -2836,6 +2840,12 @@ app.post('/api/v1/internal/ingest-opportunities', (req: Request, res: Response) 
 
   const result = ingestOpportunities(store.opportunities, req.body);
   if (result.accepted.length > 0) {
+    // Rapport de confiance initial (sans réseau) : les preuves statiques sont
+    // évaluées tout de suite, la collecte sociale passe par la route dédiée.
+    for (const accepted of result.accepted) {
+      const stored = store.opportunities.find((o) => o.id === accepted.id);
+      if (stored) stored.verification = buildVerification(stored, null);
+    }
     saveStore();
     appendAuditEvent(
       'system',
@@ -2854,6 +2864,83 @@ app.post('/api/v1/internal/ingest-opportunities', (req: Request, res: Response) 
     rejected: result.rejected,
     total: store.opportunities.length,
   });
+});
+
+// VÉRIFICATION DE CONFIANCE (phase 9) : collecte sociale + règles + preuves
+// Réservée au secret d'ingestion / de scan, comme l'import d'opportunités.
+app.post('/api/v1/internal/verification/refresh', async (req: Request, res: Response) => {
+  const secret = (process.env.INGEST_SECRET ?? process.env.SCAN_TRIGGER_SECRET)?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'INGEST_SECRET (ou SCAN_TRIGGER_SECRET) absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-ingest-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret d’ingestion invalide.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as { ids?: unknown; social?: unknown; bypassCache?: unknown };
+  const requestedIds = Array.isArray(body.ids)
+    ? body.ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : null;
+  const useSocial = body.social !== false;
+  const bypassCache = body.bypassCache === true;
+  const maxTargets = requestedIds ? 15 : 5;
+
+  let targets = requestedIds
+    ? store.opportunities.filter((o) => requestedIds.includes(o.id))
+    : store.opportunities.slice(0, maxTargets);
+  if (targets.length > maxTargets) targets = targets.slice(0, maxTargets);
+
+  if (targets.length === 0) {
+    res.status(404).json({ error: 'Aucune opportunité ciblée.' });
+    return;
+  }
+
+  const results: Array<{
+    id: string;
+    verdict: string;
+    trustScore: number;
+    scamRisk: number;
+    mentions: number | null;
+    sources: Array<{ source: string; ok: boolean; count: number; error: string | null }> | null;
+  }> = [];
+
+  for (const opp of targets) {
+    let social = null;
+    if (useSocial) {
+      const query = opp.trustInputs?.socialQuery || opp.protocolOrPlatform || opp.title;
+      try {
+        social = await collectSocialTruth(query, { bypassCache });
+      } catch (error) {
+        logError('verification:social', error);
+      }
+    }
+    const verification = buildVerification(opp, social, new Date());
+    opp.verification = verification;
+    results.push({
+      id: opp.id,
+      verdict: verification.verdict,
+      trustScore: verification.trustScore,
+      scamRisk: verification.scamRisk,
+      mentions: verification.social ? verification.social.mentions : null,
+      sources: verification.social ? verification.social.sources : null,
+    });
+  }
+
+  saveStore();
+  appendAuditEvent(
+    'system',
+    'internal:verification',
+    'OPPORTUNITY_VERIFICATION_REFRESH',
+    'SUCCESS',
+    `${results.length} opportunité(s) vérifiée(s), ${results.filter((r) => r.verdict === 'FAKE').length} rejetée(s) comme fausse(s)`
+  );
+
+  res.json({ refreshed: results.length, social: useSocial, results });
 });
 
 /**

@@ -11,12 +11,56 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatDateTime, formatMoney } from '../lib/api';
 import { getTranslations } from '../lib/i18n';
-import type { EligibilityStatus, Opportunity, UserProfile } from '../types/domain';
+import type { EligibilityStatus, Opportunity, TrustRuleStatus, TrustVerdict, UserProfile } from '../types/domain';
 
 interface OpportunitiesViewProps {
   user: UserProfile;
   opportunities: Opportunity[];
   onChanged: () => void;
+}
+
+function trustLabel(verdict?: TrustVerdict): string {
+  switch (verdict) {
+    case 'VERIFIED':
+      return 'Vérifiée';
+    case 'TO_VERIFY':
+      return 'À vérifier';
+    case 'SUSPICIOUS':
+      return 'Douteuse';
+    case 'FAKE':
+      return 'Fausse';
+    case 'EXPIRED':
+      return 'Expirée';
+    default:
+      return 'Non évaluée';
+  }
+}
+
+function trustColor(verdict?: TrustVerdict): string {
+  switch (verdict) {
+    case 'VERIFIED':
+      return 'text-[var(--status-confirmed)] border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/40';
+    case 'TO_VERIFY':
+      return 'text-[var(--status-pending)] border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/30';
+    case 'SUSPICIOUS':
+      return 'text-orange-700 dark:text-orange-300 border-orange-300 dark:border-orange-500/40 bg-orange-50 dark:bg-orange-950/30';
+    case 'FAKE':
+      return 'text-[var(--status-error)] border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30';
+    default:
+      return 'text-[var(--text-muted)] border-[var(--border-subtle)] bg-[var(--bg-elevated)]';
+  }
+}
+
+function ruleStatusColor(status: TrustRuleStatus): string {
+  if (status === 'PASS') return 'text-emerald-700 dark:text-emerald-400';
+  if (status === 'FAIL') return 'text-red-700 dark:text-red-400';
+  return 'text-amber-700 dark:text-amber-400';
+}
+
+function ruleStatusLabel(status: TrustRuleStatus): string {
+  if (status === 'PASS') return 'PASS';
+  if (status === 'FAIL') return 'FAIL';
+  return 'INCONNU';
 }
 
 function eligibilityColor(status?: EligibilityStatus): string {
@@ -37,7 +81,7 @@ function eligibilityColor(status?: EligibilityStatus): string {
 export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, opportunities, onChanged }) => {
   const t = getTranslations(user.language);
   const [query, setQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'ALL' | 'NO_DEPOSIT' | 'ELIGIBLE' | 'FOLLOWING'>('ALL');
+  const [filterMode, setFilterMode] = useState<'ALL' | 'NO_DEPOSIT' | 'ELIGIBLE' | 'TRUSTED' | 'FOLLOWING'>('ALL');
   const [selectedOpp, setSelectedOpp] = useState<Opportunity | null>(null);
   const [sortBy, setSortBy] = useState<'SCORE' | 'NET_VALUE' | 'DEADLINE'>('SCORE');
   const [actionBusy, setActionBusy] = useState(false);
@@ -51,6 +95,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
         }
         if (filterMode === 'NO_DEPOSIT' && o.requiresDeposit) return false;
         if (filterMode === 'ELIGIBLE' && o.eligibility !== 'CONFIRMED') return false;
+        if (filterMode === 'TRUSTED' && o.verification?.verdict !== 'VERIFIED') return false;
         if (filterMode === 'FOLLOWING' && o.userAction !== 'FOLLOWING') return false;
         return true;
       })
@@ -106,6 +151,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
               { id: 'ALL', label: 'Toutes' },
               { id: 'NO_DEPOSIT', label: 'Sans dépôt' },
               { id: 'ELIGIBLE', label: 'Éligibles' },
+              { id: 'TRUSTED', label: 'Vérifiées' },
               { id: 'FOLLOWING', label: 'Suivies' },
             ] as const).map((tab) => (
               <button
@@ -167,6 +213,16 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
                     <p className={`text-xs font-semibold ${eligibilityColor(opp.eligibility)}`}>
                       {opp.eligibility}
                     </p>
+                    <span
+                      className={`mt-1 inline-block px-2 py-0.5 rounded-full border text-[10px] font-semibold ${trustColor(opp.verification?.verdict)}`}
+                    >
+                      {trustLabel(opp.verification?.verdict)} · {opp.verification?.trustScore ?? 0}/100
+                    </span>
+                    {(opp.verification?.scamRisk ?? 0) > 0 && (
+                      <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                        Risque arnaque {opp.verification?.scamRisk}/100
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -186,8 +242,11 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
                     <span className="text-[var(--text-secondary)]">{opp.effortMinutes} min · {opp.requiresKyc ? 'KYC requis' : 'Sans KYC'}</span>
                   </div>
                   <div>
-                    <span className="text-[var(--text-muted)] block">Vérifié le</span>
-                    <span className="font-mono text-[var(--text-secondary)]">{opp.evidence.capturedAtUtc.slice(0, 10)}</span>
+                    <span className="text-[var(--text-muted)] block">Confiance / preuves</span>
+                    <span className="font-mono text-[var(--text-secondary)]">
+                      {opp.verification ? `${opp.verification.rules.filter((r) => r.status === 'PASS').length}/${opp.verification.rules.length} règles` : 'à calculer'}
+                      {opp.verification?.social ? ` · ${opp.verification.social.mentions} mention(s)` : ''}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -264,6 +323,89 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
                 </a>
               </div>
             </div>
+
+            {selectedOpp.verification && (
+              <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--text-primary)]">Confiance et preuves (phase 9)</span>
+                  <span className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${trustColor(selectedOpp.verification.verdict)}`}>
+                    {trustLabel(selectedOpp.verification.verdict)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 tabular-nums text-[var(--text-secondary)]">
+                  <div>
+                    <span className="text-[var(--text-muted)] block">Score de confiance</span>
+                    <span className="font-mono font-semibold text-[var(--text-primary)]">{selectedOpp.verification.trustScore}/100</span>
+                  </div>
+                  <div>
+                    <span className="text-[var(--text-muted)] block">Risque d’arnaque</span>
+                    <span className="font-mono font-semibold text-[var(--text-primary)]">{selectedOpp.verification.scamRisk}/100</span>
+                  </div>
+                  <div>
+                    <span className="text-[var(--text-muted)] block">Dernière vérification</span>
+                    <span className="font-mono text-[var(--text-secondary)]">{selectedOpp.verification.verifiedAtUtc.slice(0, 16).replace('T', ' ')}</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="font-semibold text-[var(--text-primary)]">Règles</p>
+                  {selectedOpp.verification.rules.map((rule) => (
+                    <div key={rule.id} className="flex items-start justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5">
+                      <div>
+                        <span className="text-[var(--text-primary)]">{rule.label}</span>
+                        <p className="text-[var(--text-muted)]">{rule.detail}</p>
+                      </div>
+                      <span className={`font-mono text-[10px] font-bold shrink-0 ${ruleStatusColor(rule.status)}`}>{ruleStatusLabel(rule.status)}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="font-semibold text-[var(--text-primary)]">Preuves ({selectedOpp.verification.proofs.length})</p>
+                  {selectedOpp.verification.proofs.map((proof) => (
+                    <div key={proof.id} className="border-t border-[var(--border-subtle)] pt-1.5">
+                      <p className="text-[var(--text-primary)] font-medium">{proof.title}</p>
+                      {proof.url && (
+                        <a
+                          href={proof.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[var(--accent-secondary)] hover:underline"
+                        >
+                          <span>{proof.url.slice(0, 70)}{proof.url.length > 70 ? '…' : ''}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {proof.excerpt && <p className="text-[var(--text-muted)] italic line-clamp-2">« {proof.excerpt} »</p>}
+                    </div>
+                  ))}
+                </div>
+
+                {selectedOpp.verification.social && (
+                  <div className="space-y-1.5">
+                    <p className="font-semibold text-[var(--text-primary)]">Vérité sociale — « {selectedOpp.verification.social.query} »</p>
+                    <p className="text-[var(--text-secondary)]">
+                      {selectedOpp.verification.social.mentions} mention(s), {selectedOpp.verification.social.uniqueAuthors} auteur(s), indice de vérité {selectedOpp.verification.social.truthScore}/100, risque d’arnaque {selectedOpp.verification.social.scamRisk}/100.
+                    </p>
+                    <div className="space-y-1">
+                      {selectedOpp.verification.social.signals.map((sig) => (
+                        <div key={sig.id} className="flex items-start justify-between gap-2">
+                          <span className="text-[var(--text-secondary)]">{sig.label} : {sig.value} — <span className="text-[var(--text-muted)]">{sig.detail}</span></span>
+                          <span className={`font-mono text-[10px] font-bold shrink-0 ${sig.risk === 'HIGH' ? 'text-red-600 dark:text-red-400' : sig.risk === 'MEDIUM' ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}>{sig.risk}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="space-y-1">
+                      {selectedOpp.verification.social.sources.map((src) => (
+                        <span key={src.source} className={`inline-block mr-2 text-[10px] ${src.ok ? 'text-[var(--text-muted)]' : 'text-amber-700 dark:text-amber-400'}`}>
+                          {src.source} : {src.ok ? `${src.count} résultat(s)` : `indisponible (${src.error ?? 'erreur'})`}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3 text-xs">
               <div className="flex items-center justify-between">
