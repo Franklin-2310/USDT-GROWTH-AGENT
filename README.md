@@ -78,6 +78,8 @@ rappelé au démarrage.
 | `npm run test:phase9:e2e` | recette de bout en bout de la phase 9 — **exige un serveur local lancé** et `INGEST_SECRET` |
 | `npm run test:phase10` | simulation de capital : plan, répartition, projection, intérêts, garde-fous (aucun serveur requis) |
 | `npm run test:phase10:e2e` | recette de bout en bout de la phase 10 — **exige un serveur local lancé** et `SCAN_TRIGGER_SECRET` |
+| `npm run test:phase11` | robots simulés : modèles, signaux, backtest, porte, tick papier, limites, arrêt d'urgence (aucun serveur requis) |
+| `npm run test:phase11:e2e` | recette de bout en bout de la phase 11 sur bougies réelles — **exige un serveur local lancé**, `SCAN_TRIGGER_SECRET` et Internet |
 
 ```bash
 npm run build

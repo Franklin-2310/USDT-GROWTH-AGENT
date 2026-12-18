@@ -16,6 +16,7 @@
 
 const PATH = '/api/v1/internal/run-scheduled-scans';
 const MONITOR_PATH = '/api/v1/internal/capital/monitor';
+const BOTS_PATH = '/api/v1/internal/bots/tick';
 
 function trimmed(value) {
   return typeof value === 'string' ? value.replace(/\/+$/, '') : '';
@@ -46,9 +47,12 @@ async function trigger(env) {
   const scans = await callTarget(base, secret, PATH, '{}', [200, 409]);
   // 2) Surveillance du capital simulé : intérêts, sorties confiance/seuil.
   const monitor = await callTarget(base, secret, MONITOR_PATH, '{}', [200]);
-  const ok = scans.ok && monitor.ok;
-  const body = JSON.stringify({ scans, monitor });
-  return { ok, status: scans.status === 200 || scans.status === 409 ? monitor.status : scans.status, body };
+  // 3) Robots simulés : un tick sur les prix réels pour chaque robot en cours.
+  const bots = await callTarget(base, secret, BOTS_PATH, '{}', [200]);
+  const ok = scans.ok && monitor.ok && bots.ok;
+  const body = JSON.stringify({ scans, monitor, bots });
+  const firstBad = [scans, monitor, bots].find((call) => !call.ok);
+  return { ok, status: firstBad ? firstBad.status : 200, body };
 }
 
 export default {

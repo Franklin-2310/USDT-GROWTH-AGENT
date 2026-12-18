@@ -13,6 +13,9 @@ import type {
   AlertItem,
   AuditEvent,
   BacktestRun,
+  BotBacktest,
+  BotRun,
+  BotTrade,
   CapitalPlan,
   ExchangeConnection,
   JobRunReport,
@@ -106,6 +109,9 @@ export interface StoreState {
   opportunityActions: OpportunityActionRecord[];
   capitalPlans: CapitalPlan[];
   simPositions: SimulatedPosition[];
+  botBacktests: BotBacktest[];
+  botRuns: BotRun[];
+  botTrades: BotTrade[];
   missions: MissionTask[];
   backtests: BacktestRun[];
   paperOrders: PaperOrder[];
@@ -370,6 +376,9 @@ const TABLE_NAMES = [
   'opportunityActions',
   'capitalPlans',
   'simPositions',
+  'botBacktests',
+  'botRuns',
+  'botTrades',
   'missions',
   'backtests',
   'paperOrders',
@@ -395,6 +404,9 @@ function createEmptyState(): StoreState {
     opportunityActions: [],
     capitalPlans: [],
     simPositions: [],
+    botBacktests: [],
+    botRuns: [],
+    botTrades: [],
     missions: [],
     backtests: [],
     paperOrders: [],

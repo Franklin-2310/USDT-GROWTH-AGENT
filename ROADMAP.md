@@ -327,6 +327,21 @@ Détail complet : [`docs/PHASE10-CAPITAL.md`](./docs/PHASE10-CAPITAL.md).
 
 ---
 
+## Phase 11 (produit) — Robots de trading en simulation (faite)
+
+Détail complet : [`docs/PHASE11-ROBOTS.md`](./docs/PHASE11-ROBOTS.md).
+
+- [x] Moteur autonome `server/botEngine.ts` : trois modèles (`PRUDENT`, `BALANCED`, `AGGRESSIVE`), signaux RSI / EMA / MACD, frais et glissement
+- [x] Backtest sur bougies réelles Binance : stop-loss, take-profit, signal inverse, courbe de valeur, métriques
+- [x] Porte d'activation : un backtest validé (même modèle, marché, unité de temps) est exigé avant tout démarrage
+- [x] Paper trading par ticks : achat, prise de bénéfice, stop-loss, plafond de trades du jour, limite de perte journalière
+- [x] Arrêt manuel et arrêt d'urgence, alertes `BOT_EVENT`, journal d'audit, tables `botBacktests` / `botRuns` / `botTrades`
+- [x] Routes `/api/v1/bots*` + tick interne `POST /api/v1/internal/bots/tick` appelé par le Worker Cloudflare
+- [x] Écran « Robots » (5 langues pour la navigation)
+- [x] Recette : 46 contrôles unitaires, 30 contrôles de bout en bout, smoke test Worker 7/7
+
+---
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

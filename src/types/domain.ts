@@ -478,6 +478,111 @@ export interface PaperOrder {
   isSimulationOnly: true;
 }
 
+export type BotModelId = 'PRUDENT' | 'BALANCED' | 'AGGRESSIVE';
+
+export interface BotModelSpec {
+  id: BotModelId;
+  name: string;
+  subtitle: string;
+  description: string;
+  strategyName: 'RSI_MEAN_REVERSION' | 'EMA_CROSS_20_50' | 'MACD_MOMENTUM';
+  positionPct: number; // part du capital virtuel engagée par position
+  stopLossPct: number;
+  takeProfitPct: number;
+  dailyLossLimitPct: number; // perte journalière maximale avant arrêt des entrées
+  maxTradesPerDay: number;
+  feePct: number;
+  slippagePct: number;
+  timeframe: '1h' | '4h' | '1d';
+  minTrades: number;
+  minProfitFactor: number;
+  maxBacktestDrawdownPct: number;
+}
+
+export interface BotBacktest {
+  id: string;
+  userId: string;
+  modelId: BotModelId;
+  modelName: string;
+  symbol: string;
+  timeframe: '1h' | '4h' | '1d';
+  periodDays: number;
+  virtualCapitalUsdt: number;
+  feePct: number;
+  slippagePct: number;
+  finalEquityUsdt: number;
+  netPnlUsdt: number;
+  netPnlPct: number;
+  maxDrawdownPct: number;
+  profitFactor: number;
+  winRatePct: number;
+  tradesCount: number;
+  equityCurve: Array<{ index: number; timestampUtc: string; equity: number }>;
+  passed: boolean;
+  gateReasons: string[];
+  createdAtUtc: string;
+  isSimulationOnly: true;
+}
+
+export interface BotRun {
+  id: string;
+  userId: string;
+  modelId: BotModelId;
+  modelName: string;
+  symbol: string;
+  timeframe: '1h' | '4h' | '1d';
+  virtualCapitalUsdt: number;
+  cashUsdt: number;
+  quantity: number;
+  entryPrice: number | null;
+  entryFeeUsdt: number;
+  lastPriceUsdt: number | null;
+  status: 'RUNNING' | 'STOPPED' | 'KILLED';
+  stopReason: string | null;
+  startedAtUtc: string;
+  lastTickAtUtc: string | null;
+  dayKey: string;
+  tradesToday: number;
+  dayRealizedPnlUsdt: number;
+  dailyLossHaltedDay: string | null;
+  realizedPnlUsdt: number;
+  feesPaidUsdt: number;
+  peakEquityUsdt: number;
+  backtestId: string | null;
+  guardrails: {
+    positionPct: number;
+    stopLossPct: number;
+    takeProfitPct: number;
+    dailyLossLimitPct: number;
+    maxTradesPerDay: number;
+  };
+  isSimulationOnly: true;
+}
+
+export interface BotTrade {
+  id: string;
+  userId: string;
+  runId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  price: number;
+  feeUsdt: number;
+  pnlUsdt: number | null;
+  reason: string;
+  executedAtUtc: string;
+  isSimulationOnly: true;
+}
+
+export interface BotWorkspaceSnapshot {
+  models: BotModelSpec[];
+  backtests: BotBacktest[];
+  runs: BotRun[];
+  trades: BotTrade[];
+  disclaimer: string;
+  isSimulationOnly: true;
+}
+
 export interface AlertItem {
   id: string;
   userId: string;
@@ -488,7 +593,8 @@ export interface AlertItem {
     | 'REWARD_RECEIVED'
     | 'SYNC_FAILED'
     | 'DAILY_SUMMARY'
-    | 'CAPITAL_EVENT';
+    | 'CAPITAL_EVENT'
+    | 'BOT_EVENT';
   title: string;
   message: string;
   severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED';

@@ -32,6 +32,7 @@ export type NavTabId =
   | 'missions'
   | 'market'
   | 'trading'
+  | 'bots'
   | 'reports'
   | 'settings';
 

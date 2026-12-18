@@ -37,6 +37,15 @@ import { isProviderSupported, syncExchangeBalances } from './server/exchangeSync
 import { ingestOpportunities } from './server/opportunityIngest.ts';
 import { buildVerification } from './server/trust.ts';
 import { collectSocialTruth } from './server/socialCollect.ts';
+import { fetchKlines } from './server/marketData.ts';
+import {
+  BOT_DISCLAIMER,
+  BOT_MODEL_LIST,
+  botModelById,
+  runBotBacktest,
+  stopBotRun,
+  tickBotRun,
+} from './server/botEngine.ts';
 import {
   accruePosition,
   applyShockGuardrail,
@@ -114,6 +123,7 @@ import {
   runResearchAssistant,
 } from './server/gemini.ts';
 import type {
+  BotWorkspaceSnapshot,
   CapitalSimulationSummary,
   ExchangeConnection,
   ExchangeProviderId,
@@ -1442,6 +1452,9 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.opportunityActions = store.opportunityActions.filter((x) => x.userId !== uid);
   store.capitalPlans = store.capitalPlans.filter((x) => x.userId !== uid);
   store.simPositions = store.simPositions.filter((x) => x.userId !== uid);
+  store.botBacktests = store.botBacktests.filter((x) => x.userId !== uid);
+  store.botRuns = store.botRuns.filter((x) => x.userId !== uid);
+  store.botTrades = store.botTrades.filter((x) => x.userId !== uid);
   store.missions = store.missions.filter((x) => x.userId !== uid);
   store.backtests = store.backtests.filter((x) => x.userId !== uid);
   store.paperOrders = store.paperOrders.filter((x) => x.userId !== uid);
@@ -2980,6 +2993,284 @@ app.delete('/api/v1/trading/lab', requireAuth, (req: AuthedRequest, res: Respons
 });
 
 // ==========================================
+// ROBOTS DE TRADING EN SIMULATION (phase 11)
+// Aucun ordre réel : backtest + paper trading sur bougies publiques.
+// ==========================================
+const BOT_SYMBOL_PATTERN = /^[A-Z0-9]{2,12}\/[A-Z0-9]{2,12}$/;
+
+function normalizeBotSymbol(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  return BOT_SYMBOL_PATTERN.test(value) ? value : 'BTC/USDT';
+}
+
+function botTimeframe(raw: unknown, fallback: '1h' | '4h' | '1d'): '1h' | '4h' | '1d' {
+  return raw === '1h' || raw === '4h' || raw === '1d' ? raw : fallback;
+}
+
+function botCandleLimit(timeframe: '1h' | '4h' | '1d', periodDays: number): number {
+  const hoursPerCandle = timeframe === '1h' ? 1 : timeframe === '4h' ? 4 : 24;
+  const needed = Math.ceil((periodDays * 24) / hoursPerCandle) + 70;
+  return Math.max(80, Math.min(1000, needed));
+}
+
+function buildBotSnapshot(userId: string): BotWorkspaceSnapshot {
+  const runIds = new Set(store.botRuns.filter((r) => r.userId === userId).map((r) => r.id));
+  return {
+    models: BOT_MODEL_LIST,
+    backtests: store.botBacktests.filter((b) => b.userId === userId).slice(0, 30),
+    runs: store.botRuns.filter((r) => r.userId === userId).slice(0, 20),
+    trades: store.botTrades.filter((t) => t.userId === userId && runIds.has(t.runId)).slice(0, 150),
+    disclaimer: BOT_DISCLAIMER,
+    isSimulationOnly: true,
+  };
+}
+
+function pushBotAlert(
+  user: StoredUser,
+  title: string,
+  message: string,
+  severity: 'INFO' | 'WARNING' | 'ERROR' | 'CONFIRMED'
+): void {
+  store.alerts.unshift({
+    id: `alt-${crypto.randomUUID()}`,
+    userId: user.id,
+    type: 'BOT_EVENT',
+    title,
+    message,
+    severity,
+    read: false,
+    createdAtUtc: new Date().toISOString(),
+    isDemo: user.isDemo,
+  });
+}
+
+app.get('/api/v1/bots', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(buildBotSnapshot(req.user!.id));
+});
+
+app.post('/api/v1/bots/backtests', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const model = botModelById(body.modelId);
+  if (!model) {
+    res.status(400).json({ error: 'Modèle inconnu (PRUDENT, BALANCED ou AGGRESSIVE).' });
+    return;
+  }
+  const symbol = normalizeBotSymbol(body.symbol);
+  const timeframe = botTimeframe(body.timeframe, model.timeframe);
+  const periodDays = Math.max(7, Math.min(180, Math.round(Number(body.periodDays ?? 60) || 60)));
+  const capital = Math.max(10, Math.min(1_000_000, Number(body.virtualCapitalUsdt ?? 100) || 100));
+  const limit = botCandleLimit(timeframe, periodDays);
+
+  let candles;
+  try {
+    candles = await fetchKlines(symbol, timeframe, limit);
+  } catch {
+    candles = null;
+  }
+  if (!candles || candles.length < 60) {
+    res.status(503).json({ error: 'Données de marché réelles indisponibles pour ce symbole. Backtest refusé (aucune donnée inventée).' });
+    return;
+  }
+
+  const { backtest } = runBotBacktest({
+    userId: req.user!.id,
+    model,
+    symbol,
+    timeframe,
+    periodDays,
+    virtualCapitalUsdt: capital,
+    candles,
+  });
+  store.botBacktests.unshift(backtest);
+  const mine = store.botBacktests.filter((b) => b.userId === req.user!.id);
+  if (mine.length > 50) {
+    const excess = new Set(mine.slice(50).map((b) => b.id));
+    store.botBacktests = store.botBacktests.filter((b) => !excess.has(b.id));
+  }
+  saveStore();
+  appendAuditEvent(
+    req.user!.id,
+    maskEmail(req.user!.email),
+    'BOT_BACKTEST',
+    'SUCCESS',
+    `${model.name} sur ${symbol} ${timeframe} : ${backtest.netPnlPct} % (${backtest.passed ? 'validé' : 'refusé'})`
+  );
+  res.status(201).json({ backtest, snapshot: buildBotSnapshot(req.user!.id) });
+});
+
+app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const model = botModelById(body.modelId);
+  if (!model) {
+    res.status(400).json({ error: 'Modèle inconnu (PRUDENT, BALANCED ou AGGRESSIVE).' });
+    return;
+  }
+  const symbol = normalizeBotSymbol(body.symbol);
+  const timeframe = botTimeframe(body.timeframe, model.timeframe);
+  const passed = store.botBacktests.find(
+    (b) => b.userId === user.id && b.modelId === model.id && b.symbol === symbol && b.timeframe === timeframe && b.passed
+  );
+  if (!passed) {
+    res.status(409).json({
+      error: `Aucun backtest réussi pour ${model.name} sur ${symbol} (${timeframe}). Lancez d’abord un backtest validé.`,
+    });
+    return;
+  }
+  const capital = Math.max(10, Math.min(1_000_000, Number(body.virtualCapitalUsdt ?? passed.virtualCapitalUsdt) || 100));
+  const nowIso = new Date().toISOString();
+  const run = {
+    id: `bot-${crypto.randomUUID()}`,
+    userId: user.id,
+    modelId: model.id,
+    modelName: model.name,
+    symbol,
+    timeframe,
+    virtualCapitalUsdt: capital,
+    cashUsdt: capital,
+    quantity: 0,
+    entryPrice: null,
+    entryFeeUsdt: 0,
+    lastPriceUsdt: null,
+    status: 'RUNNING' as const,
+    stopReason: null,
+    startedAtUtc: nowIso,
+    lastTickAtUtc: null,
+    dayKey: nowIso.slice(0, 10),
+    tradesToday: 0,
+    dayRealizedPnlUsdt: 0,
+    dailyLossHaltedDay: null,
+    realizedPnlUsdt: 0,
+    feesPaidUsdt: 0,
+    peakEquityUsdt: capital,
+    backtestId: passed.id,
+    guardrails: {
+      positionPct: model.positionPct,
+      stopLossPct: model.stopLossPct,
+      takeProfitPct: model.takeProfitPct,
+      dailyLossLimitPct: model.dailyLossLimitPct,
+      maxTradesPerDay: model.maxTradesPerDay,
+    },
+    isSimulationOnly: true as const,
+  };
+  store.botRuns.unshift(run);
+  pushBotAlert(user, 'Robot simulé démarré', `${model.name} sur ${symbol} (${timeframe}) avec ${capital} USDT virtuels. Aucun ordre réel.`, 'INFO');
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'BOT_RUN_START', 'SUCCESS', `${model.name} ${symbol} ${timeframe}`);
+  res.status(201).json({ run, snapshot: buildBotSnapshot(user.id) });
+});
+
+app.post('/api/v1/bots/runs/:id/tick', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const index = store.botRuns.findIndex((r) => r.id === req.params.id && r.userId === user.id);
+  if (index < 0) {
+    res.status(404).json({ error: 'Robot simulé introuvable.' });
+    return;
+  }
+  const run = store.botRuns[index];
+  if (run.status !== 'RUNNING') {
+    res.status(409).json({ error: 'Ce robot est arrêté.' });
+    return;
+  }
+  const model = botModelById(run.modelId);
+  if (!model) {
+    res.status(500).json({ error: 'Modèle du robot introuvable.' });
+    return;
+  }
+  let candles;
+  try {
+    candles = await fetchKlines(run.symbol, run.timeframe, 200);
+  } catch {
+    candles = null;
+  }
+  if (!candles || candles.length < 60) {
+    res.status(503).json({ error: 'Prix réels indisponibles pour ce symbole. Tick refusé (aucune donnée inventée).' });
+    return;
+  }
+  const wasHalted = run.dailyLossHaltedDay;
+  const result = tickBotRun({ run, model, candles });
+  store.botRuns[index] = result.run;
+  if (result.trades.length > 0) store.botTrades.unshift(...result.trades);
+  if (result.run.dailyLossHaltedDay && result.run.dailyLossHaltedDay !== wasHalted) {
+    pushBotAlert(user, 'Limite de perte journalière atteinte', `${model.name} sur ${run.symbol} : nouvelles entrées bloquées jusqu’à demain (simulation).`, 'WARNING');
+  }
+  const mineRuns = new Set(store.botRuns.filter((r) => r.userId === user.id).map((r) => r.id));
+  const mineTrades = store.botTrades.filter((t) => t.userId === user.id && mineRuns.has(t.runId));
+  if (mineTrades.length > 500) {
+    const excess = new Set(mineTrades.slice(500).map((t) => t.id));
+    store.botTrades = store.botTrades.filter((t) => !excess.has(t.id));
+  }
+  saveStore();
+  res.json({
+    run: result.run,
+    trades: result.trades,
+    signal: result.signal,
+    price: result.price,
+    equityUsdt: result.equityUsdt,
+    snapshot: buildBotSnapshot(user.id),
+  });
+});
+
+app.post('/api/v1/bots/runs/:id/stop', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const index = store.botRuns.findIndex((r) => r.id === req.params.id && r.userId === user.id);
+  if (index < 0) {
+    res.status(404).json({ error: 'Robot simulé introuvable.' });
+    return;
+  }
+  const run = store.botRuns[index];
+  if (run.status !== 'RUNNING') {
+    res.status(409).json({ error: 'Ce robot est déjà arrêté.' });
+    return;
+  }
+  const model = botModelById(run.modelId);
+  if (!model) {
+    res.status(500).json({ error: 'Modèle du robot introuvable.' });
+    return;
+  }
+  let price = run.lastPriceUsdt ?? run.entryPrice;
+  try {
+    const candles = await fetchKlines(run.symbol, run.timeframe, 100);
+    if (candles && candles.length > 0) price = candles[candles.length - 1].close;
+  } catch {
+    // On garde le dernier prix connu si le marché est injoignable.
+  }
+  const result = stopBotRun({ run, model, price, reason: 'Arrêt manuel', status: 'STOPPED' });
+  store.botRuns[index] = result.run;
+  if (result.trades.length > 0) store.botTrades.unshift(...result.trades);
+  pushBotAlert(user, 'Robot simulé arrêté', `${model.name} sur ${run.symbol} : arrêt manuel.`, 'INFO');
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'BOT_RUN_STOP', 'SUCCESS', run.id);
+  res.json({ snapshot: buildBotSnapshot(user.id) });
+});
+
+app.post('/api/v1/bots/emergency-stop', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  let stopped = 0;
+  store.botRuns = store.botRuns.map((run) => {
+    if (run.userId !== user.id || run.status !== 'RUNNING') return run;
+    const model = botModelById(run.modelId);
+    if (!model) return run;
+    const result = stopBotRun({
+      run,
+      model,
+      price: run.lastPriceUsdt ?? run.entryPrice,
+      reason: 'Arrêt d’urgence',
+      status: 'KILLED',
+    });
+    if (result.trades.length > 0) store.botTrades.unshift(...result.trades);
+    stopped += 1;
+    return result.run;
+  });
+  if (stopped > 0) {
+    pushBotAlert(user, 'Arrêt d’urgence des robots', `${stopped} robot(s) simulé(s) arrêté(s) et position(s) clôturée(s).`, 'WARNING');
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'BOT_EMERGENCY_STOP', 'SUCCESS', `${stopped} robot(s)`);
+  }
+  res.json({ stopped, snapshot: buildBotSnapshot(user.id) });
+});
+
+// ==========================================
 // REPORTS, ALERTS, AUDIT, RISK SCAN & GEMINI ASSISTANT
 // ==========================================
 // ==========================================
@@ -3172,6 +3463,70 @@ app.post('/api/v1/internal/verification/refresh', async (req: Request, res: Resp
   );
 
   res.json({ refreshed: results.length, social: useSocial, results });
+});
+
+// TICK DES ROBOTS SIMULÉS (phase 11) — appelé par le cron (secret partagé).
+// Lit les prix réels une fois par couple symbole/unité de temps, puis avance
+// chaque robot en cours : signal, stop-loss, take-profit, limites du jour.
+app.post('/api/v1/internal/bots/tick', async (req: Request, res: Response) => {
+  const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'SCAN_TRIGGER_SECRET absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-scan-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret de scan invalide.' });
+    return;
+  }
+
+  const cacheKey = (symbol: string, timeframe: string) => `${symbol}:${timeframe}`;
+  const candleCache = new Map<string, Awaited<ReturnType<typeof fetchKlines>>>();
+  let processed = 0;
+  let traded = 0;
+  let failed = 0;
+
+  for (let i = 0; i < store.botRuns.length && processed < 30; i += 1) {
+    const run = store.botRuns[i];
+    if (run.status !== 'RUNNING') continue;
+    const model = botModelById(run.modelId);
+    if (!model) continue;
+    processed += 1;
+    const key = cacheKey(run.symbol, run.timeframe);
+    if (!candleCache.has(key)) {
+      let candles = null;
+      try {
+        candles = await fetchKlines(run.symbol, run.timeframe, 200);
+      } catch {
+        candles = null;
+      }
+      candleCache.set(key, candles && candles.length >= 60 ? candles : null);
+    }
+    const candles = candleCache.get(key);
+    if (!candles) {
+      failed += 1;
+      continue;
+    }
+    const user = store.users.find((u) => u.id === run.userId);
+    const wasHalted = run.dailyLossHaltedDay;
+    const result = tickBotRun({ run, model, candles });
+    store.botRuns[i] = result.run;
+    if (result.trades.length > 0) {
+      store.botTrades.unshift(...result.trades);
+      traded += result.trades.length;
+    }
+    if (user && result.run.dailyLossHaltedDay && result.run.dailyLossHaltedDay !== wasHalted) {
+      pushBotAlert(user, 'Limite de perte journalière atteinte', `${model.name} sur ${run.symbol} : nouvelles entrées bloquées jusqu’à demain (simulation).`, 'WARNING');
+    }
+  }
+
+  if (processed > 0) {
+    saveStore();
+    appendAuditEvent('system', 'internal:bots-tick', 'BOT_TICK_ALL', 'SUCCESS', `${processed} robot(s), ${traded} ordre(s) simulé(s), ${failed} échec(s) de prix`);
+  }
+  res.json({ processed, traded, failed });
 });
 
 // SURVEILLANCE DU CAPITAL SIMULÉ (phase 10) — appelée par le cron (secret partagé).

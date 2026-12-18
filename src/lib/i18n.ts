@@ -61,6 +61,7 @@ export interface Translations {
     capital: string;
     market: string;
     trading: string;
+    bots: string;
     reports: string;
     settings: string;
     more: string;
@@ -175,6 +176,7 @@ const FR: Translations = {
     capital: 'Capital & Revenu',
     market: 'Market Scanner',
     trading: 'Trading Lab',
+    bots: 'Robots',
     reports: 'Rapports & IA',
     settings: 'Paramètres & sécurité',
     more: 'Plus',
@@ -289,6 +291,7 @@ const EN: Translations = {
     capital: 'Capital & Income',
     market: 'Market Scanner',
     trading: 'Trading Lab',
+    bots: 'Robots',
     reports: 'Reports & AI',
     settings: 'Settings & Security',
     more: 'More',
@@ -400,6 +403,7 @@ const ES: Translations = {
     capital: 'Capital e ingresos',
     market: 'Escáner de mercado',
     trading: 'Laboratorio Trading',
+    bots: 'Robots',
     reports: 'Informes e IA',
     settings: 'Ajustes y seguridad',
     more: 'Más',
@@ -511,6 +515,7 @@ const PT: Translations = {
     capital: 'Capital e renda',
     market: 'Scanner de mercado',
     trading: 'Trading Lab',
+    bots: 'Robôs',
     reports: 'Relatórios e IA',
     settings: 'Configurações e segurança',
     more: 'Mais',
@@ -623,6 +628,7 @@ const AR: Translations = {
     capital: 'رأس المال والدخل',
     market: 'ماسح السوق',
     trading: 'مختبر التداول',
+    bots: 'الروبوتات',
     reports: 'التقارير والذكاء',
     settings: 'الإعدادات والأمان',
     more: 'المزيد',
