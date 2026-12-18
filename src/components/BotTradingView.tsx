@@ -23,6 +23,28 @@ function pct(value: number): string {
   return `${value > 0 ? '+' : ''}${value.toFixed(2)} %`;
 }
 
+const FALLBACK_DISCLAIMER =
+  'Simulation uniquement : backtests et robots papier n’exécutent aucun ordre réel et n’utilisent aucune clé d’exchange. Les performances passées ne garantissent pas les résultats futurs.';
+
+// Accepte uniquement une réponse complète du serveur ; sinon l’écran affiche une erreur claire.
+function normalizeSnapshot(raw: unknown): BotWorkspaceSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as Partial<BotWorkspaceSnapshot>;
+  if (!Array.isArray(data.models) || !Array.isArray(data.backtests) || !Array.isArray(data.runs) || !Array.isArray(data.trades)) {
+    return null;
+  }
+  return {
+    models: data.models,
+    backtests: data.backtests,
+    runs: data.runs,
+    trades: data.trades,
+    disclaimer: typeof data.disclaimer === 'string' && data.disclaimer ? data.disclaimer : FALLBACK_DISCLAIMER,
+    isSimulationOnly: true,
+  };
+}
+
+const SNAPSHOT_ERROR = 'Réponse incomplète du serveur pour les robots. Redémarrez le serveur (routes /api/v1/bots) puis rechargez la page.';
+
 export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
   const t = getTranslations(user.language);
   const [snapshot, setSnapshot] = useState<BotWorkspaceSnapshot | null>(null);
@@ -40,7 +62,9 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
     setLoading(true);
     setError(null);
     try {
-      setSnapshot(await apiFetch<BotWorkspaceSnapshot>('/api/v1/bots'));
+      const next = normalizeSnapshot(await apiFetch<unknown>('/api/v1/bots'));
+      if (!next) throw new Error(SNAPSHOT_ERROR);
+      setSnapshot(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Chargement impossible.');
     } finally {
@@ -58,7 +82,8 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
     setMessage(null);
     try {
       const result = await action();
-      const next = 'snapshot' in result ? result.snapshot : result;
+      const next = normalizeSnapshot('snapshot' in result ? result.snapshot : result);
+      if (!next) throw new Error(SNAPSHOT_ERROR);
       setSnapshot(next);
       setMessage(success);
     } catch (err) {
@@ -149,7 +174,7 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
   const activeRuns = runs.filter((r) => r.status === 'RUNNING').length;
 
   const renderCurve = (bt: BotBacktest) => {
-    const pts = bt.equityCurve;
+    const pts = Array.isArray(bt.equityCurve) ? bt.equityCurve : [];
     if (pts.length < 2) return null;
     const vals = pts.map((p) => p.equity);
     const minV = Math.min(...vals) * 0.99;
@@ -423,7 +448,7 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
           {/* Journal des ordres simulés */}
           <div className="p-5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3">
             <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-              Journal des ordres simulés ({snapshot?.trades.length ?? 0})
+              Journal des ordres simulés ({snapshot?.trades?.length ?? 0})
             </h2>
             {trades.length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">Aucun ordre simulé pour l’instant. Clique sur « Tick » sur un robot en cours : le signal est calculé sur les dernières bougies réelles.</p>
@@ -467,7 +492,7 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
 
       <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-500/40 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-        <p>{snapshot?.disclaimer ?? 'Simulation uniquement : backtests et robots papier n’exécutent aucun ordre réel et n’utilisent aucune clé d’exchange. Les performances passées ne garantissent pas les résultats futurs.'}</p>
+        <p>{snapshot?.disclaimer ?? FALLBACK_DISCLAIMER}</p>
       </div>
     </div>
   );
