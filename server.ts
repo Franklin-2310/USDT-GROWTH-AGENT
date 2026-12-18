@@ -1160,21 +1160,9 @@ app.post('/api/v1/auth/forgot-password', rateLimitAuth, async (req: Request, res
     return;
   }
 
-  const latest = store.passwordResetTokens
-    .filter((t) => t.userId === user.id)
-    .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc))[0];
-  // Réponse identique à celle d'un compte inconnu : une demande trop
-  // rapprochée est ignorée sans erreur, donc le code HTTP ne révèle pas
-  // l'existence du compte.
-  if (latest && Date.now() - new Date(latest.createdAtUtc).getTime() < 30_000) {
-    res.json({
-      ok: true,
-      message: genericMsg,
-      delivery: { provider: getMailProviderName(), delivered: isMailProviderConfigured() },
-    });
-    return;
-  }
-
+  // Chaque demande émet un nouveau code et remplace l'ancien : l'utilisateur
+  // qui n'a rien reçu peut réessayer tout de suite. Le limiteur de débit par
+  // IP (rateLimitAuth) borne les abus.
   const now = new Date();
   const code = generateSixDigitCode();
   const urlToken = generateUrlToken();

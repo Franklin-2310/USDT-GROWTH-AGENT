@@ -294,6 +294,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
               {notice}
             </div>
           )}
+          {(mode === 'FORGOT' || mode === 'RESET') && (
+            <p className="mt-2 text-xs text-[var(--text-muted)]">{t.checkSpamHint}</p>
+          )}
 
           {resetPreviewCode && mode === 'RESET' && (
             <div className="mt-3 p-3 rounded-[10px] bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 text-xs text-amber-900 dark:text-amber-200">
@@ -589,6 +592,8 @@ export const VerifyEmailView: React.FC<VerifyEmailViewProps> = ({
             {error}
           </div>
         )}
+
+        <p className="text-xs text-[var(--text-muted)]">{t.checkSpamHint}</p>
 
         <form onSubmit={handleVerify} className="space-y-4">
           <div>

@@ -51,6 +51,7 @@ export interface Translations {
   resetSubmitBtn: string;
   resetSuccessMsg: string;
   previewMailNotice: string;
+  checkSpamHint: string;
   nav: {
     overview: string;
     opportunities: string;
@@ -166,6 +167,7 @@ const FR: Translations = {
   resetSubmitBtn: 'Mettre à jour le mot de passe',
   resetSuccessMsg: 'Mot de passe mis à jour. Toutes vos anciennes sessions ont été révoquées.',
   previewMailNotice: 'Mode aperçu (RESEND_API_KEY / BREVO_API_KEY non configuré) — Code de test :',
+  checkSpamHint: 'Le code peut arriver dans le dossier Spam ou Indésirables. Ajoutez l’expéditeur à vos contacts, puis vérifiez ce dossier.',
   nav: {
     overview: 'Vue d’ensemble',
     opportunities: 'Opportunités',
@@ -281,6 +283,7 @@ const EN: Translations = {
   resetSubmitBtn: 'Update password',
   resetSuccessMsg: 'Password updated. All previous sessions have been revoked.',
   previewMailNotice: 'Preview mode (no RESEND_API_KEY / BREVO_API_KEY configured) — Test code:',
+  checkSpamHint: 'The code may land in Spam or Junk. Add the sender to your contacts, then check that folder.',
   nav: {
     overview: 'Overview',
     opportunities: 'Opportunities',
@@ -393,6 +396,7 @@ const ES: Translations = {
   resetSubmitBtn: 'Actualizar contraseña',
   resetSuccessMsg: 'Contraseña actualizada. Todas las sesiones anteriores fueron revocadas.',
   previewMailNotice: 'Modo vista previa (sin RESEND_API_KEY / BREVO_API_KEY) — Código de prueba:',
+  checkSpamHint: 'El código puede llegar a Spam o Correo no deseado. Añade el remitente a tus contactos y revisa esa carpeta.',
   nav: {
     overview: 'Resumen',
     opportunities: 'Oportunidades',
@@ -505,6 +509,7 @@ const PT: Translations = {
   resetSubmitBtn: 'Atualizar senha',
   resetSuccessMsg: 'Senha atualizada. Todas as sessões anteriores foram revogadas.',
   previewMailNotice: 'Modo de visualização (sem RESEND_API_KEY / BREVO_API_KEY) — Código de teste:',
+  checkSpamHint: 'O código pode ir para Spam ou Lixo eletrônico. Adicione o remetente aos contatos e verifique essa pasta.',
   nav: {
     overview: 'Visão geral',
     opportunities: 'Oportunidades',
@@ -618,6 +623,7 @@ const AR: Translations = {
   resetSubmitBtn: 'تحديث كلمة المرور',
   resetSuccessMsg: 'تم تحديث كلمة المرور وإلغاء جميع الجلسات السابقة.',
   previewMailNotice: 'وضع المعاينة (بدون RESEND_API_KEY / BREVO_API_KEY) — رمز الاختبار:',
+  checkSpamHint: 'قد يصل الرمز إلى مجلد البريد غير المرغوب فيه (Spam). أضف المُرسِل إلى جهات اتصالك ثم افحص المجلد.',
   nav: {
     overview: 'نظرة عامة',
     opportunities: 'الفرص',
