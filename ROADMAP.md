@@ -384,6 +384,19 @@ Détail complet : [`docs/PHASE14-AUTO-REEL.md`](./docs/PHASE14-AUTO-REEL.md).
 - [ ] Wallet détenu par l'utilisateur (fonds en garde par l'app) : non commencé, chantier sécurité et légal séparé
 - [ ] Opportunités en réel : non commencé, aucune action automatique possible via un exchange (à décider)
 
+## Phase 15 (modèles) — Trois nouveaux modèles de robots (faite)
+
+Détail complet : [`docs/PHASE15-NOUVEAUX-MODELES.md`](./docs/PHASE15-NOUVEAUX-MODELES.md).
+
+- [x] Analyse des 8 projets open source fournis (idées retenues, aucun code GPL copié)
+- [x] Modèle **Tortue** : cassure Donchian 20/10 avec filtre EMA 200, stop suiveur 6 % et sortie sous l'EMA 200
+- [x] Modèle **Grille** : DCA borné à 3 achats espacés de 2,5 %, prix moyen pondéré, vente à +4 % ou stop à −8 %
+- [x] Modèle **Sentinelle** : repli RSI sous la bande basse de Bollinger en tendance longue, sortie vers la SMA 20
+- [x] Moteur : stop suiveur (`TRAILING_STOP`), grille DCA, filtre EMA 200 ; états suivis en papier et en auto-réel
+- [x] Écran « Robots » : 6 modèles, paramètres stop suiveur et niveaux de grille affichés
+- [x] Classement mesuré sur données réelles Binance : Prudent < Équilibré < Agressif < Grille < Tortue < Sentinelle
+- [x] Recette : 47 contrôles unitaires, 17 contrôles HTTP, `npm run rank:bots`, recettes phases 11 à 14 et i18n rejouées
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

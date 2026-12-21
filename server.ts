@@ -4180,7 +4180,7 @@ app.post('/api/v1/bots/backtests', requireAuth, async (req: AuthedRequest, res: 
   const body = (req.body ?? {}) as Record<string, unknown>;
   const model = botModelById(body.modelId);
   if (!model) {
-    res.status(400).json({ error: 'Modèle inconnu (PRUDENT, BALANCED ou AGGRESSIVE).' });
+    res.status(400).json({ error: 'Modèle inconnu (PRUDENT, BALANCED, AGGRESSIVE, TURTLE, GRID_DCA ou SENTINEL).' });
     return;
   }
   const symbol = normalizeBotSymbol(body.symbol);
@@ -4231,7 +4231,7 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
   const body = (req.body ?? {}) as Record<string, unknown>;
   const model = botModelById(body.modelId);
   if (!model) {
-    res.status(400).json({ error: 'Modèle inconnu (PRUDENT, BALANCED ou AGGRESSIVE).' });
+    res.status(400).json({ error: 'Modèle inconnu (PRUDENT, BALANCED, AGGRESSIVE, TURTLE, GRID_DCA ou SENTINEL).' });
     return;
   }
   const symbol = normalizeBotSymbol(body.symbol);

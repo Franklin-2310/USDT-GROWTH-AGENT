@@ -89,6 +89,9 @@ rappelé au démarrage.
 | `npm run test:phase13:e2e` | recette de bout en bout de la phase 13 : allowlist, dépôt réel vérifié, compensations, réconciliation — **exige un serveur local lancé** et un nœud RPC simulé (voir `docs/PHASE13-FIABILISATION.md`) |
 | `npm run test:phase14` | robots réels automatiques : mandat auto, plafonds, achat/vente réels avec client exchange simulé, clôture, clé refusée (aucun serveur requis, aucun ordre réel) |
 | `npm run test:phase14:e2e` | recette de bout en bout de la phase 14 : refus avant connexion, mandat auto et robots réels — **exige un serveur local lancé** avec `REAL_TRADING_ENABLED=true` (aucun ordre réel envoyé) |
+| `npm run test:phase15` | nouveaux modèles Tortue, Grille et Sentinelle : signaux, stop suiveur, grille DCA, backtests, auto-réel simulé (aucun serveur requis, aucun ordre réel) |
+| `npm run test:phase15:e2e` | recette de bout en bout des nouveaux modèles sur bougies réelles — **exige un serveur local lancé** et Internet |
+| `npm run rank:bots` | classement des 6 modèles sur bougies réelles Binance (5 marchés, 4 h et 1 j) — Internet requis |
 
 ```bash
 npm run build

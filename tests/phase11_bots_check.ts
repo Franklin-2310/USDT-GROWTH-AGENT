@@ -92,7 +92,7 @@ function baseRun(overrides: Partial<BotRun> = {}): BotRun {
 const DAY1 = new Date('2026-12-18T10:00:00.000Z');
 
 console.log('--- 1. Modèles ---');
-check('trois modèles disponibles', Object.keys(BOT_MODELS).length === 3);
+check('six modèles disponibles (3 phase 11 + 3 phase 15)', Object.keys(BOT_MODELS).length === 6);
 check('modèle PRUDENT retrouvé', botModelById('PRUDENT')?.id === 'PRUDENT');
 check('modèle inconnu refusé', botModelById('TURBO') === null);
 check(

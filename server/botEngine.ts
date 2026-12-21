@@ -9,15 +9,20 @@ import type {
 } from '../src/types/domain.ts';
 
 /**
- * Robots de trading en simulation (phase 11).
+ * Robots de trading (phase 11) et nouveaux modèles (phase 15).
  *
- * Trois modèles construits en TypeScript sur les bougies réelles :
+ * Modèles phase 11 :
  * - PRUDENT : retour à la moyenne (RSI), petite position, stop serré ;
  * - ÉQUILIBRÉ : suivi de tendance (EMA 20/50), position moyenne ;
  * - AGRESSIF : momentum (EMA + clôture montante), position forte.
  *
- * Aucun ordre réel : le backtest et le paper trading n'utilisent que des bougies
- * publiques. Un modèle ne démarre en paper que si son backtest passe le seuil.
+ * Modèles phase 15 (inspirés de freqtrade, Jesse, OctoBot, Superalgos, passivbot) :
+ * - TORTUE : cassure Donchian 20/10 avec filtre EMA 200 et stop suiveur ;
+ * - GRILLE : achats étagés DCA bornés (prix moyen, plafond de niveaux) ;
+ * - SENTINELLE : repli RSI sous bande de Bollinger en tendance longue.
+ *
+ * Le backtest et le paper trading n'utilisent que des bougies publiques. Un
+ * modèle ne démarre que si son backtest passe la porte d'activation.
  */
 
 export const BOT_DISCLAIMER =
@@ -78,12 +83,88 @@ export const BOT_MODELS: Record<BotModelId, BotModelSpec> = {
     minProfitFactor: 1.0,
     maxBacktestDrawdownPct: 30,
   },
+  TURTLE: {
+    id: 'TURTLE',
+    name: 'Tortue',
+    subtitle: 'Cassure de canal Donchian et tendance',
+    description:
+      'Achète une cassure du plus haut des 20 dernières bougies, en tendance longue haussière (EMA 50 > EMA 200). Sort sur le canal bas, sous l’EMA 200, au take-profit ou sur un stop suiveur de 6 %.',
+    strategyName: 'DONCHIAN_BREAKOUT',
+    positionPct: 30,
+    stopLossPct: 5,
+    takeProfitPct: 25,
+    dailyLossLimitPct: 3,
+    maxTradesPerDay: 2,
+    feePct: 0.1,
+    slippagePct: 0.1,
+    timeframe: '4h',
+    minTrades: 2,
+    minProfitFactor: 1.1,
+    maxBacktestDrawdownPct: 18,
+    trailingStopPct: 6,
+  },
+  GRID_DCA: {
+    id: 'GRID_DCA',
+    name: 'Grille',
+    subtitle: 'Achats étagés DCA (style Passivbot / OctoBot)',
+    description:
+      'Jusqu’à 3 achats espacés de 2,5 % sous le dernier prix d’entrée, en tendance haussière. Revente du lot moyen à +4 %, stop à −8 %.',
+    strategyName: 'GRID_DCA',
+    positionPct: 15,
+    stopLossPct: 8,
+    takeProfitPct: 4,
+    dailyLossLimitPct: 4,
+    maxTradesPerDay: 4,
+    feePct: 0.1,
+    slippagePct: 0.1,
+    timeframe: '4h',
+    minTrades: 3,
+    minProfitFactor: 1.1,
+    maxBacktestDrawdownPct: 15,
+    dcaLevels: 3,
+    dcaStepPct: 2.5,
+  },
+  SENTINEL: {
+    id: 'SENTINEL',
+    name: 'Sentinelle',
+    subtitle: 'Rebond sur bandes de Bollinger en tendance longue',
+    description:
+      'Achète un repli sous la bande basse de Bollinger quand le RSI passe sous 40 et que la tendance longue reste haussière (EMA 50 > EMA 200). Sort au retour vers la moyenne (SMA 20), au stop de 5 % ou au take-profit de 10 %.',
+    strategyName: 'BOLLINGER_PULLBACK',
+    positionPct: 35,
+    stopLossPct: 5,
+    takeProfitPct: 10,
+    dailyLossLimitPct: 3,
+    maxTradesPerDay: 2,
+    feePct: 0.1,
+    slippagePct: 0.1,
+    timeframe: '4h',
+    minTrades: 2,
+    minProfitFactor: 1.1,
+    maxBacktestDrawdownPct: 15,
+  },
 };
 
-export const BOT_MODEL_LIST: BotModelSpec[] = [BOT_MODELS.PRUDENT, BOT_MODELS.BALANCED, BOT_MODELS.AGGRESSIVE];
+export const BOT_MODEL_LIST: BotModelSpec[] = [
+  BOT_MODELS.PRUDENT,
+  BOT_MODELS.BALANCED,
+  BOT_MODELS.AGGRESSIVE,
+  BOT_MODELS.TURTLE,
+  BOT_MODELS.GRID_DCA,
+  BOT_MODELS.SENTINEL,
+];
 
 export function botModelById(id: unknown): BotModelSpec | null {
-  if (id === 'PRUDENT' || id === 'BALANCED' || id === 'AGGRESSIVE') return BOT_MODELS[id];
+  if (
+    id === 'PRUDENT' ||
+    id === 'BALANCED' ||
+    id === 'AGGRESSIVE' ||
+    id === 'TURTLE' ||
+    id === 'GRID_DCA' ||
+    id === 'SENTINEL'
+  ) {
+    return BOT_MODELS[id];
+  }
   return null;
 }
 
@@ -138,6 +219,50 @@ function rsiSeries(values: number[], period = 14): number[] {
   return out;
 }
 
+/** Histogramme MACD (12 / 26 / 9) : ligne MACD moins sa moyenne lissée. */
+function macdHistogramSeries(values: number[], fast = 12, slow = 26, signal = 9): number[] {
+  const out: number[] = new Array(values.length).fill(Number.NaN);
+  const emaFast = emaSeries(values, fast);
+  const emaSlow = emaSeries(values, slow);
+  const macdLine: number[] = new Array(values.length).fill(Number.NaN);
+  for (let i = 0; i < values.length; i += 1) {
+    if (Number.isFinite(emaFast[i]) && Number.isFinite(emaSlow[i])) macdLine[i] = emaFast[i] - emaSlow[i];
+  }
+  const validStart = macdLine.findIndex((v) => Number.isFinite(v));
+  if (validStart < 0) return out;
+  const compact = macdLine.slice(validStart);
+  const signalLine = emaSeries(compact, signal);
+  for (let j = 0; j < compact.length; j += 1) {
+    if (Number.isFinite(compact[j]) && Number.isFinite(signalLine[j])) {
+      out[validStart + j] = compact[j] - signalLine[j];
+    }
+  }
+  return out;
+}
+
+/** ATR de Wilder sur les bougies (true range lissé). */
+function atrSeries(candles: MarketCandle[], period = 14): number[] {
+  const out: number[] = new Array(candles.length).fill(Number.NaN);
+  if (candles.length <= period) return out;
+  const trueRanges: number[] = [];
+  for (let i = 1; i < candles.length; i += 1) {
+    const prevClose = candles[i - 1].close;
+    const tr = Math.max(
+      candles[i].high - candles[i].low,
+      Math.abs(candles[i].high - prevClose),
+      Math.abs(candles[i].low - prevClose)
+    );
+    trueRanges.push(tr);
+  }
+  let atr = trueRanges.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  out[period] = atr;
+  for (let i = period + 1; i < candles.length; i += 1) {
+    atr = (atr * (period - 1) + trueRanges[i - 1]) / period;
+    out[i] = atr;
+  }
+  return out;
+}
+
 export interface BotSignal {
   action: 'BUY' | 'SELL' | 'HOLD';
   reason: string;
@@ -152,6 +277,7 @@ export function computeBotSignal(model: BotModelSpec, candles: MarketCandle[]): 
   const last = closes.length - 1;
   const ema20 = emaSeries(closes, 20);
   const ema50 = emaSeries(closes, 50);
+  const ema200 = emaSeries(closes, 200);
   const rsi = rsiSeries(closes, 14);
   if (model.strategyName === 'RSI_MEAN_REVERSION') {
     const value = rsi[last];
@@ -164,6 +290,67 @@ export function computeBotSignal(model: BotModelSpec, candles: MarketCandle[]): 
       return { action: 'BUY', reason: `EMA 20 (${ema20[last].toFixed(2)}) au-dessus de l’EMA 50 (${ema50[last].toFixed(2)}) : tendance haussière.` };
     }
     return { action: 'SELL', reason: `EMA 20 (${ema20[last].toFixed(2)}) sous l’EMA 50 (${ema50[last].toFixed(2)}) : tendance baissière.` };
+  }
+  if (model.strategyName === 'DONCHIAN_BREAKOUT') {
+    if (candles.length < 200) {
+      return { action: 'HOLD', reason: 'Pas assez de bougies pour le filtre de tendance longue (200 minimum).' };
+    }
+    const close = closes[last];
+    const upperWindow = candles.slice(last - 20, last);
+    const lowerWindow = candles.slice(last - 10, last);
+    const upper = Math.max(...upperWindow.map((c) => c.high));
+    const lower = Math.min(...lowerWindow.map((c) => c.low));
+    if (close > upper && close > ema200[last] && ema50[last] > ema200[last] && rsi[last] < 80) {
+      return {
+        action: 'BUY',
+        reason: `Cassure au-dessus du plus haut de 20 bougies (${upper.toFixed(2)}), tendance longue haussière (EMA 50 > EMA 200) et RSI ${rsi[last].toFixed(1)} : tendance confirmée.`,
+      };
+    }
+    if (close < lower || close < ema200[last]) {
+      return {
+        action: 'SELL',
+        reason: `Clôture sous le plus bas de 10 bougies ou sous l’EMA 200 : sortie de tendance.`,
+      };
+    }
+    return { action: 'HOLD', reason: 'Prix dans le canal Donchian : attente d’une cassure ou d’une sortie.' };
+  }
+  if (model.strategyName === 'GRID_DCA') {
+    if (candles.length < 200) {
+      return { action: 'HOLD', reason: 'Pas assez de bougies pour le filtre de tendance longue (200 minimum).' };
+    }
+    const close = closes[last];
+    const value = rsi[last];
+    if (close > ema200[last] && value < 45) {
+      return {
+        action: 'BUY',
+        reason: `Repli en tendance longue haussière : RSI ${value.toFixed(1)} sous 45 et prix au-dessus de l’EMA 200.`,
+      };
+    }
+    if (value > 68) {
+      return { action: 'SELL', reason: `RSI ${value.toFixed(1)} au-dessus de 68 : zone de revente.` };
+    }
+    return { action: 'HOLD', reason: `RSI ${value.toFixed(1)} : pas de nouveau palier ni de sortie.` };
+  }
+  if (model.strategyName === 'BOLLINGER_PULLBACK') {
+    if (candles.length < 200) {
+      return { action: 'HOLD', reason: 'Pas assez de bougies pour le filtre de tendance longue (200 minimum).' };
+    }
+    const close = closes[last];
+    const value = rsi[last];
+    const window = closes.slice(last - 19, last + 1);
+    const sma20 = window.reduce((a, b) => a + b, 0) / window.length;
+    const variance = window.reduce((a, b) => a + (b - sma20) ** 2, 0) / window.length;
+    const lowerBand = sma20 - 2 * Math.sqrt(variance);
+    if (close > ema200[last] && ema50[last] > ema200[last] && value < 40 && close <= lowerBand * 1.01) {
+      return {
+        action: 'BUY',
+        reason: `Repli sous la bande basse de Bollinger (${lowerBand.toFixed(2)}), RSI ${value.toFixed(1)} et tendance longue haussière (EMA 50 > EMA 200).`,
+      };
+    }
+    if (value > 60 || close >= sma20) {
+      return { action: 'SELL', reason: `Retour vers la moyenne (SMA 20 ${sma20.toFixed(2)}) ou RSI ${value.toFixed(1)} : sortie.` };
+    }
+    return { action: 'HOLD', reason: 'Aucun repli de Bollinger en tendance longue : attente.' };
   }
   const momentumUp = closes[last] > closes[last - 1];
   if (ema20[last] > ema50[last] && momentumUp) {
@@ -247,6 +434,12 @@ export function runBotBacktest(params: {
   let dayRealized = 0;
   let dailyHalted = false;
   let feesPaid = 0;
+  let trailingHigh = 0;
+  let gridEntries = 0;
+  let lastEntryPrice = 0;
+  const trailingPct = model.trailingStopPct && model.trailingStopPct > 0 ? model.trailingStopPct : null;
+  const dcaLevels = model.strategyName === 'GRID_DCA' ? Math.max(1, model.dcaLevels ?? 1) : 1;
+  const dcaStepPct = model.dcaStepPct ?? 2;
 
   const trades: BotBacktestTrade[] = [];
   const equityCurve: BotBacktest['equityCurve'] = [];
@@ -254,6 +447,8 @@ export function runBotBacktest(params: {
   if (lastIndex < 60) {
     throw new Error('Pas assez de bougies pour le backtest (60 minimum).');
   }
+  const allCloses = candles.map((c) => c.close);
+  const ema200All = emaSeries(allCloses, 200);
 
   const closeTrade = (exitPrice: number, reason: string, when: string) => {
     const exec = exitPrice * (1 - slipRate);
@@ -285,6 +480,9 @@ export function runBotBacktest(params: {
     entryPrice = 0;
     entryFee = 0;
     entryAtUtc = '';
+    trailingHigh = 0;
+    gridEntries = 0;
+    lastEntryPrice = 0;
   };
 
   for (let i = 60; i <= lastIndex; i += 1) {
@@ -302,11 +500,14 @@ export function runBotBacktest(params: {
     if (quantity > 0) {
       const stopPrice = entryPrice * (1 - model.stopLossPct / 100);
       const tpPrice = entryPrice * (1 + model.takeProfitPct / 100);
+      const trailingActive = trailingPct !== null && trailingHigh > entryPrice;
+      const trailingStopPrice = trailingActive ? trailingHigh * (1 - (trailingPct ?? 0) / 100) : 0;
+      const stopLevel = Math.max(stopPrice, trailingStopPrice);
       let exitPrice: number | null = null;
       let reason = '';
-      if (candle.low <= stopPrice) {
-        exitPrice = stopPrice;
-        reason = 'STOP_LOSS';
+      if (candle.low <= stopLevel) {
+        exitPrice = stopLevel;
+        reason = trailingStopPrice > stopPrice ? 'TRAILING_STOP' : 'STOP_LOSS';
       } else if (candle.high >= tpPrice) {
         exitPrice = tpPrice;
         reason = 'TAKE_PROFIT';
@@ -317,11 +518,46 @@ export function runBotBacktest(params: {
         exitPrice = candle.close;
         reason = 'FIN_BACKTEST';
       }
-      if (exitPrice !== null) closeTrade(exitPrice, reason, candle.timestampUtc);
+      if (exitPrice !== null) {
+        closeTrade(exitPrice, reason, candle.timestampUtc);
+      } else if (candle.high > trailingHigh) {
+        trailingHigh = candle.high;
+      }
+    }
+
+    if (dayRealized <= -(capital * model.dailyLossLimitPct) / 100 && dayRealized < 0) dailyHalted = true;
+
+    // Grille DCA : ajoute un palier quand le prix baisse sous le dernier achat.
+    if (
+      quantity > 0 &&
+      model.strategyName === 'GRID_DCA' &&
+      signal.action !== 'SELL' &&
+      gridEntries < dcaLevels &&
+      !dailyHalted &&
+      tradesToday < model.maxTradesPerDay
+    ) {
+      const reference = lastEntryPrice > 0 ? lastEntryPrice : entryPrice;
+      const trendOk = Number.isFinite(ema200All[i]) && candle.close > ema200All[i];
+      if (trendOk && candle.close <= reference * (1 - dcaStepPct / 100)) {
+        const spend = Math.min(cash, capital * (model.positionPct / 100));
+        if (spend > 1) {
+          const fee = spend * feeRate;
+          const exec = candle.close * (1 + slipRate);
+          const qty = (spend - fee) / exec;
+          cash -= spend;
+          feesPaid += fee;
+          entryPrice = (quantity * entryPrice + qty * exec) / (quantity + qty);
+          entryFee += fee;
+          quantity += qty;
+          gridEntries += 1;
+          lastEntryPrice = exec;
+          if (!entryAtUtc) entryAtUtc = candle.timestampUtc;
+          tradesToday += 1;
+        }
+      }
     }
 
     if (quantity === 0 && i < lastIndex) {
-      if (dayRealized <= -(capital * model.dailyLossLimitPct) / 100 && dayRealized < 0) dailyHalted = true;
       if (signal.action === 'BUY' && !dailyHalted && tradesToday < model.maxTradesPerDay) {
         const spend = Math.min(cash, capital * (model.positionPct / 100));
         if (spend > 1) {
@@ -335,6 +571,9 @@ export function runBotBacktest(params: {
           entryFee = fee;
           entryAtUtc = candle.timestampUtc;
           tradesToday += 1;
+          trailingHigh = exec;
+          gridEntries = model.strategyName === 'GRID_DCA' ? 1 : 0;
+          lastEntryPrice = exec;
         }
       }
     }
@@ -444,6 +683,12 @@ export function tickBotRun(params: {
   const signal = computeBotSignal(model, params.candles);
   const run: BotRun = { ...params.run };
   const trades: BotTrade[] = [];
+  const trailingPct = model.trailingStopPct && model.trailingStopPct > 0 ? model.trailingStopPct : null;
+  const dcaLevels = model.strategyName === 'GRID_DCA' ? Math.max(1, model.dcaLevels ?? 1) : 1;
+  const dcaStepPct = model.dcaStepPct ?? 2;
+  let trailingHigh: number | null = run.trailingHighPrice ?? null;
+  let gridEntries = run.gridEntries ?? 0;
+  let lastEntryPrice: number | null = run.lastEntryPrice ?? null;
 
   if (run.status !== 'RUNNING') {
     return { run, trades, equityUsdt: botRunEquity(run), price, signal };
@@ -466,10 +711,17 @@ export function tickBotRun(params: {
   if (run.quantity > 0 && run.entryPrice !== null) {
     const stopPrice = run.entryPrice * (1 - model.stopLossPct / 100);
     const tpPrice = run.entryPrice * (1 + model.takeProfitPct / 100);
+    const trailingActive = trailingPct !== null && trailingHigh !== null && trailingHigh > run.entryPrice;
+    const trailingStopPrice = trailingActive ? (trailingHigh as number) * (1 - (trailingPct as number) / 100) : 0;
+    const stopLevel = Math.max(stopPrice, trailingStopPrice);
     let exitReason: string | null = null;
-    if (price <= stopPrice) exitReason = 'STOP_LOSS';
-    else if (price >= tpPrice) exitReason = 'TAKE_PROFIT';
-    else if (signal.action === 'SELL') exitReason = `SIGNAL : ${signal.reason}`;
+    if (price <= stopLevel) {
+      exitReason = trailingStopPrice > stopPrice ? 'TRAILING_STOP : stop suiveur' : 'STOP_LOSS';
+    } else if (price >= tpPrice) {
+      exitReason = 'TAKE_PROFIT';
+    } else if (signal.action === 'SELL') {
+      exitReason = `SIGNAL : ${signal.reason}`;
+    }
 
     if (exitReason) {
       const exec = price * (1 - slipRate);
@@ -485,15 +737,57 @@ export function tickBotRun(params: {
       run.quantity = 0;
       run.entryPrice = null;
       run.entryFeeUsdt = 0;
+      trailingHigh = null;
+      gridEntries = 0;
+      lastEntryPrice = null;
+    } else if (trailingPct !== null) {
+      trailingHigh = Math.max(trailingHigh ?? run.entryPrice, price);
+    }
+  }
+
+  const lossLimit = -(run.virtualCapitalUsdt * model.dailyLossLimitPct) / 100;
+  if (run.dayRealizedPnlUsdt <= lossLimit && run.dayRealizedPnlUsdt < 0) {
+    run.dailyLossHaltedDay = dayKey;
+  }
+  const halted = run.dailyLossHaltedDay === dayKey;
+
+  // Grille DCA : ajoute un palier quand le prix baisse sous le dernier achat.
+  if (
+    run.quantity > 0 &&
+    run.entryPrice !== null &&
+    model.strategyName === 'GRID_DCA' &&
+    !halted &&
+    run.tradesToday < model.maxTradesPerDay &&
+    gridEntries < dcaLevels
+  ) {
+    const reference = lastEntryPrice ?? run.entryPrice;
+    const ema200 = emaSeries(params.candles.map((c) => c.close), 200);
+    const ema200Val = ema200[ema200.length - 1];
+    if (Number.isFinite(ema200Val) && price > ema200Val && price <= reference * (1 - dcaStepPct / 100)) {
+      const spend = Math.min(run.cashUsdt, run.virtualCapitalUsdt * (model.positionPct / 100));
+      if (spend > 1) {
+        const fee = spend * feeRate;
+        const exec = price * (1 + slipRate);
+        const qty = (spend - fee) / exec;
+        trades.push(
+          makeTrade(run, 'BUY', qty, exec, fee, null, `GRILLE DCA : niveau ${gridEntries + 1}/${dcaLevels}`, nowIso)
+        );
+        run.cashUsdt = r2(run.cashUsdt - spend);
+        run.feesPaidUsdt = r2(run.feesPaidUsdt + fee);
+        const oldQty = run.quantity;
+        const oldEntry = run.entryPrice;
+        const newQty = oldQty + qty;
+        run.entryPrice = r4((oldQty * oldEntry + qty * exec) / newQty);
+        run.quantity = r4(newQty);
+        run.entryFeeUsdt = r2(run.entryFeeUsdt + fee);
+        gridEntries += 1;
+        lastEntryPrice = r4(exec);
+        run.tradesToday += 1;
+      }
     }
   }
 
   if (run.quantity === 0) {
-    const lossLimit = -(run.virtualCapitalUsdt * model.dailyLossLimitPct) / 100;
-    if (run.dayRealizedPnlUsdt <= lossLimit && run.dayRealizedPnlUsdt < 0) {
-      run.dailyLossHaltedDay = dayKey;
-    }
-    const halted = run.dailyLossHaltedDay === dayKey;
     if (!halted && signal.action === 'BUY' && run.tradesToday < model.maxTradesPerDay) {
       const spend = Math.min(run.cashUsdt, run.virtualCapitalUsdt * (model.positionPct / 100));
       if (spend > 1) {
@@ -507,9 +801,16 @@ export function tickBotRun(params: {
         run.entryPrice = r4(exec);
         run.entryFeeUsdt = r2(fee);
         run.tradesToday += 1;
+        trailingHigh = trailingPct !== null ? r4(exec) : null;
+        gridEntries = model.strategyName === 'GRID_DCA' ? 1 : 0;
+        lastEntryPrice = r4(exec);
       }
     }
   }
+
+  run.trailingHighPrice = trailingHigh;
+  run.gridEntries = gridEntries;
+  run.lastEntryPrice = lastEntryPrice;
 
   const equity = r2(run.cashUsdt + run.quantity * price);
   if (equity > run.peakEquityUsdt) run.peakEquityUsdt = equity;
@@ -548,6 +849,9 @@ export function stopBotRun(params: {
     run.quantity = 0;
     run.entryPrice = null;
     run.entryFeeUsdt = 0;
+    run.trailingHighPrice = null;
+    run.gridEntries = 0;
+    run.lastEntryPrice = null;
   }
   run.status = params.status;
   run.stopReason = params.reason;

@@ -546,14 +546,22 @@ export interface PaperOrder {
   isSimulationOnly: true;
 }
 
-export type BotModelId = 'PRUDENT' | 'BALANCED' | 'AGGRESSIVE';
+export type BotModelId = 'PRUDENT' | 'BALANCED' | 'AGGRESSIVE' | 'TURTLE' | 'GRID_DCA' | 'SENTINEL';
+
+export type BotStrategyName =
+  | 'RSI_MEAN_REVERSION'
+  | 'EMA_CROSS_20_50'
+  | 'MACD_MOMENTUM'
+  | 'DONCHIAN_BREAKOUT'
+  | 'GRID_DCA'
+  | 'BOLLINGER_PULLBACK';
 
 export interface BotModelSpec {
   id: BotModelId;
   name: string;
   subtitle: string;
   description: string;
-  strategyName: 'RSI_MEAN_REVERSION' | 'EMA_CROSS_20_50' | 'MACD_MOMENTUM';
+  strategyName: BotStrategyName;
   positionPct: number; // part du capital virtuel engagée par position
   stopLossPct: number;
   takeProfitPct: number;
@@ -565,6 +573,12 @@ export interface BotModelSpec {
   minTrades: number;
   minProfitFactor: number;
   maxBacktestDrawdownPct: number;
+  /** Stop suiveur optionnel, en pourcentage depuis le plus haut atteint depuis l'entrée. */
+  trailingStopPct?: number;
+  /** Grille DCA optionnelle : nombre maximal d'entrées étagées. */
+  dcaLevels?: number;
+  /** Grille DCA optionnelle : baisse minimale entre deux entrées, en pourcentage. */
+  dcaStepPct?: number;
 }
 
 export interface BotBacktest {
@@ -628,6 +642,12 @@ export interface BotRun {
   executionMode?: 'PAPER' | 'REAL';
   /** Connexion exchange utilisée pour un robot réel. */
   connectionId?: string | null;
+  /** Plus haut prix atteint depuis l'entrée (stop suiveur). */
+  trailingHighPrice?: number | null;
+  /** Nombre d'entrées DCA déjà effectuées dans la position courante. */
+  gridEntries?: number;
+  /** Dernier prix d'entrée DCA (pour calculer le palier suivant). */
+  lastEntryPrice?: number | null;
   isSimulationOnly: boolean;
 }
 

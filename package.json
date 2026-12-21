@@ -35,7 +35,10 @@
     "test:phase13": "tsx tests/phase13_fiabilite_check.ts",
     "test:phase13:e2e": "node tests/phase13_e2e_check.mjs",
     "test:phase14": "tsx tests/phase14_auto_check.ts",
-    "test:phase14:e2e": "node tests/phase14_e2e_check.mjs"
+    "test:phase14:e2e": "node tests/phase14_e2e_check.mjs",
+    "test:phase15": "tsx tests/phase15_modeles_check.ts",
+    "test:phase15:e2e": "node tests/phase15_e2e_check.mjs",
+    "rank:bots": "tsx scripts/rank_bot_models.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

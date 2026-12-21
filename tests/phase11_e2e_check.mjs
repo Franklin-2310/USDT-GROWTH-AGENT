@@ -48,10 +48,10 @@ async function main() {
   if (!token) throw new Error('Jeton absent');
 
   const initial = await req('/api/v1/bots', { token });
-  check('espace robots servi', initial.status === 200 && initial.json?.models?.length === 3, `HTTP ${initial.status}`);
+  check('espace robots servi', initial.status === 200 && initial.json?.models?.length === 6, `HTTP ${initial.status}`);
   check(
-    'trois modèles : Prudent, Équilibré, Agressif',
-    (initial.json?.models ?? []).map((m) => m.id).join(',') === 'PRUDENT,BALANCED,AGGRESSIVE'
+    'six modèles : Prudent, Équilibré, Agressif, Tortue, Grille, Sentinelle',
+    (initial.json?.models ?? []).map((m) => m.id).join(',') === 'PRUDENT,BALANCED,AGGRESSIVE,TURTLE,GRID_DCA,SENTINEL'
   );
   check('avertissement de simulation présent', typeof initial.json?.disclaimer === 'string' && initial.json.disclaimer.includes('Simulation'));
 

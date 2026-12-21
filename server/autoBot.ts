@@ -297,6 +297,9 @@ export async function tickBotWithRealOrders(params: {
         working.quantity = 0;
         working.entryPrice = null;
         working.entryFeeUsdt = 0;
+        working.trailingHighPrice = null;
+        working.gridEntries = 0;
+        working.lastEntryPrice = null;
       } else {
         working.quantity = remaining;
         working.entryFeeUsdt = r2(working.entryFeeUsdt * (remaining / held));
@@ -327,6 +330,13 @@ export async function tickBotWithRealOrders(params: {
       working.cashUsdt = r2(Math.max(0, working.cashUsdt - cost));
       working.feesPaidUsdt = r2(working.feesPaidUsdt + feeUsdt);
       working.tradesToday += 1;
+      working.gridEntries = (working.gridEntries ?? 0) + 1;
+      working.lastEntryPrice = r4(fillPrice);
+      if (working.trailingHighPrice !== null && working.trailingHighPrice !== undefined) {
+        working.trailingHighPrice = r4(Math.max(working.trailingHighPrice, fillPrice));
+      } else if (model.trailingStopPct) {
+        working.trailingHighPrice = r4(fillPrice);
+      }
       trades.push(
         makeRealTrade(
           run,
@@ -349,6 +359,11 @@ export async function tickBotWithRealOrders(params: {
     if (working.dayRealizedPnlUsdt <= lossLimit && working.dayRealizedPnlUsdt < 0) {
       working.dailyLossHaltedDay = working.dayKey;
     }
+  } else if (desired.run.trailingHighPrice != null) {
+    // Le plus haut depuis l'entrée avance même sans ordre exécuté.
+    working.trailingHighPrice = r4(
+      Math.max(working.trailingHighPrice ?? desired.run.trailingHighPrice, desired.run.trailingHighPrice)
+    );
   }
   const price = desired.price;
   const equity = r2(working.cashUsdt + working.quantity * price);
@@ -401,7 +416,15 @@ export async function closeRealBotPosition(params: {
   }
 
   const sellAll = (): ClosePositionOutcome => {
-    const closed: BotRun = { ...run, quantity: 0, entryPrice: null, entryFeeUsdt: 0 };
+    const closed: BotRun = {
+      ...run,
+      quantity: 0,
+      entryPrice: null,
+      entryFeeUsdt: 0,
+      trailingHighPrice: null,
+      gridEntries: 0,
+      lastEntryPrice: null,
+    };
     if (price > 0) {
       closed.lastPriceUsdt = price;
       closed.lastTickAtUtc = nowIso;
@@ -516,6 +539,9 @@ export async function closeRealBotPosition(params: {
     quantity: remaining <= 0.00000001 ? 0 : remaining,
     entryPrice: remaining <= 0.00000001 ? null : run.entryPrice,
     entryFeeUsdt: remaining <= 0.00000001 ? 0 : r2(run.entryFeeUsdt * (remaining / held)),
+    trailingHighPrice: remaining <= 0.00000001 ? null : run.trailingHighPrice ?? null,
+    gridEntries: remaining <= 0.00000001 ? 0 : run.gridEntries ?? 0,
+    lastEntryPrice: remaining <= 0.00000001 ? null : run.lastEntryPrice ?? null,
     lastPriceUsdt: price,
     lastTickAtUtc: nowIso,
   };

@@ -419,6 +419,12 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
                     <span>Perte/jour : <strong>{model.dailyLossLimitPct} %</strong></span>
                     <span>Trades/jour : <strong>{model.maxTradesPerDay}</strong></span>
                     <span>Frais : <strong>{model.feePct} %</strong></span>
+                    {model.trailingStopPct ? (
+                      <span>Stop suiveur : <strong>{model.trailingStopPct} %</strong></span>
+                    ) : null}
+                    {model.dcaLevels ? (
+                      <span>Niveaux grille : <strong>{model.dcaLevels} × {model.dcaStepPct} %</strong></span>
+                    ) : null}
                   </div>
 
                   {bt ? (
