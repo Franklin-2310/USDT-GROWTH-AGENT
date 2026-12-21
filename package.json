@@ -31,7 +31,11 @@
     "test:phase11": "tsx tests/phase11_bots_check.ts",
     "test:phase11:e2e": "node tests/phase11_e2e_check.mjs",
     "test:phase12": "tsx tests/phase12_real_check.ts",
-    "test:phase12:e2e": "node tests/phase12_e2e_check.mjs"
+    "test:phase12:e2e": "node tests/phase12_e2e_check.mjs",
+    "test:phase13": "tsx tests/phase13_fiabilite_check.ts",
+    "test:phase13:e2e": "node tests/phase13_e2e_check.mjs",
+    "test:phase14": "tsx tests/phase14_auto_check.ts",
+    "test:phase14:e2e": "node tests/phase14_e2e_check.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

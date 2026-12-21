@@ -66,6 +66,8 @@ export const RealTradingView: React.FC<RealTradingViewProps> = ({ user }) => {
   // Mandat
   const [armPassword, setArmPassword] = useState('');
   const [armPhrase, setArmPhrase] = useState('');
+  const [autoPassword, setAutoPassword] = useState('');
+  const [autoPhrase, setAutoPhrase] = useState('');
   const [maxOrder, setMaxOrder] = useState('25');
   const [maxDaily, setMaxDaily] = useState('50');
   const [maxOrders, setMaxOrders] = useState('3');
@@ -189,6 +191,27 @@ export const RealTradingView: React.FC<RealTradingViewProps> = ({ user }) => {
     ).then(() => {
       setArmPassword('');
       setArmPhrase('');
+    });
+  };
+
+  const handleArmAuto = (e: React.FormEvent) => {
+    e.preventDefault();
+    void act(
+      () =>
+        apiFetch<{ snapshot: RealTradingSnapshot }>('/api/v1/real/arm-auto', {
+          method: 'POST',
+          body: JSON.stringify({
+            password: autoPassword,
+            confirmText: autoPhrase,
+            maxOrderUsdt: Number(maxOrder),
+            maxDailyUsdt: Number(maxDaily),
+            maxOrdersPerDay: Number(maxOrders),
+          }),
+        }),
+      'Mandat auto armé : les robots réels peuvent trader dans les plafonds.'
+    ).then(() => {
+      setAutoPassword('');
+      setAutoPhrase('');
     });
   };
 
@@ -360,6 +383,37 @@ export const RealTradingView: React.FC<RealTradingViewProps> = ({ user }) => {
                 Désarmer le mandat
               </button>
             ) : null}
+
+            {snapshot.enabled && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-300 dark:border-red-500/40 space-y-2 text-xs">
+                <p className="font-semibold text-red-800 dark:text-red-300">
+                  Robots automatiques — ordres réels sans confirmation
+                </p>
+                <p className="text-[11px] text-red-800 dark:text-red-300">
+                  {mandateActive && mandate?.autoAllowed
+                    ? 'Mandat auto actif : les robots réels peuvent passer des ordres automatiquement dans les plafonds ci-dessus.'
+                    : 'Armez le mandat auto pour laisser les robots passer des ordres réels automatiquement (mêmes plafonds, clé sans retrait, arrêt d’urgence disponible dans l’onglet Robots).'}
+                </p>
+                {!(mandateActive && mandate?.autoAllowed) && (
+                  <form onSubmit={handleArmAuto} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <label className="block space-y-1">
+                      <span className="text-[var(--text-secondary)] font-medium">Mot de passe du compte</span>
+                      <input type="password" required value={autoPassword} onChange={(e) => setAutoPassword(e.target.value)} className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]" />
+                    </label>
+                    <label className="block space-y-1 sm:col-span-2">
+                      <span className="text-[var(--text-secondary)] font-medium">Phrase : {snapshot.phrases.auto}</span>
+                      <input type="text" required value={autoPhrase} onChange={(e) => setAutoPhrase(e.target.value)} placeholder={snapshot.phrases.auto} className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]" />
+                    </label>
+                    <div className="sm:col-span-3">
+                      <button type="submit" disabled={busy || connected.length === 0} className="min-h-[44px] px-4 rounded-[10px] bg-red-600 hover:bg-red-700 text-xs font-semibold text-white disabled:opacity-50">
+                        Armer le mandat auto ({snapshot.limits.mandateHours} h)
+                      </button>
+                      {connected.length === 0 && <span className="ml-2 text-[11px] text-[var(--text-muted)]">Connectez d’abord une clé réelle ci-dessous.</span>}
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Connexions réelles */}

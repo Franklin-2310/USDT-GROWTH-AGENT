@@ -6,14 +6,16 @@
  * - clé API avec droit TRADE, sans droit WITHDRAW (refus déclaratif strict) ;
  * - mandat explicite armé par mot de passe + phrase, expirant automatiquement ;
  * - plafonds par ordre, par jour et par nombre d'ordres ;
- * - chaque ordre exige mot de passe + phrase et une clé d'idempotence ;
- * - aucun robot automatique ne passe d'ordre réel.
+ * - chaque ordre manuel exige mot de passe + phrase et une clé d'idempotence ;
+ * - Phase 14 : un mandat « auto » explicite (mot de passe + phrase) autorise les
+ *   robots à passer des ordres réels automatiquement, avec les mêmes plafonds.
  */
 
 export const REAL_PHRASES = {
   connect: 'JE COMPRENDS LES RISQUES',
   arm: 'ACTIVER LE TRADING REEL',
   order: 'CONFIRMER ORDRE REEL',
+  auto: 'AUTORISER LES ROBOTS REELS',
 } as const;
 
 export const REAL_DISCLAIMER =
@@ -128,6 +130,33 @@ export interface MandateLimits {
   maxOrderUsdt: number;
   maxDailyUsdt: number;
   maxOrdersPerDay: number;
+  autoAllowed?: boolean;
+}
+
+export interface MandateLimitsInput {
+  maxOrderUsdt: unknown;
+  maxDailyUsdt: unknown;
+  maxOrdersPerDay: unknown;
+}
+
+/** Valide les plafonds d'un mandat contre les maxima serveur. */
+export function validateMandateLimits(
+  input: MandateLimitsInput,
+  config: RealTradingConfig
+): { ok: true; value: { maxOrderUsdt: number; maxDailyUsdt: number; maxOrdersPerDay: number } } | { ok: false; error: string } {
+  const maxOrderUsdt = Number(input.maxOrderUsdt ?? config.maxOrderUsdt);
+  const maxDailyUsdt = Number(input.maxDailyUsdt ?? config.maxDailyUsdt);
+  const maxOrdersPerDay = Math.round(Number(input.maxOrdersPerDay ?? config.maxOrdersPerDay));
+  if (!Number.isFinite(maxOrderUsdt) || maxOrderUsdt <= 0 || maxOrderUsdt > config.maxOrderUsdt) {
+    return { ok: false, error: `Plafond par ordre invalide (maximum serveur : ${config.maxOrderUsdt} USDT).` };
+  }
+  if (!Number.isFinite(maxDailyUsdt) || maxDailyUsdt < maxOrderUsdt || maxDailyUsdt > config.maxDailyUsdt) {
+    return { ok: false, error: `Plafond journalier invalide (entre le plafond par ordre et ${config.maxDailyUsdt} USDT).` };
+  }
+  if (!Number.isFinite(maxOrdersPerDay) || maxOrdersPerDay < 1 || maxOrdersPerDay > config.maxOrdersPerDay) {
+    return { ok: false, error: `Nombre d’ordres par jour invalide (1 à ${config.maxOrdersPerDay}).` };
+  }
+  return { ok: true, value: { maxOrderUsdt, maxDailyUsdt, maxOrdersPerDay } };
 }
 
 export interface GuardrailInput {
@@ -137,6 +166,8 @@ export interface GuardrailInput {
   dayOrdersCount: number;
   dayNotionalUsdt: number;
   now?: Date;
+  /** Vrai pour un ordre de robot : exige un mandat auto explicitement armé. */
+  requireAuto?: boolean;
 }
 
 export function evaluateRealOrderGuardrails(input: GuardrailInput): { ok: true } | { ok: false; error: string } {
@@ -146,6 +177,9 @@ export function evaluateRealOrderGuardrails(input: GuardrailInput): { ok: true }
   if (!Number.isFinite(amountUsdt) || amountUsdt <= 0) return { ok: false, error: 'Montant invalide.' };
   if (!mandate || !mandate.active) {
     return { ok: false, error: 'Trading réel non activé. Armez le mandat réel avant de passer un ordre.' };
+  }
+  if (input.requireAuto && mandate.autoAllowed !== true) {
+    return { ok: false, error: 'Robots réels non autorisés. Armez le mandat auto (mot de passe + phrase) avant de démarrer un robot réel.' };
   }
   if (new Date(mandate.expiresAtUtc).getTime() <= now.getTime()) {
     return { ok: false, error: 'Mandat réel expiré. Réarmez-le avant de passer un ordre.' };

@@ -356,6 +356,34 @@ Détail complet : [`docs/PHASE12-REEL.md`](./docs/PHASE12-REEL.md).
 
 ---
 
+## Phase 13 (fiabilisation) — Transferts, ledger et exchanges (faite)
+
+Détail complet : [`docs/PHASE13-FIABILISATION.md`](./docs/PHASE13-FIABILISATION.md).
+
+- [x] Allowlist imposée côté serveur pour tout retrait, avec délai de 15 minutes
+- [x] Provenance des soldes wallet affichée : estimé, démo ou ledger ; détail `free`/`used` des exchanges
+- [x] Vérification on-chain serveur avant crédit réel : EVM (ETH/USDT/USDC), XRP, Tron, Solana ; hash obligatoire, idempotence, aucun crédit si nœud indisponible
+- [x] Frais réseau versionnés par réseau et actif, source et horodatage enregistrés ; route interne de mise à jour
+- [x] Écritures compensatoires `REVERSAL` sans modifier l'original + réconciliation du capital et du ledger
+- [x] Validation réelle des clés exchange en lecture seule à la connexion (CCXT, aucune tentative d'ordre ou de retrait)
+- [x] Score d'opportunité versionné, règles éliminatoires et raisons lisibles
+- [x] Worker Cloudflare : 4e appel de réconciliation périodique
+- [x] Recette : 20 contrôles unitaires, 39 contrôles E2E, recettes existantes rejouées
+
+## Phase 14 (auto-réel) — Robots automatiques sur l'exchange (faite, wallet en garde à venir)
+
+Détail complet : [`docs/PHASE14-AUTO-REEL.md`](./docs/PHASE14-AUTO-REEL.md).
+
+- [x] Mandat « auto » explicite (mot de passe + phrase « AUTORISER LES ROBOTS REELS »), mêmes plafonds que le mandat manuel, expirant automatiquement
+- [x] Robot en mode RÉEL : les ordres du moteur partent au marché sur la connexion exchange (clé sans retrait), sans confirmation par ordre
+- [x] Garde-fous par ordre, par jour et par nombre d'ordres ; état du robot mis à jour seulement pour les ordres exécutés
+- [x] Arrêt manuel et arrêt d'urgence : vente réelle de la position au marché ; alerte si la vente échoue
+- [x] Tick planifié (cron) étendu aux robots réels, 5 robots réels traités au maximum par appel
+- [x] UI : choix Simulation / Réel, badge RÉEL sur robots et ordres, section « mandat auto » dans Trading réel
+- [x] Recette : 37 contrôles unitaires, 18 contrôles HTTP, recettes phases 11 à 13 rejouées
+- [ ] Wallet détenu par l'utilisateur (fonds en garde par l'app) : non commencé, chantier sécurité et légal séparé
+- [ ] Opportunités en réel : non commencé, aucune action automatique possible via un exchange (à décider)
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

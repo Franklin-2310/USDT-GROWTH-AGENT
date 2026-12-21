@@ -46,6 +46,7 @@ export type LedgerEventType =
   | 'FEE'
   | 'CONVERSION'
   | 'ADJUSTMENT'
+  | 'REVERSAL'
   | 'INTERNAL_TRANSFER'
   | 'PAPER_PNL_IGNORED';
 
@@ -105,6 +106,10 @@ export interface ExchangeConnection {
     amount: number;
     valueUsdt: number;
     priceTimestampUtc: string;
+    /** Part disponible (non bloquée) renvoyée par l'exchange, si fournie. */
+    free?: number;
+    /** Part bloquée en ordres ou en retrait, si fournie. */
+    used?: number;
   }>;
 }
 
@@ -124,9 +129,21 @@ export interface WalletConnection {
     unlocksAtUtc: string;
   }>;
   balanceUsdt: number;
+  /** Provenance du solde affiché : jamais présenté comme une vérité on-chain. */
+  balanceSource?: 'DEMO' | 'USER_ESTIMATE' | 'LEDGER_ESTIMATE';
+  balanceSourceDetail?: string;
+  balanceUpdatedAtUtc?: string;
   isDemo: boolean;
   connectedAtUtc: string;
 }
+
+export type TransferVerificationStatus =
+  | 'NOT_REQUIRED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'SIMULATED'
+  | 'FAILED'
+  | 'UNAVAILABLE';
 
 export interface TransferIntent {
   id: string;
@@ -142,6 +159,7 @@ export interface TransferIntent {
   estimatedFee: number;
   netAmount: number;
   feeSource: string;
+  feeVersion?: string;
   feeTimestampUtc: string;
   state: TransferState;
   txHash: string | null;
@@ -149,6 +167,12 @@ export interface TransferIntent {
   requiredConfirmations: number;
   isInternalTransfer: boolean;
   isDemo: boolean;
+  /** Résultat de la vérification serveur de la transaction réelle. */
+  verificationStatus?: TransferVerificationStatus;
+  verificationProvider?: string | null;
+  verificationDetail?: string | null;
+  verifiedAtUtc?: string | null;
+  receivedAmount?: number | null;
   createdAtUtc: string;
   updatedAtUtc: string;
 }
@@ -169,6 +193,9 @@ export interface LedgerEvent {
   status: 'CONFIRMED' | 'PENDING' | 'FAILED' | 'RECONCILED';
   reference: string;
   note: string;
+  /** Identifiant de l'écriture annulée par cette écriture compensatoire. */
+  reversesEventId?: string | null;
+  correctionReason?: string | null;
   isDemo: boolean;
 }
 
@@ -200,6 +227,8 @@ export interface EvidenceSnapshot {
 }
 
 export interface OpportunityScoreBreakdown {
+  /** Version de la grille de score, pour recalculer un classement à l'identique. */
+  version?: string;
   total: number; // /100
   eligibility: number; // /25
   noDeposit: number; // /20
@@ -208,6 +237,10 @@ export interface OpportunityScoreBreakdown {
   netValue: number; // /10
   effort: number; // /10
   deadline: number; // /5
+  /** Règles éliminatoires appliquées et raisons lisibles du score. */
+  vetoes?: string[];
+  reasons?: string[];
+  missing?: string[];
 }
 
 export type TrustVerdict = 'VERIFIED' | 'TO_VERIFY' | 'SUSPICIOUS' | 'FAKE' | 'EXPIRED';
@@ -371,6 +404,41 @@ export interface MissionTask {
   status: 'IN_PROGRESS' | 'COMPLETED' | 'OVERDUE' | 'CANCELLED';
   reminderEnabled: boolean;
   updatedAtUtc: string;
+  isDemo: boolean;
+}
+
+export interface NetworkFeeParam {
+  id: string;
+  network: string;
+  asset: string;
+  estimatedFeeUsdt: number;
+  source: string;
+  sourceUrl: string | null;
+  version: string;
+  updatedAtUtc: string;
+  isFallback: boolean;
+}
+
+export interface ReconciliationItem {
+  id: string;
+  label: string;
+  status: 'OK' | 'WARNING' | 'GAP';
+  internalValue: string;
+  externalValue: string;
+  detail: string;
+}
+
+export interface ReconciliationReport {
+  id: string;
+  userId: string;
+  createdAtUtc: string;
+  status: 'OK' | 'PARTIAL' | 'GAP';
+  confirmedCapitalUsdt: number;
+  ledgerCapitalUsdt: number;
+  externalCapitalUsdt: number;
+  differenceUsdt: number;
+  priceStale: boolean;
+  items: ReconciliationItem[];
   isDemo: boolean;
 }
 
@@ -556,7 +624,11 @@ export interface BotRun {
     dailyLossLimitPct: number;
     maxTradesPerDay: number;
   };
-  isSimulationOnly: true;
+  /** Mode d'exécution : papier (simulation) ou réel (ordres automatiques sur l'exchange). */
+  executionMode?: 'PAPER' | 'REAL';
+  /** Connexion exchange utilisée pour un robot réel. */
+  connectionId?: string | null;
+  isSimulationOnly: boolean;
 }
 
 export interface BotTrade {
@@ -571,7 +643,23 @@ export interface BotTrade {
   pnlUsdt: number | null;
   reason: string;
   executedAtUtc: string;
-  isSimulationOnly: true;
+  executionMode?: 'PAPER' | 'REAL';
+  realOrderId?: string | null;
+  exchangeOrderId?: string | null;
+  isSimulationOnly: boolean;
+}
+
+export interface BotRealAutoInfo {
+  available: boolean;
+  reason: string | null;
+  phrase: string;
+  connections: Array<{
+    id: string;
+    providerName: string;
+    maskedAccount: string;
+    lastBalanceUsdt: number | null;
+  }>;
+  autoMandate: RealTradingMandate | null;
 }
 
 export interface BotWorkspaceSnapshot {
@@ -580,7 +668,8 @@ export interface BotWorkspaceSnapshot {
   runs: BotRun[];
   trades: BotTrade[];
   disclaimer: string;
-  isSimulationOnly: true;
+  isSimulationOnly: boolean;
+  realAuto?: BotRealAutoInfo;
 }
 
 // ==========================================
@@ -613,6 +702,8 @@ export interface RealTradingMandate {
   maxOrderUsdt: number;
   maxDailyUsdt: number;
   maxOrdersPerDay: number;
+  /** Vrai si le mandat autorise les robots automatiques à passer des ordres réels. */
+  autoAllowed?: boolean;
   revokedAtUtc: string | null;
   revokeReason: string | null;
 }
@@ -646,6 +737,10 @@ export interface RealOrder {
   errorMessage: string | null;
   createdAtUtc: string;
   updatedAtUtc: string;
+  /** Origine de l'ordre : manuel ou robot automatique. */
+  source?: 'MANUAL' | 'BOT_AUTO';
+  /** Robot à l'origine de l'ordre (source BOT_AUTO). */
+  runId?: string | null;
   isReal: true;
 }
 
@@ -661,7 +756,7 @@ export interface RealTradingSnapshot {
   connections: RealTradingConnection[];
   mandate: RealTradingMandate | null;
   orders: RealOrder[];
-  phrases: { connect: string; arm: string; order: string };
+  phrases: { connect: string; arm: string; order: string; auto: string };
   disclaimer: string;
 }
 

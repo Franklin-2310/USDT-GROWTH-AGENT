@@ -33,7 +33,17 @@ import {
   releaseLock,
 } from './server/redis.ts';
 import { runOpportunityScan } from './server/scanner.ts';
-import { isProviderSupported, syncExchangeBalances } from './server/exchangeSync.ts';
+import { isProviderSupported, syncExchangeBalances, validateReadOnlyExchange } from './server/exchangeSync.ts';
+import {
+  applyFeeParamUpdate,
+  ensureNetworkFeeParams,
+  getNetworkFeeParam,
+  listNetworkFeeParams,
+  networkCatalogWithFees,
+  validateFeeParamUpdate,
+} from './server/networkParams.ts';
+import { verifyOnChainTransfer } from './server/onchainVerify.ts';
+import { buildReconciliationReport } from './server/reconciliation.ts';
 import { ingestOpportunities } from './server/opportunityIngest.ts';
 import { buildVerification } from './server/trust.ts';
 import { collectSocialTruth } from './server/socialCollect.ts';
@@ -47,6 +57,14 @@ import {
   tickBotRun,
 } from './server/botEngine.ts';
 import {
+  closeRealBotPosition,
+  tickBotWithRealOrders,
+  type AutoOrderDraft,
+  type AutoRealContext,
+  type AutoTickOutcome,
+  type ClosePositionOutcome,
+} from './server/autoBot.ts';
+import {
   cancelRealOrderWithClient,
   createRealExchangeClient,
   evaluateRealOrderGuardrails,
@@ -56,7 +74,9 @@ import {
   REAL_PHRASES,
   realTradingDisabledReason,
   sanitizeRealError,
+  validateMandateLimits,
   validateRealOrderInput,
+  type CcxtRealClient,
 } from './server/realTrading.ts';
 import {
   accruePosition,
@@ -135,11 +155,15 @@ import {
   runResearchAssistant,
 } from './server/gemini.ts';
 import type {
+  BotRealAutoInfo,
+  BotRun,
+  BotTrade,
   BotWorkspaceSnapshot,
   CapitalSimulationSummary,
   ExchangeConnection,
   ExchangeProviderId,
   LedgerEvent,
+  MarketCandle,
   MissionTask,
   Opportunity,
   PaperOrder,
@@ -149,6 +173,7 @@ import type {
   RewardRecord,
   TransferIntent,
   UserProfile,
+  WalletConnection,
 } from './src/types/domain.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -1450,6 +1475,7 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.exchanges = store.exchanges.filter((x) => x.userId !== uid);
   store.wallets = store.wallets.filter((x) => x.userId !== uid);
   store.transfers = store.transfers.filter((x) => x.userId !== uid);
+  store.reconciliations = store.reconciliations.filter((x) => x.userId !== uid);
   store.ledger = store.ledger.filter((x) => x.userId !== uid);
   store.rewards = store.rewards.filter((x) => x.userId !== uid);
   store.opportunityActions = store.opportunityActions.filter((x) => x.userId !== uid);
@@ -1982,7 +2008,7 @@ app.get('/api/v1/exchanges', requireAuth, (req: AuthedRequest, res: Response) =>
   res.json({ exchanges: list });
 });
 
-app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
   const providerId = req.params.provider as ExchangeProviderId;
   const providerMeta = EXCHANGE_PROVIDERS.find((p) => p.id === providerId);
   if (!providerMeta) {
@@ -2008,6 +2034,7 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
   }
 
   const { label, apiKey, apiSecret, passphrase, requestedPermissions, ipWhitelist, simulatedDemoBalance } = req.body ?? {};
+  const isDemoSync = req.user!.isDemo || Boolean(simulatedDemoBalance);
   const perms: string[] = Array.isArray(requestedPermissions)
     ? requestedPermissions.map((p) => String(p).toUpperCase())
     : ['READ_ONLY'];
@@ -2052,8 +2079,31 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
     return;
   }
 
+  // Test réel de la clé en lecture seule : seul le solde est lu, aucun ordre
+  // ni retrait n'est tenté. Les connexions DEMO explicites gardent le chemin simulé.
+  if (!isDemoSync) {
+    const validation = await validateReadOnlyExchange(providerId, {
+      apiKey: apiKey.trim(),
+      apiSecret: apiSecret.trim(),
+      passphrase: typeof passphrase === 'string' && passphrase.trim() ? passphrase.trim() : undefined,
+    });
+    if (!validation.ok) {
+      appendAuditEvent(
+        req.user!.id,
+        maskEmail(req.user!.email),
+        'EXCHANGE_CONNECT',
+        'REJECTED',
+        `Validation lecture seule échouée pour ${providerMeta.name}${validation.forbidden ? ' (permission interdite détectée)' : ''}`
+      );
+      res.status(validation.forbidden ? 403 : 400).json({
+        code: validation.forbidden ? 'FORBIDDEN_PERMISSION' : 'INVALID_CREDENTIALS',
+        error: validation.error ?? `Validation lecture seule échouée auprès de ${providerMeta.name}.`,
+      });
+      return;
+    }
+  }
+
   const now = new Date().toISOString();
-  const isDemoSync = req.user!.isDemo || Boolean(simulatedDemoBalance);
   const syncedVal = Number.isFinite(Number(simulatedDemoBalance)) && Number(simulatedDemoBalance) >= 0
     ? Number(simulatedDemoBalance)
     : 0;
@@ -2079,13 +2129,13 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
     label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 48) : `${providerMeta.name} Read-only`,
     maskedAccount: `${providerId}_${maskKeyId(apiKey.trim())}`,
     authMethod: 'API_KEY_READ_ONLY',
-    scopes: ['READ_ONLY', 'BALANCE_VIEW'],
+    scopes: isDemoSync ? ['READ_ONLY', 'BALANCE_VIEW', 'DEMO'] : ['READ_ONLY', 'BALANCE_VIEW'],
     ipWhitelist: typeof ipWhitelist === 'string' && ipWhitelist.trim() ? ipWhitelist.trim() : null,
     status: 'CONNECTED',
     errorMessage: null,
     syncedCapitalUsdt: syncedVal,
     lastValidatedAtUtc: now,
-    lastSyncAtUtc: now,
+    lastSyncAtUtc: isDemoSync ? now : null,
     isDemo: isDemoSync,
     assets: syncedVal > 0 ? [{ asset: 'USDT', amount: syncedVal, valueUsdt: syncedVal, priceTimestampUtc: now }] : [],
     encryptedCredentialsRef: envelope,
@@ -2103,7 +2153,7 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
   res.status(201).json({ exchange: stripExchangeSecret(created) });
 });
 
-app.post('/api/v1/exchanges/:id/test', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/exchanges/:id/test', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
   const ex = store.exchanges.find((e) => e.id === req.params.id && e.userId === req.user!.id);
   if (!ex) {
     res.status(404).json({ error: 'Connexion exchange introuvable.' });
@@ -2118,10 +2168,39 @@ app.post('/api/v1/exchanges/:id/test', requireAuth, requireVerifiedEmail, (req: 
   } else if (simulateMode === 'REVOKED') {
     ex.status = 'REVOKED';
     ex.errorMessage = 'Clé révoquée ou expirée côté fournisseur. Reconnectez une clé Read-only.';
-  } else {
+  } else if (ex.isDemo) {
     ex.status = 'CONNECTED';
     ex.errorMessage = null;
     ex.lastValidatedAtUtc = now;
+  } else {
+    const plaintext = decryptSecretEnvelope(ex.encryptedCredentialsRef, secretEnvelopeAad(ex.userId, `exchange:${ex.id}`));
+    if (!plaintext) {
+      ex.status = 'REVOKED';
+      ex.errorMessage = 'Identifiants illisibles : reconnectez la clé.';
+    } else {
+      try {
+        const creds = JSON.parse(plaintext) as { apiKey?: string; apiSecret?: string; passphrase?: string };
+        const validation =
+          creds.apiKey && creds.apiSecret
+            ? await validateReadOnlyExchange(ex.provider, {
+                apiKey: creds.apiKey,
+                apiSecret: creds.apiSecret,
+                passphrase: creds.passphrase,
+              })
+            : { ok: false, error: 'Clé API ou secret manquant.' };
+        if (!validation.ok) {
+          ex.status = 'forbidden' in validation && validation.forbidden ? 'PERMISSION_MISMATCH' : 'REVOKED';
+          ex.errorMessage = validation.error ?? 'Validation de la clé échouée.';
+        } else {
+          ex.status = 'CONNECTED';
+          ex.errorMessage = null;
+          ex.lastValidatedAtUtc = now;
+        }
+      } catch {
+        ex.status = 'REVOKED';
+        ex.errorMessage = 'Identifiants stockés illisibles.';
+      }
+    }
   }
 
   saveStore();
@@ -2417,7 +2496,7 @@ app.delete('/api/v1/real/connections/:id', requireAuth, requireVerifiedEmail, (r
   res.json({ ok: true, snapshot: buildRealSnapshot(user) });
 });
 
-app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+function armRealMandate(req: AuthedRequest, res: Response, auto: boolean): void {
   const user = req.user!;
   const config = getRealTradingConfig();
   if (user.isDemo) {
@@ -2433,8 +2512,12 @@ app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequ
     res.status(403).json({ error: 'Mot de passe incorrect.' });
     return;
   }
-  if (typeof body.confirmText !== 'string' || body.confirmText.trim() !== REAL_PHRASES.arm) {
-    res.status(400).json({ error: `Saisissez la phrase « ${REAL_PHRASES.arm} » pour armer le mandat réel.` });
+  const phrase = auto ? REAL_PHRASES.auto : REAL_PHRASES.arm;
+  if (typeof body.confirmText !== 'string' || body.confirmText.trim() !== phrase) {
+    res.status(400).json({
+      code: 'CONFIRM_PHRASE_REQUIRED',
+      error: `Saisissez la phrase « ${phrase} » pour armer le mandat réel${auto ? ' automatique' : ''}.`,
+    });
     return;
   }
   const hasConnection = store.realConnections.some((c) => c.userId === user.id && c.status === 'CONNECTED');
@@ -2442,21 +2525,15 @@ app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequ
     res.status(409).json({ error: 'Connectez d’abord une clé réelle valide (lecture + TRADE, sans WITHDRAW).' });
     return;
   }
-  const maxOrderUsdt = Number(body.maxOrderUsdt ?? config.maxOrderUsdt);
-  const maxDailyUsdt = Number(body.maxDailyUsdt ?? config.maxDailyUsdt);
-  const maxOrdersPerDay = Math.round(Number(body.maxOrdersPerDay ?? config.maxOrdersPerDay));
-  if (!Number.isFinite(maxOrderUsdt) || maxOrderUsdt <= 0 || maxOrderUsdt > config.maxOrderUsdt) {
-    res.status(400).json({ error: `Plafond par ordre invalide (maximum serveur : ${config.maxOrderUsdt} USDT).` });
+  const limits = validateMandateLimits(
+    { maxOrderUsdt: body.maxOrderUsdt, maxDailyUsdt: body.maxDailyUsdt, maxOrdersPerDay: body.maxOrdersPerDay },
+    config
+  );
+  if (!limits.ok) {
+    res.status(400).json({ error: limits.error });
     return;
   }
-  if (!Number.isFinite(maxDailyUsdt) || maxDailyUsdt < maxOrderUsdt || maxDailyUsdt > config.maxDailyUsdt) {
-    res.status(400).json({ error: `Plafond journalier invalide (entre le plafond par ordre et ${config.maxDailyUsdt} USDT).` });
-    return;
-  }
-  if (!Number.isFinite(maxOrdersPerDay) || maxOrdersPerDay < 1 || maxOrdersPerDay > config.maxOrdersPerDay) {
-    res.status(400).json({ error: `Nombre d’ordres par jour invalide (1 à ${config.maxOrdersPerDay}).` });
-    return;
-  }
+  const { maxOrderUsdt, maxDailyUsdt, maxOrdersPerDay } = limits.value;
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresAtUtc = new Date(now.getTime() + config.mandateHours * 3600_000).toISOString();
@@ -2469,6 +2546,7 @@ app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequ
     existing.maxOrderUsdt = maxOrderUsdt;
     existing.maxDailyUsdt = maxDailyUsdt;
     existing.maxOrdersPerDay = maxOrdersPerDay;
+    existing.autoAllowed = auto;
     existing.revokedAtUtc = null;
     existing.revokeReason = null;
     mandate = existing;
@@ -2482,15 +2560,35 @@ app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequ
       maxOrderUsdt,
       maxDailyUsdt,
       maxOrdersPerDay,
+      autoAllowed: auto,
       revokedAtUtc: null,
       revokeReason: null,
     };
     store.realMandates.push(mandate);
   }
   saveStore();
-  appendAuditEvent(user.id, maskEmail(user.email), 'REAL_ARM', 'SUCCESS', `Mandat réel armé : ${maxOrderUsdt} USDT/ordre, ${maxDailyUsdt} USDT/jour, ${maxOrdersPerDay} ordres/jour, expire ${expiresAtUtc}`);
-  pushRealAlert(user, 'Trading réel armé', `Mandat actif jusqu’à ${expiresAtUtc}. Plafond ${maxOrderUsdt} USDT par ordre.`, 'WARNING');
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'REAL_ARM',
+    'SUCCESS',
+    `Mandat réel${auto ? ' automatique (robots)' : ' manuel'} armé : ${maxOrderUsdt} USDT/ordre, ${maxDailyUsdt} USDT/jour, ${maxOrdersPerDay} ordres/jour, expire ${expiresAtUtc}`
+  );
+  pushRealAlert(
+    user,
+    auto ? 'Robots réels autorisés' : 'Trading réel armé',
+    `Mandat actif jusqu’à ${expiresAtUtc}. Plafond ${maxOrderUsdt} USDT par ordre.${auto ? ' Les robots peuvent passer des ordres réels automatiquement dans ces plafonds.' : ''}`,
+    'WARNING'
+  );
   res.json({ mandate, snapshot: buildRealSnapshot(user) });
+}
+
+app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  armRealMandate(req, res, false);
+});
+
+app.post('/api/v1/real/arm-auto', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  armRealMandate(req, res, true);
 });
 
 app.post('/api/v1/real/disarm', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
@@ -2726,7 +2824,16 @@ app.post('/api/v1/real/orders/:id/cancel', requireAuth, requireVerifiedEmail, as
 // ==========================================
 app.get('/api/v1/wallets', requireAuth, (req: AuthedRequest, res: Response) => {
   const wallets = store.wallets.filter((w) => w.userId === req.user!.id);
-  res.json({ wallets, supportedNetworks: SUPPORTED_NETWORKS });
+  ensureNetworkFeeParams();
+  res.json({ wallets, supportedNetworks: networkCatalogWithFees() });
+});
+
+app.get('/api/v1/transfers/network-params', requireAuth, (_req: AuthedRequest, res: Response) => {
+  res.json({
+    fees: listNetworkFeeParams(),
+    networks: networkCatalogWithFees(),
+    disclaimer: 'Les frais sont des estimations versionnées et horodatées. Ils ne remplacent pas le prix affiché par votre exchange ou votre wallet au moment de signer.',
+  });
 });
 
 app.post('/api/v1/wallets/connect', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -2742,13 +2849,16 @@ app.post('/api/v1/wallets/connect', requireAuth, (req: AuthedRequest, res: Respo
   const existing = store.wallets.find((w) => w.userId === req.user!.id && w.address.toLowerCase() === cleanAddr.toLowerCase());
   if (existing) {
     existing.network = net;
+    existing.balanceSource = existing.balanceSource ?? (isDemoWallet ? 'DEMO' : 'USER_ESTIMATE');
+    existing.balanceSourceDetail = existing.balanceSourceDetail ?? 'Solde estimé non vérifié on-chain';
+    existing.balanceUpdatedAtUtc = existing.balanceUpdatedAtUtc ?? new Date().toISOString();
     saveStore();
     res.json({ wallet: existing });
     return;
   }
 
   const now = new Date().toISOString();
-  const wallet = {
+  const wallet: WalletConnection = {
     id: `wal-${crypto.randomUUID()}`,
     userId: req.user!.id,
     connectorType: (['EVM_INJECTED', 'WALLETCONNECT_DEMO', 'WATCH_ONLY'].includes(connectorType)
@@ -2760,6 +2870,11 @@ app.post('/api/v1/wallets/connect', requireAuth, (req: AuthedRequest, res: Respo
     chainId: net.includes('Sepolia') ? 421614 : 42161,
     allowlistedAddresses: [],
     balanceUsdt: Number.isFinite(Number(balanceUsdt)) && Number(balanceUsdt) >= 0 ? Number(balanceUsdt) : 0,
+    balanceSource: isDemoWallet ? 'DEMO' : 'USER_ESTIMATE',
+    balanceSourceDetail: isDemoWallet
+      ? 'Solde de test fourni à la connexion (réseau de test ou mode démo)'
+      : 'Solde estimé fourni par l’utilisateur, non vérifié on-chain',
+    balanceUpdatedAtUtc: now,
     isDemo: isDemoWallet,
     connectedAtUtc: now,
   };
@@ -2807,13 +2922,19 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     return;
   }
   const amount = Number(grossAmount);
+  if (wallet.network !== network) {
+    res.status(400).json({ error: `Le réseau choisi (${network}) ne correspond pas au réseau du wallet (${wallet.network}).` });
+    return;
+  }
   const check = validateTransferParams({ asset, network, address: wallet.address, amount });
   if (!check.ok) {
     res.status(400).json({ error: check.error });
     return;
   }
   const now = new Date().toISOString();
-  const fee = check.networkSpec.estimatedFeeUsdt;
+  const feeParam = getNetworkFeeParam(network, asset);
+  const fee = feeParam.estimatedFeeUsdt;
+  const isDemoTransfer = wallet.isDemo || network.includes('Testnet');
   const intent: TransferIntent = {
     id: `trf-${crypto.randomUUID()}`,
     userId: req.user!.id,
@@ -2827,14 +2948,20 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     grossAmount: amount,
     estimatedFee: fee,
     netAmount: Math.max(0, Number((amount - fee).toFixed(4))),
-    feeSource: `Estimateur RPC ${network}`,
+    feeSource: `${feeParam.source} (v${feeParam.version})`,
+    feeVersion: feeParam.version,
     feeTimestampUtc: now,
     state: 'AWAITING_SIGNATURE',
     txHash: null,
     confirmations: 0,
     requiredConfirmations: check.networkSpec.requiredConfirmations,
     isInternalTransfer: Boolean(isInternalTransfer),
-    isDemo: wallet.isDemo || network.includes('Testnet'),
+    isDemo: isDemoTransfer,
+    verificationStatus: isDemoTransfer ? 'SIMULATED' : 'PENDING',
+    verificationProvider: null,
+    verificationDetail: null,
+    verifiedAtUtc: null,
+    receivedAmount: null,
     createdAtUtc: now,
     updatedAtUtc: now,
   };
@@ -2853,6 +2980,10 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     return;
   }
   const amount = Number(grossAmount);
+  if (wallet.network !== network) {
+    res.status(400).json({ error: `Le réseau choisi (${network}) ne correspond pas au réseau du wallet (${wallet.network}).` });
+    return;
+  }
   const check = validateTransferParams({
     asset,
     network,
@@ -2865,12 +2996,49 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     res.status(400).json({ error: check.error });
     return;
   }
-  const fee = check.networkSpec.estimatedFeeUsdt;
+  const toAddressClean = String(toAddress).trim();
+  const allowlisted = wallet.allowlistedAddresses.find(
+    (entry) =>
+      entry.network === network && entry.address.trim().toLowerCase() === toAddressClean.toLowerCase()
+  );
+  if (!allowlisted) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'TRANSFER_WITHDRAW_VALIDATION',
+      'REJECTED',
+      `Destination absente de l’allowlist (${network})`
+    );
+    res.status(403).json({
+      code: 'DESTINATION_NOT_ALLOWLISTED',
+      error: 'Retrait refusé : ajoutez d’abord cette adresse à la liste d’adresses autorisées de ce wallet, sur le même réseau.',
+    });
+    return;
+  }
+  const unlockMs = Date.parse(allowlisted.unlocksAtUtc);
+  if (Number.isFinite(unlockMs) && Date.now() < unlockMs) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'TRANSFER_WITHDRAW_VALIDATION',
+      'REJECTED',
+      'Délai de sécurité de l’allowlist non écoulé'
+    );
+    res.status(423).json({
+      code: 'ALLOWLIST_LOCKED',
+      error: `Adresse autorisée mais encore en délai de sécurité. Réessayez après ${new Date(unlockMs).toISOString()} (15 minutes après l’ajout).`,
+      unlocksAtUtc: allowlisted.unlocksAtUtc,
+    });
+    return;
+  }
+  const feeParam = getNetworkFeeParam(network, asset);
+  const fee = feeParam.estimatedFeeUsdt;
   if (amount > wallet.balanceUsdt) {
     res.status(400).json({ error: `Solde estimé insuffisant sur le wallet (${wallet.balanceUsdt} USDT).` });
     return;
   }
   const now = new Date().toISOString();
+  const isDemoTransfer = wallet.isDemo || network.includes('Testnet');
   const intent: TransferIntent = {
     id: `trf-${crypto.randomUUID()}`,
     userId: req.user!.id,
@@ -2878,20 +3046,26 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     asset,
     network,
     fromAddress: wallet.address,
-    toAddress: String(toAddress).trim(),
+    toAddress: toAddressClean,
     memoTag: memoTag ? String(memoTag).trim() : null,
     memoRequired: check.networkSpec.memoRequiredAssets.includes(asset),
     grossAmount: amount,
     estimatedFee: fee,
     netAmount: Math.max(0, Number((amount - fee).toFixed(4))),
-    feeSource: `Simulateur Gas ${network}`,
+    feeSource: `${feeParam.source} (v${feeParam.version})`,
+    feeVersion: feeParam.version,
     feeTimestampUtc: now,
     state: 'AWAITING_SIGNATURE',
     txHash: null,
     confirmations: 0,
     requiredConfirmations: check.networkSpec.requiredConfirmations,
     isInternalTransfer: Boolean(isInternalTransfer),
-    isDemo: wallet.isDemo || network.includes('Testnet'),
+    isDemo: isDemoTransfer,
+    verificationStatus: isDemoTransfer ? 'SIMULATED' : 'PENDING',
+    verificationProvider: null,
+    verificationDetail: null,
+    verifiedAtUtc: null,
+    receivedAmount: null,
     createdAtUtc: now,
     updatedAtUtc: now,
   };
@@ -2908,14 +3082,37 @@ app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: 
     res.status(404).json({ error: 'Transfert introuvable.' });
     return;
   }
+  if (trf.state === 'CONFIRMED') {
+    res.status(409).json({ error: 'Ce transfert est déjà confirmé.', transfer: trf });
+    return;
+  }
   const { txHash } = req.body ?? {};
-  const cleanHash =
-    typeof txHash === 'string' && txHash.trim().length >= 12
-      ? txHash.trim()
-      : `0x${crypto.randomBytes(32).toString('hex')}`;
+  const providedHash = typeof txHash === 'string' ? txHash.trim() : '';
+  if (!trf.isDemo && providedHash.length < 12) {
+    res.status(400).json({
+      code: 'TX_HASH_REQUIRED',
+      error: 'Hash de transaction réel requis. Copiez-le depuis votre exchange ou votre wallet après l’envoi.',
+    });
+    return;
+  }
+  const cleanHash = providedHash.length >= 12 ? providedHash : `0x${crypto.randomBytes(32).toString('hex')}`;
+  if (
+    !trf.isDemo &&
+    store.transfers.some((other) => other.id !== trf.id && other.userId === req.user!.id && other.txHash === cleanHash)
+  ) {
+    res.status(409).json({ code: 'DUPLICATE_TX_HASH', error: 'Ce hash de transaction est déjà utilisé par un autre transfert de votre compte.' });
+    return;
+  }
   trf.txHash = cleanHash;
   trf.state = 'PENDING';
-  trf.confirmations = 1;
+  trf.confirmations = trf.isDemo ? 1 : 0;
+  trf.verificationStatus = trf.isDemo ? 'SIMULATED' : 'PENDING';
+  trf.verificationProvider = null;
+  trf.verificationDetail = trf.isDemo
+    ? 'Transfert de démonstration : confirmation simulée, aucune vérification blockchain.'
+    : 'En attente de vérification serveur on-chain.';
+  trf.verifiedAtUtc = null;
+  trf.receivedAmount = null;
   trf.updatedAtUtc = new Date().toISOString();
   saveStore();
   appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_SUBMITTED_PENDING', 'SUCCESS', `Hash ${cleanHash.slice(0, 12)}... en attente`);
@@ -2923,7 +3120,7 @@ app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: 
 });
 
 // TRF-05: Confirm on-chain -> idempotent ledger event
-app.post('/api/v1/transfers/:id/confirm', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/transfers/:id/confirm', requireAuth, async (req: AuthedRequest, res: Response) => {
   const trf = store.transfers.find((t) => t.id === req.params.id && t.userId === req.user!.id);
   if (!trf) {
     res.status(404).json({ error: 'Transfert introuvable.' });
@@ -2934,11 +3131,85 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, (req: AuthedRequest, res:
 
   if (outcome === 'FAILED') {
     trf.state = 'FAILED';
+    trf.verificationStatus = trf.isDemo ? 'SIMULATED' : 'FAILED';
+    trf.verificationDetail = 'Marqué en échec par l’utilisateur : aucun crédit appliqué.';
     trf.updatedAtUtc = now;
     saveStore();
-    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_FAILED', 'ERROR', `Transfert ${trf.id.slice(0, 8)} échoué on-chain (aucun crédit)`);
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_FAILED', 'ERROR', `Transfert ${trf.id.slice(0, 8)} échoué (aucun crédit)`);
     res.json({ transfer: trf });
     return;
+  }
+
+  // Un transfert déjà confirmé reste idempotent : aucune double écriture.
+  if (trf.state === 'CONFIRMED') {
+    res.json({ transfer: trf, idempotent: true });
+    return;
+  }
+
+  // Vérification serveur avant tout crédit pour un transfert réel.
+  if (!trf.isDemo) {
+    if (!trf.txHash) {
+      res.status(400).json({ code: 'TX_HASH_REQUIRED', error: 'Aucun hash de transaction à vérifier. Soumettez d’abord le hash réel.' });
+      return;
+    }
+    if (trf.direction === 'WITHDRAW_TO_EXCHANGE') {
+      const sourceWallet = store.wallets.find((w) => w.userId === req.user!.id && w.address === trf.fromAddress);
+      const allowed = sourceWallet?.allowlistedAddresses.find(
+        (entry) => entry.network === trf.network && entry.address.trim().toLowerCase() === trf.toAddress.trim().toLowerCase()
+      );
+      if (!allowed || (Number.isFinite(Date.parse(allowed.unlocksAtUtc)) && Date.now() < Date.parse(allowed.unlocksAtUtc))) {
+        trf.state = 'REJECTED';
+        trf.verificationStatus = 'FAILED';
+        trf.verificationDetail = 'Destination absente de l’allowlist ou délai de sécurité non écoulé.';
+        trf.updatedAtUtc = now;
+        saveStore();
+        appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_CONFIRMED', 'REJECTED', 'Retrait hors allowlist bloqué avant crédit');
+        res.status(403).json({ code: 'DESTINATION_NOT_ALLOWLISTED', error: trf.verificationDetail, transfer: trf });
+        return;
+      }
+    }
+    const verification = await verifyOnChainTransfer({
+      txHash: trf.txHash,
+      network: trf.network,
+      asset: trf.asset,
+      direction: trf.direction,
+      toAddress: trf.toAddress,
+      fromAddress: trf.direction === 'WITHDRAW_TO_EXCHANGE' ? trf.fromAddress : undefined,
+      grossAmount: trf.grossAmount,
+      expectedNetAmount: trf.netAmount,
+      requiredConfirmations: trf.requiredConfirmations,
+      memoTag: trf.memoTag,
+      memoRequired: trf.memoRequired,
+    });
+    trf.verificationProvider = verification.provider;
+    trf.verificationDetail = verification.detail;
+    trf.receivedAmount = verification.receivedAmount;
+    trf.confirmations = verification.confirmations;
+    trf.updatedAtUtc = now;
+    trf.verificationStatus = verification.status;
+    if (verification.status !== 'VERIFIED') {
+      if (verification.status === 'FAILED') {
+        trf.state = 'FAILED';
+        saveStore();
+        appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_VERIFICATION', 'REJECTED', verification.detail.slice(0, 160));
+        res.status(422).json({ code: 'ONCHAIN_VERIFICATION_FAILED', error: verification.detail, transfer: trf, verification });
+        return;
+      }
+      saveStore();
+      appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_VERIFICATION', verification.status === 'UNAVAILABLE' ? 'ERROR' : 'SUCCESS', verification.detail.slice(0, 160));
+      res.status(verification.status === 'UNAVAILABLE' ? 503 : 202).json({
+        code: verification.status === 'UNAVAILABLE' ? 'ONCHAIN_VERIFICATION_UNAVAILABLE' : 'ONCHAIN_PENDING',
+        error: verification.detail,
+        transfer: trf,
+        verification,
+      });
+      return;
+    }
+    trf.verifiedAtUtc = now;
+  } else {
+    trf.verificationStatus = 'SIMULATED';
+    trf.verificationProvider = 'SIMULATION_DEMO';
+    trf.verificationDetail = 'Confirmation simulée pour un transfert de démonstration.';
   }
 
   trf.state = 'CONFIRMED';
@@ -2958,6 +3229,11 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, (req: AuthedRequest, res:
         wallet.balanceUsdt = Number((wallet.balanceUsdt + trf.netAmount).toFixed(4));
       } else {
         wallet.balanceUsdt = Math.max(0, Number((wallet.balanceUsdt - trf.grossAmount).toFixed(4)));
+      }
+      if (!trf.isDemo) {
+        wallet.balanceSource = 'LEDGER_ESTIMATE';
+        wallet.balanceSourceDetail = 'Solde estimé mis à jour par le ledger après transfert confirmé (non lu on-chain)';
+        wallet.balanceUpdatedAtUtc = now;
       }
     }
 
@@ -2982,7 +3258,9 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, (req: AuthedRequest, res:
       reference: trf.id.slice(0, 12).toUpperCase(),
       note: trf.isInternalTransfer
         ? 'Transfert interne rapproché (sans double comptage)'
-        : `Transfert ${trf.direction} confirmé on-chain`,
+        : trf.isDemo
+          ? `Transfert ${trf.direction} simulé (démo, aucun crédit réel)`
+          : `Transfert ${trf.direction} vérifié on-chain (${trf.verificationProvider ?? 'RPC'})`,
       isDemo: trf.isDemo,
     });
   }
@@ -3059,6 +3337,72 @@ app.post('/api/v1/portfolio/events', requireAuth, (req: AuthedRequest, res: Resp
   saveStore();
   appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'LEDGER_APPEND', 'SUCCESS', `${type} ${evt.netAmount} ${evt.asset}`);
   res.status(201).json({ event: evt });
+});
+
+// Écriture compensatoire : le ledger reste append-only, l'original n'est jamais modifié.
+app.post('/api/v1/portfolio/events/:id/reverse', requireAuth, (req: AuthedRequest, res: Response) => {
+  const original = store.ledger.find((l) => l.id === req.params.id && l.userId === req.user!.id);
+  if (!original) {
+    res.status(404).json({ error: 'Écriture ledger introuvable.' });
+    return;
+  }
+  if (original.status !== 'CONFIRMED') {
+    res.status(409).json({ error: 'Seule une écriture confirmée peut être compensée.' });
+    return;
+  }
+  const reversibleTypes = ['INITIAL_CAPITAL', 'DEPOSIT', 'WITHDRAWAL', 'ADJUSTMENT'];
+  if (original.source !== 'MANUAL' || !reversibleTypes.includes(original.type)) {
+    res.status(400).json({
+      code: 'LEDGER_ENTRY_NOT_REVERSIBLE',
+      error: 'Seules les écritures manuelles de capital (dépôt, retrait, ajustement, capital initial) peuvent être compensées ici. Les mouvements issus d’un exchange ou d’un wallet gardent leur propre preuve.',
+    });
+    return;
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length < 4 || reason.length > 200) {
+    res.status(400).json({ error: 'Motif de correction requis (4 à 200 caractères).' });
+    return;
+  }
+  if (store.ledger.some((l) => l.userId === req.user!.id && l.reversesEventId === original.id)) {
+    res.status(409).json({ code: 'ALREADY_REVERSED', error: 'Cette écriture possède déjà une écriture compensatoire.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const reversal: LedgerEvent = {
+    id: `led-${crypto.randomUUID()}`,
+    userId: req.user!.id,
+    idempotencyKey: `rev-${original.id}`,
+    type: 'REVERSAL',
+    source: 'MANUAL',
+    sourceDetail: `Compensation de ${original.reference}`,
+    proofOrHash: original.proofOrHash,
+    timestampUtc: now,
+    asset: original.asset,
+    grossAmount: -original.grossAmount,
+    fee: 0,
+    netAmount: -original.netAmount,
+    status: 'CONFIRMED',
+    reference: `REV-${Date.now().toString().slice(-6)}`,
+    note: `Écriture compensatoire de ${original.id} : ${reason}`,
+    reversesEventId: original.id,
+    correctionReason: reason,
+    isDemo: req.user!.isDemo,
+  };
+  store.ledger.unshift(reversal);
+  saveStore();
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'LEDGER_REVERSE', 'SUCCESS', `${original.id} compensée (${reversal.netAmount} ${reversal.asset})`);
+  res.status(201).json({ event: reversal, original });
+});
+
+app.post('/api/v1/portfolio/reconcile', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const report = await buildReconciliationReport(req.user!);
+  appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'RECONCILIATION_RUN', 'SUCCESS', `Statut ${report.status}, écart ${report.differenceUsdt} USDT`);
+  res.status(201).json({ report });
+});
+
+app.get('/api/v1/portfolio/reconciliation', requireAuth, (req: AuthedRequest, res: Response) => {
+  const latest = store.reconciliations.find((r) => r.userId === req.user!.id) ?? null;
+  res.json({ report: latest });
 });
 
 app.get('/api/v1/portfolio/export.csv', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -3526,15 +3870,76 @@ function botCandleLimit(timeframe: '1h' | '4h' | '1d', periodDays: number): numb
   return Math.max(80, Math.min(1000, needed));
 }
 
-function buildBotSnapshot(userId: string): BotWorkspaceSnapshot {
-  const runIds = new Set(store.botRuns.filter((r) => r.userId === userId).map((r) => r.id));
+function botRealAutoInfo(user: StoredUser): BotRealAutoInfo {
+  const config = getRealTradingConfig();
+  const mandate = store.realMandates.find((m) => m.userId === user.id) ?? null;
+  const activeAuto =
+    mandate && mandate.active && mandate.autoAllowed === true && new Date(mandate.expiresAtUtc).getTime() > Date.now()
+      ? mandate
+      : null;
+  const connections = store.realConnections
+    .filter((c) => c.userId === user.id && c.status === 'CONNECTED')
+    .map((c) => ({
+      id: c.id,
+      providerName: c.providerName,
+      maskedAccount: c.maskedAccount,
+      lastBalanceUsdt: c.lastBalanceUsdt,
+    }));
+  let reason: string | null = null;
+  if (user.isDemo) reason = 'Compte DEMO : le trading réel est interdit.';
+  else if (!config.enabled) reason = realTradingDisabledReason(config);
+  else if (!user.emailVerified) reason = 'Confirmez votre adresse e-mail avant de démarrer un robot réel.';
+  else if (connections.length === 0) reason = 'Connectez une clé réelle (lecture + TRADE, sans retrait) dans l’onglet Trading réel.';
+  else if (!activeAuto) {
+    reason = `Armez le mandat « auto » dans l’onglet Trading réel (mot de passe + phrase « ${REAL_PHRASES.auto} »).`;
+  }
+  return { available: reason === null, reason, phrase: REAL_PHRASES.auto, connections, autoMandate: activeAuto };
+}
+
+function realOrderFromDraft(
+  userId: string,
+  connectionId: string,
+  provider: ExchangeProviderId,
+  draft: AutoOrderDraft
+): RealOrder {
+  return {
+    id: draft.id,
+    userId,
+    connectionId,
+    provider,
+    symbol: draft.symbol,
+    side: draft.side,
+    type: draft.type,
+    amountUsdt: draft.amountUsdt,
+    baseQuantity: draft.baseQuantity,
+    limitPrice: draft.limitPrice,
+    status: draft.status,
+    exchangeOrderId: draft.exchangeOrderId,
+    filledQuantity: draft.filledQuantity,
+    averagePrice: draft.averagePrice,
+    feeUsdt: draft.feeUsdt,
+    idempotencyKey: draft.idempotencyKey,
+    errorMessage: draft.errorMessage,
+    createdAtUtc: draft.createdAtUtc,
+    updatedAtUtc: draft.updatedAtUtc,
+    source: draft.source,
+    runId: draft.runId,
+    isReal: true,
+  };
+}
+
+function buildBotSnapshot(user: StoredUser): BotWorkspaceSnapshot {
+  const userId = user.id;
+  const runs = store.botRuns.filter((r) => r.userId === userId).slice(0, 20);
+  const runIds = new Set(runs.map((r) => r.id));
   return {
     models: BOT_MODEL_LIST,
     backtests: store.botBacktests.filter((b) => b.userId === userId).slice(0, 30),
-    runs: store.botRuns.filter((r) => r.userId === userId).slice(0, 20),
+    runs,
     trades: store.botTrades.filter((t) => t.userId === userId && runIds.has(t.runId)).slice(0, 150),
     disclaimer: BOT_DISCLAIMER,
-    isSimulationOnly: true,
+    isSimulationOnly: !runs.some((r) => r.executionMode === 'REAL'),
+    realAuto: botRealAutoInfo(user),
   };
 }
 
@@ -3557,8 +3962,218 @@ function pushBotAlert(
   });
 }
 
+function realCredentialsOf(user: StoredUser, conn: (typeof store.realConnections)[number]): {
+  apiKey: string;
+  apiSecret: string;
+  passphrase?: string;
+} {
+  const plaintext = decryptSecretEnvelope(conn.encryptedCredentialsRef, secretEnvelopeAad(user.id, `real:${conn.id}`));
+  if (!plaintext) throw new Error('Identifiants réels illisibles.');
+  const parsed = JSON.parse(plaintext) as { apiKey?: string; apiSecret?: string; passphrase?: string };
+  if (!parsed.apiKey || !parsed.apiSecret) throw new Error('Identifiants réels incomplets.');
+  return { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret, passphrase: parsed.passphrase };
+}
+
+/**
+ * Avance un robot d'un tick : papier (phase 11) ou réel (phase 14).
+ * En réel, les ordres sont envoyés à l'exchange et enregistrés dans realOrders.
+ * Les écritures du store sont faites ici ; l'appelant appelle saveStore().
+ */
+async function executeBotTickForRun(
+  runIndex: number,
+  candles: MarketCandle[],
+  now: Date = new Date()
+): Promise<{
+  run: BotRun;
+  trades: BotTrade[];
+  errors: string[];
+  signal: AutoTickOutcome['signal'];
+  price: number;
+  equityUsdt: number;
+  executedCount: number;
+}> {
+  const run = store.botRuns[runIndex];
+  const model = botModelById(run.modelId);
+  if (!model) throw new Error('Modèle du robot introuvable.');
+  const user = store.users.find((u) => u.id === run.userId);
+  const config = getRealTradingConfig();
+  const isReal = (run.executionMode ?? 'PAPER') === 'REAL';
+  let client: CcxtRealClient | null = null;
+  let secrets: string[] = [];
+  let conn: (typeof store.realConnections)[number] | null = null;
+  let prepError: string | null = null;
+
+  if (isReal) {
+    if (!user || user.isDemo) prepError = 'Compte DEMO : le trading réel est interdit.';
+    else if (!config.enabled) prepError = realTradingDisabledReason(config);
+    else {
+      conn = store.realConnections.find((c) => c.id === run.connectionId && c.userId === run.userId) ?? null;
+      if (!conn) prepError = 'Connexion réelle introuvable pour ce robot.';
+      else if (conn.status !== 'CONNECTED') prepError = `Connexion réelle indisponible (${conn.status}).`;
+      else {
+        try {
+          const credentials = realCredentialsOf(user, conn);
+          secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+          client = await createRealExchangeClient(conn.provider, credentials);
+        } catch (error) {
+          prepError =
+            sanitizeRealError(error instanceof Error ? error.message : String(error), secrets) ||
+            'Identifiants réels illisibles.';
+        }
+      }
+    }
+  }
+
+  if (prepError && isReal) {
+    const fallback = tickBotRun({ run: { ...run, status: 'STOPPED' }, model, candles, now });
+    if (user) pushRealAlert(user, 'Robot réel : ordre impossible', `${run.modelName} sur ${run.symbol} : ${prepError}`, 'ERROR');
+    return {
+      run,
+      trades: [],
+      errors: [prepError],
+      signal: fallback.signal,
+      price: fallback.price,
+      equityUsdt: fallback.equityUsdt,
+      executedCount: 0,
+    };
+  }
+
+  const dayKey = now.toISOString().slice(0, 10);
+  const today = store.realOrders.filter(
+    (o) =>
+      o.userId === run.userId &&
+      o.createdAtUtc.slice(0, 10) === dayKey &&
+      !['FAILED', 'REJECTED', 'CANCELED'].includes(o.status)
+  );
+  const mandate = store.realMandates.find((m) => m.userId === run.userId) ?? null;
+  const ctx: AutoRealContext = {
+    config,
+    mandate: mandate
+      ? {
+          active: mandate.active,
+          expiresAtUtc: mandate.expiresAtUtc,
+          maxOrderUsdt: mandate.maxOrderUsdt,
+          maxDailyUsdt: mandate.maxDailyUsdt,
+          maxOrdersPerDay: mandate.maxOrdersPerDay,
+          autoAllowed: mandate.autoAllowed === true,
+        }
+      : null,
+    dayOrdersCount: today.length,
+    dayNotionalUsdt: today.reduce((sum, o) => sum + o.amountUsdt, 0),
+    now,
+  };
+
+  let outcome: AutoTickOutcome;
+  try {
+    outcome = await tickBotWithRealOrders({ run, model, candles, client, ctx, secrets });
+  } finally {
+    try {
+      client?.close?.();
+    } catch {
+      // fermeture best-effort
+    }
+  }
+
+  store.botRuns[runIndex] = outcome.run;
+  if (outcome.trades.length > 0) store.botTrades.unshift(...outcome.trades);
+  for (const draft of outcome.orders) {
+    const order = realOrderFromDraft(run.userId, conn?.id ?? run.connectionId ?? '', conn?.provider ?? 'okx', draft);
+    store.realOrders.unshift(order);
+    const bad = order.status === 'FAILED' || order.status === 'REJECTED';
+    appendAuditEvent(
+      run.userId,
+      user ? maskEmail(user.email) : 'robot',
+      'BOT_AUTO_ORDER',
+      bad ? 'ERROR' : 'SUCCESS',
+      `${order.side} ${order.symbol} ${order.amountUsdt} USDT (${order.status})${order.errorMessage ? ` : ${order.errorMessage.slice(0, 100)}` : ''}`
+    );
+  }
+  if (user && outcome.errors.length > 0) {
+    pushRealAlert(user, 'Robot réel : ordre non exécuté', `${run.modelName} sur ${run.symbol} : ${outcome.errors[0]}`, 'ERROR');
+  }
+  if (user && outcome.trades.length > 0) {
+    pushBotAlert(
+      user,
+      'Robot réel : ordre exécuté',
+      `${run.modelName} sur ${run.symbol} : ${outcome.trades.length} ordre(s) réel(s) exécuté(s).`,
+      'CONFIRMED'
+    );
+  }
+  if (outcome.credentialsRejected && conn) {
+    conn.status = 'REVOKED';
+    conn.errorMessage = 'Clés refusées par l’exchange lors d’un ordre réel.';
+    revokeRealMandate(run.userId, 'Clés réelles refusées');
+  }
+  return {
+    run: outcome.run,
+    trades: outcome.trades,
+    errors: outcome.errors,
+    signal: outcome.signal,
+    price: outcome.price,
+    equityUsdt: outcome.equityUsdt,
+    executedCount: outcome.executedCount,
+  };
+}
+
+/** Clôture la position réelle d'un robot (SELL au marché) et enregistre l'ordre. */
+async function closeRealBotRunForUser(params: {
+  user: StoredUser;
+  conn: (typeof store.realConnections)[number];
+  run: BotRun;
+  model: NonNullable<ReturnType<typeof botModelById>>;
+  price: number | null;
+  reason: string;
+}): Promise<ClosePositionOutcome> {
+  const { user, conn, run, model, price, reason } = params;
+  let client: CcxtRealClient | null = null;
+  let secrets: string[] = [];
+  try {
+    const credentials = realCredentialsOf(user, conn);
+    secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+    client = await createRealExchangeClient(conn.provider, credentials);
+  } catch (error) {
+    const message =
+      sanitizeRealError(error instanceof Error ? error.message : String(error), secrets) || 'Identifiants réels illisibles.';
+    return { ok: false, run, trade: null, order: null, error: message };
+  }
+  try {
+    const ctx: AutoRealContext = {
+      config: getRealTradingConfig(),
+      mandate: null,
+      dayOrdersCount: 0,
+      dayNotionalUsdt: 0,
+    };
+    const outcome = await closeRealBotPosition({ run, model, price, reason, client, ctx, secrets });
+    if (outcome.order) {
+      const order = realOrderFromDraft(user.id, conn.id, conn.provider, outcome.order);
+      store.realOrders.unshift(order);
+      const bad = order.status === 'FAILED' || order.status === 'REJECTED';
+      appendAuditEvent(
+        user.id,
+        maskEmail(user.email),
+        'BOT_AUTO_ORDER',
+        bad ? 'ERROR' : 'SUCCESS',
+        `${order.side} ${order.symbol} ${order.amountUsdt} USDT (${order.status}) · clôture robot ${run.id.slice(0, 8)}`
+      );
+    }
+    if (outcome.credentialsRejected) {
+      conn.status = 'REVOKED';
+      conn.errorMessage = 'Clés refusées par l’exchange lors d’un ordre réel.';
+      revokeRealMandate(user.id, 'Clés réelles refusées');
+      pushRealAlert(user, 'Clés réelles refusées', `Connexion ${conn.providerName} révoquée : l’exchange a refusé la clé.`, 'ERROR');
+    }
+    return outcome;
+  } finally {
+    try {
+      client?.close?.();
+    } catch {
+      // fermeture best-effort
+    }
+  }
+}
+
 app.get('/api/v1/bots', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json(buildBotSnapshot(req.user!.id));
+  res.json(buildBotSnapshot(req.user!));
 });
 
 app.post('/api/v1/bots/backtests', requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -3608,7 +4223,7 @@ app.post('/api/v1/bots/backtests', requireAuth, async (req: AuthedRequest, res: 
     'SUCCESS',
     `${model.name} sur ${symbol} ${timeframe} : ${backtest.netPnlPct} % (${backtest.passed ? 'validé' : 'refusé'})`
   );
-  res.status(201).json({ backtest, snapshot: buildBotSnapshot(req.user!.id) });
+  res.status(201).json({ backtest, snapshot: buildBotSnapshot(req.user!) });
 });
 
 app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -3623,16 +4238,81 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
   const timeframe = botTimeframe(body.timeframe, model.timeframe);
   const passed = store.botBacktests.find(
     (b) => b.userId === user.id && b.modelId === model.id && b.symbol === symbol && b.timeframe === timeframe && b.passed
-  );
+  ) ?? null;
+  const executionMode: 'PAPER' | 'REAL' = body.executionMode === 'REAL' ? 'REAL' : 'PAPER';
+  const capital = Math.max(10, Math.min(1_000_000, Number(body.virtualCapitalUsdt ?? passed?.virtualCapitalUsdt ?? 100) || 100));
+  let connectionId: string | null = null;
+  let realConnLabel: string | null = null;
+  if (executionMode === 'REAL') {
+    if (user.isDemo) {
+      res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({
+        code: 'EMAIL_NOT_VERIFIED',
+        error: 'Confirmez votre adresse e-mail avant de démarrer un robot réel.',
+      });
+      return;
+    }
+    const config = getRealTradingConfig();
+    if (!config.enabled) {
+      res.status(403).json({ error: realTradingDisabledReason(config), code: 'REAL_TRADING_DISABLED' });
+      return;
+    }
+    if (typeof body.password !== 'string' || !verifyPassword(body.password, user.passwordHash)) {
+      res.status(403).json({ error: 'Mot de passe incorrect.' });
+      return;
+    }
+    if (typeof body.confirmText !== 'string' || body.confirmText.trim() !== REAL_PHRASES.auto) {
+      res.status(400).json({
+        code: 'CONFIRM_PHRASE_REQUIRED',
+        error: `Saisissez la phrase « ${REAL_PHRASES.auto} » pour démarrer un robot réel.`,
+      });
+      return;
+    }
+    const conn = store.realConnections.find((c) => c.id === body.connectionId && c.userId === user.id);
+    if (!conn) {
+      res.status(404).json({ error: 'Connexion réelle introuvable.' });
+      return;
+    }
+    if (conn.status !== 'CONNECTED') {
+      res.status(409).json({ error: `Connexion réelle indisponible (${conn.status}). Reconnectez une clé valide.` });
+      return;
+    }
+    const mandate = store.realMandates.find((m) => m.userId === user.id);
+    const mandateValid = Boolean(
+      mandate &&
+        mandate.active &&
+        mandate.autoAllowed === true &&
+        Date.parse(mandate.expiresAtUtc) > Date.now()
+    );
+    if (!mandate || !mandateValid) {
+      res.status(409).json({
+        code: 'AUTO_MANDATE_REQUIRED',
+        error: `Robots réels non autorisés. Armez d’abord le mandat « auto » dans l’onglet Trading réel (mot de passe + phrase « ${REAL_PHRASES.auto} »).`,
+      });
+      return;
+    }
+    const positionUsdt = Number(((capital * model.positionPct) / 100).toFixed(2));
+    const orderCap = Math.min(config.maxOrderUsdt, mandate.maxOrderUsdt);
+    if (!(positionUsdt > 0) || positionUsdt > orderCap) {
+      res.status(400).json({
+        error: `Montant par position (${positionUsdt} USDT) au-dessus du plafond par ordre (${orderCap} USDT). Réduisez le capital du robot ou augmentez le plafond du mandat.`,
+      });
+      return;
+    }
+    connectionId = conn.id;
+    realConnLabel = conn.providerName;
+  }
   if (!passed) {
     res.status(409).json({
       error: `Aucun backtest réussi pour ${model.name} sur ${symbol} (${timeframe}). Lancez d’abord un backtest validé.`,
     });
     return;
   }
-  const capital = Math.max(10, Math.min(1_000_000, Number(body.virtualCapitalUsdt ?? passed.virtualCapitalUsdt) || 100));
   const nowIso = new Date().toISOString();
-  const run = {
+  const run: BotRun = {
     id: `bot-${crypto.randomUUID()}`,
     userId: user.id,
     modelId: model.id,
@@ -3645,7 +4325,7 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
     entryPrice: null,
     entryFeeUsdt: 0,
     lastPriceUsdt: null,
-    status: 'RUNNING' as const,
+    status: 'RUNNING',
     stopReason: null,
     startedAtUtc: nowIso,
     lastTickAtUtc: null,
@@ -3664,13 +4344,30 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
       dailyLossLimitPct: model.dailyLossLimitPct,
       maxTradesPerDay: model.maxTradesPerDay,
     },
-    isSimulationOnly: true as const,
+    executionMode,
+    connectionId,
+    isSimulationOnly: executionMode === 'PAPER',
   };
   store.botRuns.unshift(run);
-  pushBotAlert(user, 'Robot simulé démarré', `${model.name} sur ${symbol} (${timeframe}) avec ${capital} USDT virtuels. Aucun ordre réel.`, 'INFO');
+  if (executionMode === 'REAL') {
+    pushRealAlert(
+      user,
+      'Robot réel démarré',
+      `${model.name} sur ${symbol} (${timeframe}) : ${capital} USDT alloués, ordres réels automatiques sur ${realConnLabel} dans les plafonds du mandat.`,
+      'WARNING'
+    );
+  } else {
+    pushBotAlert(user, 'Robot simulé démarré', `${model.name} sur ${symbol} (${timeframe}) avec ${capital} USDT virtuels. Aucun ordre réel.`, 'INFO');
+  }
   saveStore();
-  appendAuditEvent(user.id, maskEmail(user.email), 'BOT_RUN_START', 'SUCCESS', `${model.name} ${symbol} ${timeframe}`);
-  res.status(201).json({ run, snapshot: buildBotSnapshot(user.id) });
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'BOT_RUN_START',
+    'SUCCESS',
+    `${model.name} ${symbol} ${timeframe} (${executionMode === 'REAL' ? 'RÉEL' : 'simulation'})${realConnLabel ? ` via ${realConnLabel}` : ''}`
+  );
+  res.status(201).json({ run, snapshot: buildBotSnapshot(user) });
 });
 
 app.post('/api/v1/bots/runs/:id/tick', requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -3701,11 +4398,15 @@ app.post('/api/v1/bots/runs/:id/tick', requireAuth, async (req: AuthedRequest, r
     return;
   }
   const wasHalted = run.dailyLossHaltedDay;
-  const result = tickBotRun({ run, model, candles });
-  store.botRuns[index] = result.run;
-  if (result.trades.length > 0) store.botTrades.unshift(...result.trades);
-  if (result.run.dailyLossHaltedDay && result.run.dailyLossHaltedDay !== wasHalted) {
-    pushBotAlert(user, 'Limite de perte journalière atteinte', `${model.name} sur ${run.symbol} : nouvelles entrées bloquées jusqu’à demain (simulation).`, 'WARNING');
+  const outcome = await executeBotTickForRun(index, candles);
+  const nextRun = store.botRuns[index];
+  if (nextRun.dailyLossHaltedDay && nextRun.dailyLossHaltedDay !== wasHalted) {
+    pushBotAlert(
+      user,
+      'Limite de perte journalière atteinte',
+      `${model.name} sur ${run.symbol} : nouvelles entrées bloquées jusqu’à demain (${(run.executionMode ?? 'PAPER') === 'REAL' ? 'réel' : 'simulation'}).`,
+      'WARNING'
+    );
   }
   const mineRuns = new Set(store.botRuns.filter((r) => r.userId === user.id).map((r) => r.id));
   const mineTrades = store.botTrades.filter((t) => t.userId === user.id && mineRuns.has(t.runId));
@@ -3714,13 +4415,18 @@ app.post('/api/v1/bots/runs/:id/tick', requireAuth, async (req: AuthedRequest, r
     store.botTrades = store.botTrades.filter((t) => !excess.has(t.id));
   }
   saveStore();
+  if (outcome.errors.length > 0 && outcome.trades.length === 0) {
+    res.status(502).json({ error: outcome.errors[0], errors: outcome.errors, snapshot: buildBotSnapshot(user) });
+    return;
+  }
   res.json({
-    run: result.run,
-    trades: result.trades,
-    signal: result.signal,
-    price: result.price,
-    equityUsdt: result.equityUsdt,
-    snapshot: buildBotSnapshot(user.id),
+    run: nextRun,
+    trades: outcome.trades,
+    signal: outcome.signal,
+    price: outcome.price,
+    equityUsdt: outcome.equityUsdt,
+    errors: outcome.errors,
+    snapshot: buildBotSnapshot(user),
   });
 });
 
@@ -3748,22 +4454,84 @@ app.post('/api/v1/bots/runs/:id/stop', requireAuth, async (req: AuthedRequest, r
   } catch {
     // On garde le dernier prix connu si le marché est injoignable.
   }
+  if ((run.executionMode ?? 'PAPER') === 'REAL') {
+    let stoppedRun: BotRun;
+    if (run.quantity > 0) {
+      const conn = store.realConnections.find((c) => c.id === run.connectionId && c.userId === user.id);
+      if (!conn) {
+        res.status(409).json({ error: 'Connexion réelle introuvable : impossible de vendre la position. Le robot reste en cours.' });
+        return;
+      }
+      const closure = await closeRealBotRunForUser({ user, conn, run, model, price, reason: 'Arrêt manuel' });
+      if (!closure.ok) {
+        saveStore();
+        res.status(502).json({
+          error: `Arrêt impossible : ${closure.error ?? 'ordre de vente non exécuté.'} Le robot reste en cours et la position reste ouverte sur l’exchange.`,
+          snapshot: buildBotSnapshot(user),
+        });
+        return;
+      }
+      if (closure.trade) store.botTrades.unshift(closure.trade);
+      stoppedRun = { ...closure.run, status: 'STOPPED', stopReason: 'Arrêt manuel', lastTickAtUtc: new Date().toISOString() };
+    } else {
+      stoppedRun = stopBotRun({ run, model, price, reason: 'Arrêt manuel', status: 'STOPPED' }).run;
+    }
+    store.botRuns[index] = stoppedRun;
+    pushRealAlert(user, 'Robot réel arrêté', `${model.name} sur ${run.symbol} : arrêt manuel, position clôturée par ordre au marché.`, 'INFO');
+    saveStore();
+    appendAuditEvent(user.id, maskEmail(user.email), 'BOT_RUN_STOP', 'SUCCESS', `${run.id} (réel)`);
+    res.json({ snapshot: buildBotSnapshot(user) });
+    return;
+  }
   const result = stopBotRun({ run, model, price, reason: 'Arrêt manuel', status: 'STOPPED' });
   store.botRuns[index] = result.run;
   if (result.trades.length > 0) store.botTrades.unshift(...result.trades);
   pushBotAlert(user, 'Robot simulé arrêté', `${model.name} sur ${run.symbol} : arrêt manuel.`, 'INFO');
   saveStore();
   appendAuditEvent(user.id, maskEmail(user.email), 'BOT_RUN_STOP', 'SUCCESS', run.id);
-  res.json({ snapshot: buildBotSnapshot(user.id) });
+  res.json({ snapshot: buildBotSnapshot(user) });
 });
 
-app.post('/api/v1/bots/emergency-stop', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/bots/emergency-stop', requireAuth, async (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   let stopped = 0;
-  store.botRuns = store.botRuns.map((run) => {
-    if (run.userId !== user.id || run.status !== 'RUNNING') return run;
+  let realCloseFailed = 0;
+  for (let i = 0; i < store.botRuns.length; i += 1) {
+    const run = store.botRuns[i];
+    if (run.userId !== user.id || run.status !== 'RUNNING') continue;
     const model = botModelById(run.modelId);
-    if (!model) return run;
+    if (!model) continue;
+    if ((run.executionMode ?? 'PAPER') === 'REAL') {
+      let closedRun = run;
+      let closeNote = '';
+      if (run.quantity > 0) {
+        const conn = store.realConnections.find((c) => c.id === run.connectionId && c.userId === user.id);
+        const closure: ClosePositionOutcome = conn
+          ? await closeRealBotRunForUser({
+              user,
+              conn,
+              run,
+              model,
+              price: run.lastPriceUsdt ?? run.entryPrice,
+              reason: 'Arrêt d’urgence',
+            })
+          : { ok: false, run, trade: null, order: null, error: 'Connexion réelle introuvable.' };
+        if (closure.trade) store.botTrades.unshift(closure.trade);
+        if (closure.ok) closedRun = closure.run;
+        else {
+          realCloseFailed += 1;
+          closeNote = ` (vente réelle non exécutée : ${closure.error ?? 'erreur exchange'})`;
+        }
+      }
+      store.botRuns[i] = {
+        ...closedRun,
+        status: 'KILLED',
+        stopReason: `Arrêt d’urgence${closeNote}`,
+        lastTickAtUtc: new Date().toISOString(),
+      };
+      stopped += 1;
+      continue;
+    }
     const result = stopBotRun({
       run,
       model,
@@ -3772,15 +4540,26 @@ app.post('/api/v1/bots/emergency-stop', requireAuth, (req: AuthedRequest, res: R
       status: 'KILLED',
     });
     if (result.trades.length > 0) store.botTrades.unshift(...result.trades);
+    store.botRuns[i] = result.run;
     stopped += 1;
-    return result.run;
-  });
-  if (stopped > 0) {
-    pushBotAlert(user, 'Arrêt d’urgence des robots', `${stopped} robot(s) simulé(s) arrêté(s) et position(s) clôturée(s).`, 'WARNING');
-    saveStore();
-    appendAuditEvent(user.id, maskEmail(user.email), 'BOT_EMERGENCY_STOP', 'SUCCESS', `${stopped} robot(s)`);
   }
-  res.json({ stopped, snapshot: buildBotSnapshot(user.id) });
+  if (stopped > 0) {
+    pushBotAlert(
+      user,
+      'Arrêt d’urgence des robots',
+      `${stopped} robot(s) arrêté(s).${realCloseFailed > 0 ? ` ${realCloseFailed} position(s) réelle(s) n’ont pas pu être vendues : vérifiez votre exchange.` : ' Positions clôturées.'}`,
+      realCloseFailed > 0 ? 'ERROR' : 'WARNING'
+    );
+    saveStore();
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'BOT_EMERGENCY_STOP',
+      'SUCCESS',
+      `${stopped} robot(s)${realCloseFailed ? `, ${realCloseFailed} vente(s) réelle(s) échouée(s)` : ''}`
+    );
+  }
+  res.json({ stopped, realCloseFailed, snapshot: buildBotSnapshot(user) });
 });
 
 // ==========================================
@@ -3978,9 +4757,11 @@ app.post('/api/v1/internal/verification/refresh', async (req: Request, res: Resp
   res.json({ refreshed: results.length, social: useSocial, results });
 });
 
-// TICK DES ROBOTS SIMULÉS (phase 11) — appelé par le cron (secret partagé).
-// Lit les prix réels une fois par couple symbole/unité de temps, puis avance
-// chaque robot en cours : signal, stop-loss, take-profit, limites du jour.
+// TICK DES ROBOTS (phase 11 simulés, phase 14 réels) — appelé par le cron
+// (secret partagé). Lit les prix réels une fois par couple symbole/unité de
+// temps, puis avance chaque robot en cours : signal, stop-loss, take-profit,
+// limites du jour. En mode réel, les ordres partent sur l'exchange dans les
+// plafonds du mandat auto (5 robots réels traités au maximum par appel).
 app.post('/api/v1/internal/bots/tick', async (req: Request, res: Response) => {
   const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
   if (!secret || secret.length < 16) {
@@ -4000,13 +4781,18 @@ app.post('/api/v1/internal/bots/tick', async (req: Request, res: Response) => {
   let processed = 0;
   let traded = 0;
   let failed = 0;
+  let realProcessed = 0;
+  let realOrders = 0;
 
   for (let i = 0; i < store.botRuns.length && processed < 30; i += 1) {
     const run = store.botRuns[i];
     if (run.status !== 'RUNNING') continue;
     const model = botModelById(run.modelId);
     if (!model) continue;
+    const isReal = (run.executionMode ?? 'PAPER') === 'REAL';
+    if (isReal && realProcessed >= 5) continue;
     processed += 1;
+    if (isReal) realProcessed += 1;
     const key = cacheKey(run.symbol, run.timeframe);
     if (!candleCache.has(key)) {
       let candles = null;
@@ -4024,22 +4810,41 @@ app.post('/api/v1/internal/bots/tick', async (req: Request, res: Response) => {
     }
     const user = store.users.find((u) => u.id === run.userId);
     const wasHalted = run.dailyLossHaltedDay;
-    const result = tickBotRun({ run, model, candles });
-    store.botRuns[i] = result.run;
-    if (result.trades.length > 0) {
-      store.botTrades.unshift(...result.trades);
-      traded += result.trades.length;
+    let outcome;
+    try {
+      outcome = await executeBotTickForRun(i, candles);
+    } catch (error) {
+      logError('internal:bots-tick', error);
+      failed += 1;
+      continue;
     }
-    if (user && result.run.dailyLossHaltedDay && result.run.dailyLossHaltedDay !== wasHalted) {
-      pushBotAlert(user, 'Limite de perte journalière atteinte', `${model.name} sur ${run.symbol} : nouvelles entrées bloquées jusqu’à demain (simulation).`, 'WARNING');
+    if (outcome.trades.length > 0) {
+      traded += outcome.trades.length;
+      if (isReal) realOrders += outcome.trades.length;
+    }
+    if (outcome.errors.length > 0) failed += 1;
+    const nextRun = store.botRuns[i];
+    if (user && nextRun.dailyLossHaltedDay && nextRun.dailyLossHaltedDay !== wasHalted) {
+      pushBotAlert(
+        user,
+        'Limite de perte journalière atteinte',
+        `${model.name} sur ${run.symbol} : nouvelles entrées bloquées jusqu’à demain (${isReal ? 'réel' : 'simulation'}).`,
+        'WARNING'
+      );
     }
   }
 
   if (processed > 0) {
     saveStore();
-    appendAuditEvent('system', 'internal:bots-tick', 'BOT_TICK_ALL', 'SUCCESS', `${processed} robot(s), ${traded} ordre(s) simulé(s), ${failed} échec(s) de prix`);
+    appendAuditEvent(
+      'system',
+      'internal:bots-tick',
+      'BOT_TICK_ALL',
+      'SUCCESS',
+      `${processed} robot(s), ${traded} ordre(s) (${realOrders} réel(s)), ${failed} échec(s)`
+    );
   }
-  res.json({ processed, traded, failed });
+  res.json({ processed, traded, failed, realProcessed, realOrders });
 });
 
 // SURVEILLANCE DU CAPITAL SIMULÉ (phase 10) — appelée par le cron (secret partagé).
@@ -4134,6 +4939,68 @@ app.post('/api/v1/internal/capital/monitor', (req: Request, res: Response) => {
     );
   }
   res.json({ processed, accrued: accruedCount, exitedTrust, exitedShock, matured });
+});
+
+// RÉCONCILIATION PÉRIODIQUE — appelée par le cron, sans écriture financière.
+app.post('/api/v1/internal/reconcile', async (req: Request, res: Response) => {
+  const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'SCAN_TRIGGER_SECRET absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-scan-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret de déclenchement invalide.' });
+    return;
+  }
+  const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId : null;
+  const users = store.users.filter((u) => !u.isDemo && (!requestedUserId || u.id === requestedUserId));
+  const results: Array<{ userId: string; status: string; differenceUsdt: number }> = [];
+  for (const user of users) {
+    const report = await buildReconciliationReport(user);
+    results.push({ userId: user.id, status: report.status, differenceUsdt: report.differenceUsdt });
+  }
+  appendAuditEvent(
+    'system',
+    'internal:reconcile',
+    'RECONCILIATION_BATCH',
+    'SUCCESS',
+    `${results.length} compte(s), ${results.filter((r) => r.status === 'GAP').length} écart(s)`
+  );
+  res.json({ processed: results.length, results });
+});
+
+// MISE À JOUR DU BARÈME DE FRAIS VERSIONNÉ (source externe ou administratif).
+app.post('/api/v1/internal/network-fees', (req: Request, res: Response) => {
+  const secret = (process.env.INGEST_SECRET ?? process.env.SCAN_TRIGGER_SECRET)?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'INGEST_SECRET (ou SCAN_TRIGGER_SECRET) absent ou trop court (16 caractères minimum).' });
+    return;
+  }
+  const provided = String(req.headers['x-ingest-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret d’ingestion invalide.' });
+    return;
+  }
+  const validation = validateFeeParamUpdate(req.body);
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
+  const updated = applyFeeParamUpdate(validation.value);
+  saveStore();
+  appendAuditEvent(
+    'system',
+    'internal:network-fees',
+    'NETWORK_FEE_UPDATE',
+    'SUCCESS',
+    `${updated.network} ${updated.asset} : ${updated.estimatedFeeUsdt} USDT (v${updated.version})`
+  );
+  res.json({ fee: updated });
 });
 
 /**
@@ -4547,6 +5414,7 @@ async function startServer(): Promise<void> {
 
   // Chargement de l'état persistant avant d'accepter la moindre requête.
   await initStore();
+  ensureNetworkFeeParams();
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

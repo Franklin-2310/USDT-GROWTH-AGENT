@@ -39,7 +39,8 @@ function normalizeSnapshot(raw: unknown): BotWorkspaceSnapshot | null {
     runs: data.runs,
     trades: data.trades,
     disclaimer: typeof data.disclaimer === 'string' && data.disclaimer ? data.disclaimer : FALLBACK_DISCLAIMER,
-    isSimulationOnly: true,
+    isSimulationOnly: data.isSimulationOnly !== false,
+    realAuto: data.realAuto && typeof data.realAuto === 'object' ? data.realAuto : undefined,
   };
 }
 
@@ -57,6 +58,10 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
   const [timeframe, setTimeframe] = useState<'auto' | '1h' | '4h' | '1d'>('auto');
   const [periodDays, setPeriodDays] = useState('60');
   const [capital, setCapital] = useState('100');
+  const [executionMode, setExecutionMode] = useState<'PAPER' | 'REAL'>('PAPER');
+  const [realConnectionId, setRealConnectionId] = useState('');
+  const [realPassword, setRealPassword] = useState('');
+  const [realConfirm, setRealConfirm] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -126,18 +131,27 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
   const startRun = (model: BotModelSpec) =>
     runAction(
       async () => {
+        const payload: Record<string, unknown> = {
+          modelId: model.id,
+          symbol,
+          timeframe: tfFor(model),
+          virtualCapitalUsdt: Number(capital),
+          executionMode,
+        };
+        if (executionMode === 'REAL') {
+          payload.connectionId = realConnectionId || snapshot?.realAuto?.connections[0]?.id || '';
+          payload.password = realPassword;
+          payload.confirmText = realConfirm;
+        }
         const res = await apiFetch<{ run: BotRun; snapshot: BotWorkspaceSnapshot }>('/api/v1/bots/runs', {
           method: 'POST',
-          body: JSON.stringify({
-            modelId: model.id,
-            symbol,
-            timeframe: tfFor(model),
-            virtualCapitalUsdt: Number(capital),
-          }),
+          body: JSON.stringify(payload),
         });
         return res;
       },
-      `Robot ${model.name} démarré en simulation.`
+      executionMode === 'REAL'
+        ? `Robot ${model.name} démarré en RÉEL : les ordres partent sur l’exchange dans les plafonds du mandat.`
+        : `Robot ${model.name} démarré en simulation.`
     );
 
   const tickRun = (run: BotRun) =>
@@ -147,10 +161,11 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
           `/api/v1/bots/runs/${run.id}/tick`,
           { method: 'POST', body: '{}' }
         );
+        const real = run.executionMode === 'REAL';
         if (res.trades.length === 0) {
-          setMessage(`Tick effectué : prix ${fmt(res.price)} USDT · ${res.signal.reason} Aucun ordre simulé.`);
+          setMessage(`Tick effectué : prix ${fmt(res.price)} USDT · ${res.signal.reason} Aucun ordre ${real ? 'réel' : 'simulé'}.`);
         } else {
-          setMessage(`Tick effectué : ${res.trades.length} ordre(s) simulé(s) sur ${run.symbol}.`);
+          setMessage(`Tick effectué : ${res.trades.length} ordre(s) ${real ? 'réel(s)' : 'simulé(s)'} sur ${run.symbol}.`);
         }
         return res;
       },
@@ -203,10 +218,10 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-[var(--text-primary)] flex items-center gap-2">
             <Bot className="w-7 h-7 text-[var(--accent-secondary)]" />
-            <span>{t.nav.bots} — simulation</span>
+            <span>{t.nav.bots}</span>
           </h1>
           <p className="mt-1 text-sm text-[var(--text-muted)]">
-            Trois modèles de robots sur de vrais prix Binance. Backtest obligatoire avant démarrage. Aucun ordre réel.
+            Trois modèles de robots sur de vrais prix Binance. Backtest obligatoire avant démarrage. Simulation par défaut ; le mode réel envoie des ordres automatiques sur votre exchange dans les plafonds du mandat auto.
           </p>
         </div>
         <button
@@ -272,7 +287,9 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
             />
           </label>
           <label className="block space-y-1">
-            <span className="text-[var(--text-secondary)] font-medium">Capital virtuel (USDT)</span>
+            <span className="text-[var(--text-secondary)] font-medium">
+              {executionMode === 'REAL' ? 'Capital alloué (USDT)' : 'Capital virtuel (USDT)'}
+            </span>
             <input
               type="number"
               min="10"
@@ -281,6 +298,97 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
               className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
             />
           </label>
+        </div>
+
+        <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[var(--text-secondary)] font-medium">Mode d’exécution</span>
+            <span
+              className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
+                executionMode === 'REAL'
+                  ? 'text-red-700 dark:text-red-400 border-red-300 dark:border-red-500/40'
+                  : 'text-[var(--text-muted)] border-[var(--border-subtle)]'
+              }`}
+            >
+              {executionMode === 'REAL' ? 'RÉEL — argent de l’utilisateur' : 'Simulation'}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setExecutionMode('PAPER')}
+              className={`min-h-[40px] px-3 rounded-[10px] border text-xs font-medium ${
+                executionMode === 'PAPER'
+                  ? 'bg-[var(--accent-primary)] text-white border-transparent'
+                  : 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
+              }`}
+            >
+              Simulation
+            </button>
+            <button
+              type="button"
+              disabled={!snapshot?.realAuto?.available}
+              onClick={() => setExecutionMode('REAL')}
+              className={`min-h-[40px] px-3 rounded-[10px] border text-xs font-semibold disabled:opacity-50 ${
+                executionMode === 'REAL'
+                  ? 'bg-red-600 text-white border-transparent'
+                  : 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
+              }`}
+            >
+              Réel (exchange)
+            </button>
+          </div>
+          {executionMode === 'REAL' ? (
+            snapshot?.realAuto?.available ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label className="block space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Connexion exchange</span>
+                    <select
+                      value={realConnectionId || snapshot.realAuto.connections[0]?.id || ''}
+                      onChange={(e) => setRealConnectionId(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    >
+                      {snapshot.realAuto.connections.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.providerName} — {c.maskedAccount}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Mot de passe</span>
+                    <input
+                      type="password"
+                      value={realPassword}
+                      onChange={(e) => setRealPassword(e.target.value)}
+                      autoComplete="current-password"
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Phrase de confirmation</span>
+                    <input
+                      type="text"
+                      value={realConfirm}
+                      onChange={(e) => setRealConfirm(e.target.value)}
+                      placeholder={snapshot.realAuto.phrase}
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    />
+                  </label>
+                </div>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                  Saisissez la phrase « {snapshot.realAuto.phrase} ». Les ordres sont envoyés automatiquement à chaque tick, sans autre confirmation, avec une clé sans retrait et dans les plafonds du mandat.
+                </p>
+              </div>
+            ) : (
+              <p className="text-[11px] text-amber-800 dark:text-amber-300">{snapshot?.realAuto?.reason ?? 'Mode réel indisponible.'}</p>
+            )
+          ) : (
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Simulation : aucun ordre réel. {snapshot?.realAuto?.available ? 'Le mode réel est disponible pour vos clés connectées.' : snapshot?.realAuto?.reason ?? ''}
+            </p>
+          )}
         </div>
       </div>
 
@@ -370,7 +478,7 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
           {/* Robots en cours */}
           <div className="p-5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3">
             <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-              Robots simulés ({runs.length})
+              Robots ({runs.length})
             </h2>
             {runs.length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">
@@ -396,7 +504,18 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
                     {runs.map((run) => (
                       <tr key={run.id} className="border-t border-[var(--border-subtle)] text-[var(--text-secondary)]">
                         <td className="py-2 pr-3 text-[var(--text-primary)]">
-                          {run.modelName}
+                          <span className="inline-flex items-center gap-1.5">
+                            {run.modelName}
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold ${
+                                run.executionMode === 'REAL'
+                                  ? 'text-red-700 dark:text-red-400 border-red-300 dark:border-red-500/40'
+                                  : 'text-[var(--text-muted)] border-[var(--border-subtle)]'
+                              }`}
+                            >
+                              {run.executionMode === 'REAL' ? 'RÉEL' : 'Simulé'}
+                            </span>
+                          </span>
                           {run.stopReason && <span className="block text-[10px] text-[var(--text-muted)]">{run.stopReason}</span>}
                         </td>
                         <td className="py-2 pr-3 font-mono">{run.symbol} <span className="text-[var(--text-muted)]">{run.timeframe}</span></td>
@@ -448,7 +567,7 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
           {/* Journal des ordres simulés */}
           <div className="p-5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3">
             <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-              Journal des ordres simulés ({snapshot?.trades?.length ?? 0})
+              Journal des ordres ({snapshot?.trades?.length ?? 0})
             </h2>
             {trades.length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">Aucun ordre simulé pour l’instant. Clique sur « Tick » sur un robot en cours : le signal est calculé sur les dernières bougies réelles.</p>
@@ -472,7 +591,12 @@ export const BotTradingView: React.FC<BotTradingViewProps> = ({ user }) => {
                       <tr key={trade.id} className="border-t border-[var(--border-subtle)] text-[var(--text-secondary)]">
                         <td className="py-2 pr-3 font-mono whitespace-nowrap">{formatDateTime(trade.executedAtUtc, user.timezone)}</td>
                         <td className="py-2 pr-3 font-mono">{trade.symbol}</td>
-                        <td className={`py-2 pr-3 font-semibold ${trade.side === 'BUY' ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>{trade.side}</td>
+                        <td className={`py-2 pr-3 font-semibold ${trade.side === 'BUY' ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
+                          {trade.side}
+                          {trade.executionMode === 'REAL' && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded border text-[9px] font-semibold text-red-700 dark:text-red-400 border-red-300 dark:border-red-500/40">RÉEL</span>
+                          )}
+                        </td>
                         <td className="py-2 pr-3 font-mono">{trade.quantity}</td>
                         <td className="py-2 pr-3 font-mono">{fmt(trade.price)}</td>
                         <td className="py-2 pr-3 font-mono">{fmt(trade.feeUsdt)}</td>
