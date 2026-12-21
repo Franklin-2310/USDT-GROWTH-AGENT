@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -8,13 +8,14 @@ import {
   Copy,
   History,
   Lock,
+  Plus,
   ShieldAlert,
   Wallet,
   X,
 } from 'lucide-react';
 import { apiFetch, formatDateTime, formatMoney } from '../lib/api';
 import { getTranslations } from '../lib/i18n';
-import type { TransferIntent, UserProfile, WalletConnection } from '../types/domain';
+import type { NetworkFeeParam, TransferIntent, UserProfile, WalletConnection } from '../types/domain';
 
 interface TransfersViewProps {
   user: UserProfile;
@@ -67,6 +68,56 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Frais versionnés et allowlist (phase fiabilisation).
+  const [feeParams, setFeeParams] = useState<NetworkFeeParam[]>([]);
+  const [allowAddrInput, setAllowAddrInput] = useState('');
+  const [allowLabelInput, setAllowLabelInput] = useState('Adresse de dépôt exchange');
+  const [allowNetworkInput, setAllowNetworkInput] = useState(activeWallet?.network || 'Arbitrum One');
+
+  useEffect(() => {
+    apiFetch<{ fees: NetworkFeeParam[] }>('/api/v1/transfers/network-params')
+      .then((res) => setFeeParams(res.fees))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (activeWallet) {
+      setDepNetwork(activeWallet.network);
+      setWdNetwork(activeWallet.network);
+      setAllowNetworkInput(activeWallet.network);
+    }
+  }, [activeWallet?.id]);
+
+  const depFeeParam = feeParams.find((f) => f.network === depNetwork && f.asset === depAsset);
+  const wdFeeParam = feeParams.find((f) => f.network === wdNetwork && f.asset === wdAsset);
+
+  const handleAddAllowlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeWallet) return;
+    setFeedback(null);
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/wallets/${activeWallet.id}/allowlist`, {
+        method: 'POST',
+        body: JSON.stringify({
+          address: allowAddrInput.trim(),
+          network: allowNetworkInput,
+          label: allowLabelInput,
+        }),
+      });
+      setAllowAddrInput('');
+      setFeedback({
+        type: 'success',
+        msg: 'Adresse ajoutée à l’allowlist. Le retrait sera possible après le délai de sécurité de 15 minutes.',
+      });
+      onChanged();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Ajout allowlist impossible' });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleConnectBrowserWallet = async () => {
     setFeedback(null);
@@ -209,6 +260,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
   };
 
   const handleConfirmChain = async (id: string, outcome: 'CONFIRMED' | 'FAILED') => {
+    const target = transfers.find((t) => t.id === id);
     setFeedback(null);
     try {
       await apiFetch(`/api/v1/transfers/${id}/confirm`, {
@@ -219,12 +271,15 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
         type: outcome === 'CONFIRMED' ? 'success' : 'error',
         msg:
           outcome === 'CONFIRMED'
-            ? 'Transaction confirmée on-chain : événement ledger idempotent enregistré avec hash.'
+            ? target?.isDemo
+              ? 'Confirmation simulée (démo) : événement ledger idempotent enregistré avec hash de test.'
+              : 'Transaction vérifiée sur la chaîne : événement ledger idempotent enregistré avec hash.'
             : 'Transaction marquée FAILED : événement d’audit conservé, aucun crédit appliqué.',
       });
       onChanged();
     } catch (err) {
       setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Erreur confirmation' });
+      onChanged();
     }
   };
 
@@ -370,6 +425,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                 {formatMoney(activeWallet?.balanceUsdt ?? 0, user.referenceCurrency)}
               </span>
             </p>
+            <p className="mt-1 text-[11px] text-[var(--status-pending)]">
+              {activeWallet?.balanceSource === 'DEMO' || activeWallet?.isDemo
+                ? 'Solde DÉMO / ESTIMÉ — aucune valeur réelle.'
+                : 'Solde ESTIMÉ — non vérifié on-chain.'}{' '}
+              {activeWallet?.balanceUpdatedAtUtc ? `Mis à jour le ${formatDateTime(activeWallet.balanceUpdatedAtUtc, user.timezone)}.` : ''}
+            </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {wallets.length > 1 && (
@@ -392,6 +453,82 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
               <span>Copier adresse</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Allowlist des destinations de retrait */}
+      {wallets.length > 0 && activeWallet && (
+        <div className="p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3">
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="w-4 h-4 text-[var(--accent-secondary)] shrink-0 mt-0.5" />
+            <div>
+              <h2 className="font-display text-sm font-semibold text-[var(--text-primary)]">
+                Allowlist du wallet : adresses de retrait autorisées
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                Un retrait est refusé si la destination n’est pas dans cette liste, ou si le délai de sécurité de 15 minutes n’est pas écoulé. Le contrôle est fait par le serveur.
+              </p>
+            </div>
+          </div>
+          {activeWallet.allowlistedAddresses.length === 0 ? (
+            <p className="text-xs text-[var(--status-pending)]">Aucune adresse autorisée pour ce wallet.</p>
+          ) : (
+            <ul className="space-y-1.5">
+              {activeWallet.allowlistedAddresses.map((entry) => {
+                const locked = Number.isFinite(Date.parse(entry.unlocksAtUtc)) && Date.now() < Date.parse(entry.unlocksAtUtc);
+                return (
+                  <li key={`${entry.address}-${entry.network}`} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-[10px] px-3 py-2">
+                    <span className="font-mono text-[var(--text-secondary)] break-all">
+                      {entry.label} · {entry.network} · {entry.address}
+                    </span>
+                    <span className={locked ? 'text-[var(--status-pending)] font-semibold shrink-0' : 'text-[var(--status-confirmed)] font-semibold shrink-0'}>
+                      {locked ? `Débloquée le ${formatDateTime(entry.unlocksAtUtc, user.timezone)}` : 'Autorisée'}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <form onSubmit={handleAddAllowlist} className="grid grid-cols-1 md:grid-cols-4 gap-2.5 items-end">
+            <div className="md:col-span-2">
+              <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">Adresse publique de dépôt exchange</label>
+              <input
+                type="text"
+                required
+                value={allowAddrInput}
+                onChange={(e) => setAllowAddrInput(e.target.value)}
+                placeholder="Adresse exacte sur le réseau choisi"
+                className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">Réseau</label>
+              <select
+                value={allowNetworkInput}
+                onChange={(e) => setAllowNetworkInput(e.target.value)}
+                className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)]"
+              >
+                {NETWORK_LIST.map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Ajouter à l’allowlist</span>
+            </button>
+            <div className="md:col-span-4">
+              <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">Libellé (optionnel)</label>
+              <input
+                type="text"
+                value={allowLabelInput}
+                onChange={(e) => setAllowLabelInput(e.target.value)}
+                className="w-full min-h-[40px] px-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)]"
+              />
+            </div>
+          </form>
         </div>
       )}
 
@@ -475,6 +612,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
               />
             </div>
           </div>
+
+          {depFeeParam && (
+            <p className="text-xs text-[var(--text-muted)]">
+              Frais réseau estimé : <strong className="text-[var(--text-primary)]">{depFeeParam.estimatedFeeUsdt} USDT</strong>{' '}
+              ({depFeeParam.source}, version {depFeeParam.version}, {formatDateTime(depFeeParam.updatedAtUtc, user.timezone)}).
+              {depFeeParam.isFallback ? ' Barème de secours : vérifiez le prix affiché par votre exchange.' : ''}
+            </p>
+          )}
 
           <label className="flex items-center gap-2.5 text-xs text-[var(--text-secondary)] cursor-pointer">
             <input
@@ -573,6 +718,39 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
             </div>
           </div>
 
+          {wdFeeParam && (
+            <p className="text-xs text-[var(--text-muted)]">
+              Frais réseau estimé : <strong className="text-[var(--text-primary)]">{wdFeeParam.estimatedFeeUsdt} USDT</strong>{' '}
+              ({wdFeeParam.source}, version {wdFeeParam.version}, {formatDateTime(wdFeeParam.updatedAtUtc, user.timezone)}).
+            </p>
+          )}
+
+          {activeWallet && (
+            <div className="p-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs space-y-2">
+              <p className="text-[var(--text-secondary)]">
+                <strong>Allowlist obligatoire :</strong> la destination doit figurer dans les adresses autorisées de ce wallet sur le réseau {wdNetwork}, et le délai de 15 minutes doit être écoulé.
+              </p>
+              {activeWallet.allowlistedAddresses.filter((entry) => entry.network === wdNetwork).length === 0 ? (
+                <p className="text-[var(--status-pending)]">Aucune adresse autorisée sur ce réseau. Ajoutez-la dans la section Allowlist ci-dessus.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {activeWallet.allowlistedAddresses
+                    .filter((entry) => entry.network === wdNetwork)
+                    .map((entry) => (
+                      <button
+                        key={entry.address}
+                        type="button"
+                        onClick={() => setWdToAddress(entry.address)}
+                        className="min-h-[36px] px-3 rounded-[8px] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)]"
+                      >
+                        Utiliser {entry.label} · {entry.address.slice(0, 6)}…{entry.address.slice(-4)}
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <label className="flex items-center gap-2.5 text-xs text-[var(--text-secondary)] cursor-pointer">
             <input
               type="checkbox"
@@ -636,9 +814,20 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                     </p>
                   )}
                   <p className="text-xs text-[var(--text-muted)] tabular-nums">
-                    Brut : {trf.grossAmount} {trf.asset} · Frais : {trf.estimatedFee} · Net attendu :{' '}
+                    Brut : {trf.grossAmount} {trf.asset} · Frais : {trf.estimatedFee}{trf.feeVersion ? ` (v${trf.feeVersion})` : ''} · Net attendu :{' '}
                     <strong className="text-[var(--text-primary)]">{trf.netAmount} {trf.asset}</strong> · {formatDateTime(trf.updatedAtUtc, user.timezone)}
                   </p>
+                  {trf.verificationStatus && (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Vérification :{' '}
+                      <span className={trf.verificationStatus === 'VERIFIED' ? 'text-[var(--status-confirmed)] font-semibold' : trf.verificationStatus === 'FAILED' ? 'text-[var(--status-error)] font-semibold' : 'text-[var(--status-pending)] font-semibold'}>
+                        {trf.verificationStatus}
+                      </span>
+                      {trf.verificationProvider ? ` · ${trf.verificationProvider}` : ''}
+                      {trf.receivedAmount !== null && trf.receivedAmount !== undefined ? ` · reçu ${trf.receivedAmount} ${trf.asset}` : ''}
+                      {trf.verificationDetail ? ` · ${trf.verificationDetail}` : ''}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -658,14 +847,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                         onClick={() => handleConfirmChain(trf.id, 'CONFIRMED')}
                         className="min-h-[44px] px-3.5 rounded-[10px] bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-500/40 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
                       >
-                        Simuler confirmation on-chain
+                        {trf.isDemo ? 'Simuler confirmation on-chain' : 'Vérifier on-chain et confirmer'}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleConfirmChain(trf.id, 'FAILED')}
                         className="min-h-[44px] px-3.5 rounded-[10px] bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50"
                       >
-                        Simuler échec
+                        {trf.isDemo ? 'Simuler échec' : 'Marquer en échec'}
                       </button>
                     </>
                   )}

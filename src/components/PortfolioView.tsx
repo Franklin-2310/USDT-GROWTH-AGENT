@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
-import { Download, Plus, Scale } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Download, Plus, RefreshCw, RotateCcw, Scale } from 'lucide-react';
 import { apiFetch, downloadTextFile, formatDateTime, formatMoney } from '../lib/api';
 import { getTranslations } from '../lib/i18n';
-import type { LedgerEvent, LedgerEventType, PortfolioSummary, RewardRecord, UserProfile } from '../types/domain';
+import type { LedgerEvent, LedgerEventType, PortfolioSummary, ReconciliationReport, RewardRecord, UserProfile } from '../types/domain';
 
 interface PortfolioViewProps {
   user: UserProfile;
@@ -24,6 +24,14 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ user, summary, led
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reconciliation, setReconciliation] = useState<ReconciliationReport | null>(null);
+  const [reconBusy, setReconBusy] = useState(false);
+
+  useEffect(() => {
+    apiFetch<{ report: ReconciliationReport | null }>('/api/v1/portfolio/reconciliation')
+      .then((res) => setReconciliation(res.report))
+      .catch(() => {});
+  }, [user.id]);
 
   const cur = user.referenceCurrency;
   const rate = summary?.conversionRateFromUsdt ?? 1;
@@ -56,6 +64,34 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ user, summary, led
       setError(err instanceof Error ? err.message : 'Erreur d’enregistrement');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleReconcile = async () => {
+    setError(null);
+    setReconBusy(true);
+    try {
+      const res = await apiFetch<{ report: ReconciliationReport }>('/api/v1/portfolio/reconcile', { method: 'POST' });
+      setReconciliation(res.report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Réconciliation impossible');
+    } finally {
+      setReconBusy(false);
+    }
+  };
+
+  const handleReverse = async (evt: LedgerEvent) => {
+    const reason = window.prompt('Motif de l’écriture compensatoire (4 caractères minimum) :', 'Correction de saisie');
+    if (!reason || reason.trim().length < 4) return;
+    setError(null);
+    try {
+      await apiFetch(`/api/v1/portfolio/events/${evt.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      });
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Compensation impossible');
     }
   };
 
@@ -213,6 +249,55 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ user, summary, led
         </div>
       </div>
 
+      {/* Réconciliation ledger / soldes */}
+      <div className="p-5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">Réconciliation du capital et du ledger</h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              Contrôle sans modification des montants : arithmétique, idempotence, compensations, fraîcheur des soldes et transferts en attente.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleReconcile}
+            disabled={reconBusy}
+            className="min-h-[44px] px-4 rounded-[10px] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${reconBusy ? 'animate-spin' : ''}`} />
+            <span>{reconBusy ? 'Réconciliation…' : 'Lancer la réconciliation'}</span>
+          </button>
+        </div>
+        {reconciliation ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={`px-2 py-0.5 rounded font-semibold ${reconciliation.status === 'OK' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' : reconciliation.status === 'GAP' ? 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'}`}>
+                {reconciliation.status}
+              </span>
+              <span className="text-[var(--text-muted)]">
+                {formatDateTime(reconciliation.createdAtUtc, user.timezone)} · Écart recalcul : {reconciliation.differenceUsdt} USDT · Ledger : {reconciliation.ledgerCapitalUsdt} USDT · Externe : {reconciliation.externalCapitalUsdt} USDT
+              </span>
+            </div>
+            <ul className="space-y-1.5">
+              {reconciliation.items.map((item) => (
+                <li key={item.id} className="text-xs flex flex-col sm:flex-row sm:items-start justify-between gap-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-[10px] px-3 py-2">
+                  <div>
+                    <span className={`font-semibold ${item.status === 'OK' ? 'text-[var(--status-confirmed)]' : item.status === 'GAP' ? 'text-[var(--status-error)]' : 'text-[var(--status-pending)]'}`}>
+                      {item.status}
+                    </span>{' '}
+                    <span className="text-[var(--text-primary)] font-medium">{item.label}</span>
+                    <p className="text-[var(--text-muted)] mt-0.5">{item.detail}</p>
+                  </div>
+                  <span className="text-[var(--text-muted)] font-mono shrink-0">{item.internalValue} / {item.externalValue}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <p className="text-xs text-[var(--text-muted)]">Aucune réconciliation enregistrée. Lancez-en une pour contrôler les soldes.</p>
+        )}
+      </div>
+
       {/* Rewards list */}
       {rewards.length > 0 && (
         <div className="p-5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
@@ -245,7 +330,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ user, summary, led
         <div className="p-4 sm:p-5 border-b border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">Mouvements du ledger ({filteredLedger.length})</h2>
           <div className="flex flex-wrap gap-1.5">
-            {(['ALL', 'INITIAL_CAPITAL', 'DEPOSIT', 'WITHDRAWAL', 'REWARD', 'FEE', 'ADJUSTMENT'] as const).map((tp) => (
+            {(['ALL', 'INITIAL_CAPITAL', 'DEPOSIT', 'WITHDRAWAL', 'REWARD', 'FEE', 'ADJUSTMENT', 'REVERSAL'] as const).map((tp) => (
               <button
                 key={tp}
                 type="button"
@@ -302,6 +387,19 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ user, summary, led
                         <span className={evt.status === 'CONFIRMED' ? 'text-[var(--status-confirmed)] font-semibold' : 'text-[var(--status-pending)] font-semibold'}>
                           {evt.status}
                         </span>
+                        {evt.source === 'MANUAL' &&
+                          ['INITIAL_CAPITAL', 'DEPOSIT', 'WITHDRAWAL', 'ADJUSTMENT'].includes(evt.type) &&
+                          evt.status === 'CONFIRMED' &&
+                          !ledger.some((other) => other.reversesEventId === evt.id) && (
+                            <button
+                              type="button"
+                              onClick={() => handleReverse(evt)}
+                              title="Créer une écriture compensatoire sans modifier l’original"
+                              className="mt-1 inline-flex items-center gap-1 text-[11px] text-[var(--accent-secondary)] hover:underline"
+                            >
+                              <RotateCcw className="w-3 h-3" /> Compenser
+                            </button>
+                          )}
                       </td>
                     </tr>
                   ))}
@@ -323,6 +421,18 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ user, summary, led
                     <span>{formatDateTime(evt.timestampUtc, user.timezone)}</span>
                     <span className={evt.status === 'CONFIRMED' ? 'text-[var(--status-confirmed)] font-semibold' : 'text-[var(--status-pending)] font-semibold'}>{evt.status}</span>
                   </div>
+                  {evt.source === 'MANUAL' &&
+                    ['INITIAL_CAPITAL', 'DEPOSIT', 'WITHDRAWAL', 'ADJUSTMENT'].includes(evt.type) &&
+                    evt.status === 'CONFIRMED' &&
+                    !ledger.some((other) => other.reversesEventId === evt.id) && (
+                      <button
+                        type="button"
+                        onClick={() => handleReverse(evt)}
+                        className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-secondary)]"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Compenser
+                      </button>
+                    )}
                 </div>
               ))}
             </div>

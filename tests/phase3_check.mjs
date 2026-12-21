@@ -223,27 +223,44 @@ async function main() {
   );
 
   // ------------------------------------------------------------------
-  // 5. Sync exchange CCXT (chemin d'échec contrôlé)
+  // 5. Connexion exchange en lecture seule : validation réelle à la connexion
   // ------------------------------------------------------------------
   const connect = await req('/api/v1/exchanges/binance/connect', {
     token,
     method: 'POST',
     body: { apiKey: 'FAKEKEY1234567890ABCDEF', apiSecret: 'FAKESECRET1234567890abcdef1234567890', label: 'Binance test' },
   });
-  record('Connexion Binance enregistrée', connect.status === 201 || connect.status === 200, `HTTP ${connect.status}`);
-  const exchangeId = connect.json?.exchange?.id;
+  record(
+    'Clé factice refusée dès la connexion',
+    connect.status === 400 || connect.status === 403,
+    `HTTP ${connect.status} — ${(connect.json?.error ?? '').slice(0, 140)}`
+  );
+  const connectMsg = String(connect.json?.error ?? '');
+  record(
+    'Aucun identifiant dans le message d’erreur',
+    !connectMsg.includes('FAKEKEY1234567890ABCDEF') && !connectMsg.includes('FAKESECRET')
+  );
+  const exchanges = await req('/api/v1/exchanges', { token });
+  record('Aucune connexion enregistrée après refus', (exchanges.json?.exchanges ?? []).length === 0);
 
+  const demoConnect = await req('/api/v1/exchanges/binance/connect', {
+    token,
+    method: 'POST',
+    body: {
+      apiKey: 'FAKEKEY1234567890ABCDEF',
+      apiSecret: 'FAKESECRET1234567890abcdef1234567890',
+      label: 'Binance DEMO test',
+      simulatedDemoBalance: 5,
+    },
+  });
+  record('Connexion DEMO explicite acceptée', demoConnect.status === 201 && demoConnect.json?.exchange?.isDemo === true, `HTTP ${demoConnect.status}`);
+  const exchangeId = demoConnect.json?.exchange?.id;
   if (exchangeId) {
     const sync = await req(`/api/v1/exchanges/${exchangeId}/sync`, { token, method: 'POST', body: {} });
-    const errored = sync.status === 502 || sync.status === 200;
-    record('Sync exécutée et résultat explicite', errored, `HTTP ${sync.status} — ${(sync.json?.error ?? 'succès').slice(0, 120)}`);
-    const msg = String(sync.json?.error ?? '');
-    record('Aucun identifiant dans le message d’erreur', !msg.includes('FAKEKEY1234567890ABCDEF') && !msg.includes('FAKESECRET'), msg ? 'message nettoyé' : 'aucun message');
-
-    const exchanges = await req('/api/v1/exchanges', { token });
-    const stored = (exchanges.json?.exchanges ?? []).find((e) => e.id === exchangeId);
+    record('Sync DEMO explicite et sans erreur', sync.status === 200, `HTTP ${sync.status}`);
+    const listed = await req('/api/v1/exchanges', { token });
+    const stored = (listed.json?.exchanges ?? []).find((e) => e.id === exchangeId);
     record('Aucun secret renvoyé au client', Boolean(stored) && stored.encryptedCredentialsRef === undefined);
-    record('Statut cohérent après échec', Boolean(stored), `status=${stored?.status} error=${String(stored?.errorMessage ?? '').slice(0, 60)}`);
   }
 
   console.log(lines.join('\n'));

@@ -16,6 +16,8 @@ export interface SyncAsset {
   amount: number;
   valueUsdt: number;
   priceTimestampUtc: string;
+  free?: number;
+  used?: number;
 }
 
 export interface SyncOutcome {
@@ -86,6 +88,94 @@ export function isProviderSupported(provider: string): boolean {
   return Boolean(CCXT_PROVIDER[provider]);
 }
 
+export interface ReadOnlyValidationOutcome {
+  ok: boolean;
+  credentialsRejected?: boolean;
+  forbidden?: boolean;
+  error?: string;
+}
+
+/** Détecte des droits actifs d'écriture, de trading ou de retrait dans une réponse de permissions. */
+function detectsForbiddenPermission(value: unknown, depth = 0): boolean {
+  if (depth > 4 || value === null || value === undefined) return false;
+  if (typeof value === 'string') {
+    const upper = value.toUpperCase();
+    return upper === 'WITHDRAW' || upper === 'TRADE' || upper === 'WRITE' || upper === 'READ_WRITE';
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => detectsForbiddenPermission(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      const lower = key.toLowerCase();
+      if ((lower === 'withdraw' || lower === 'trade' || lower === 'write') && child === true) return true;
+      if (detectsForbiddenPermission(child, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Teste une clé en lecture seule avant de l'enregistrer : lecture du solde
+ * uniquement, puis lecture des permissions si l'exchange l'expose. Aucun ordre
+ * ni retrait n'est tenté.
+ */
+export async function validateReadOnlyExchange(
+  provider: string,
+  credentials: { apiKey: string; apiSecret: string; passphrase?: string }
+): Promise<ReadOnlyValidationOutcome> {
+  const ccxtId = CCXT_PROVIDER[provider];
+  if (!ccxtId) return { ok: false, error: `Fournisseur non pris en charge (${provider}).` };
+  const ccxt = await getCcxt();
+  const ExchangeClass = ccxt[ccxtId] as (new (config: Record<string, unknown>) => {
+    fetchBalance: () => Promise<unknown>;
+    fetchPermissions?: () => Promise<unknown>;
+    close?: () => void;
+  }) | undefined;
+  if (typeof ExchangeClass !== 'function') {
+    return { ok: false, error: `Connecteur CCXT indisponible pour ${provider}.` };
+  }
+  const client = new ExchangeClass({
+    apiKey: credentials.apiKey,
+    secret: credentials.apiSecret,
+    ...(credentials.passphrase ? { password: credentials.passphrase } : {}),
+    enableRateLimit: true,
+    timeout: 8_000,
+  });
+  const secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+  try {
+    await client.fetchBalance();
+    if (typeof client.fetchPermissions === 'function') {
+      try {
+        const permissions = await client.fetchPermissions();
+        if (detectsForbiddenPermission(permissions)) {
+          return {
+            ok: false,
+            forbidden: true,
+            error: 'Clé refusée : des permissions Trade, Write ou Withdraw sont actives. Créez une clé en lecture seule uniquement.',
+          };
+        }
+      } catch {
+        // Certains exchanges n'exposent pas les permissions : la lecture du solde reste la preuve minimale.
+      }
+    }
+    return { ok: true };
+  } catch (error) {
+    const message = scrub(error instanceof Error ? error.message : String(error), secrets);
+    return {
+      ok: false,
+      credentialsRejected: isAuthError(message),
+      error: 'Validation lecture seule échouée : clé, secret ou passphrase refusés par l’exchange (ou accès réseau impossible).',
+    };
+  } finally {
+    try {
+      client.close?.();
+    } catch {
+      // fermeture best-effort
+    }
+  }
+}
+
 /**
  * @param exchange connexion stockée (identifiants chiffrés)
  * @param prices instantané de prix pour valoriser les actifs
@@ -151,8 +241,14 @@ export async function syncExchangeBalances(
   });
 
   try {
-    const balance = (await client.fetchBalance()) as { total?: Record<string, unknown> };
+    const balance = (await client.fetchBalance()) as {
+      total?: Record<string, unknown>;
+      free?: Record<string, unknown>;
+      used?: Record<string, unknown>;
+    };
     const totals = balance?.total ?? {};
+    const freeMap = balance?.free ?? {};
+    const usedMap = balance?.used ?? {};
     const priceTimestampUtc = new Date().toISOString();
 
     const assets: SyncAsset[] = [];
@@ -163,7 +259,16 @@ export async function syncExchangeBalances(
       if (price === null) continue;
       const valueUsdt = Number((amount * price).toFixed(4));
       if (valueUsdt < 0.01) continue;
-      assets.push({ asset, amount, valueUsdt, priceTimestampUtc });
+      const free = Number(freeMap[asset]);
+      const used = Number(usedMap[asset]);
+      assets.push({
+        asset,
+        amount,
+        valueUsdt,
+        priceTimestampUtc,
+        ...(Number.isFinite(free) ? { free } : {}),
+        ...(Number.isFinite(used) ? { used } : {}),
+      });
     }
 
     assets.sort((a, b) => b.valueUsdt - a.valueUsdt);

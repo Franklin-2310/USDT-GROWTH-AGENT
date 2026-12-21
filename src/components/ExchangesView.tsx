@@ -162,6 +162,7 @@ export const ExchangesView: React.FC<ExchangesViewProps> = ({ user, exchanges, o
                       <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">{ex.label}</h3>
                       <p className="mt-0.5 text-xs text-[var(--text-muted)]">
                         {ex.providerName} · <span className="font-mono">{ex.maskedAccount}</span> · {ex.scopes.join(', ')}
+                        {ex.isDemo ? ' · CONNEXION DÉMO (capital simulé)' : ' · lecture seule validée'}
                       </p>
                     </div>
                     <span
@@ -190,10 +191,23 @@ export const ExchangesView: React.FC<ExchangesViewProps> = ({ user, exchanges, o
                     <div className="p-3 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
                       <span className="text-[var(--text-muted)]">Dernière sync</span>
                       <p className="mt-1 font-mono text-xs tabular-nums text-[var(--text-secondary)]">
-                        {formatDateTime(ex.lastSyncAtUtc, user.timezone)}
+                        {ex.lastSyncAtUtc ? formatDateTime(ex.lastSyncAtUtc, user.timezone) : 'Jamais synchronisé'}
                       </p>
                     </div>
                   </div>
+
+                  {ex.assets.length > 0 && (
+                    <div className="mt-3 space-y-1.5">
+                      {ex.assets.slice(0, 8).map((asset) => (
+                        <div key={asset.asset} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-[8px] px-2.5 py-1.5">
+                          <span className="font-semibold text-[var(--text-primary)]">{asset.asset}</span>
+                          <span className="text-[var(--text-muted)] font-mono tabular-nums">
+                            total {asset.amount} · disponible {asset.free ?? 'n/d'} · bloqué {asset.used ?? 'n/d'} · {formatDateTime(asset.priceTimestampUtc, user.timezone)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[var(--border-subtle)]">

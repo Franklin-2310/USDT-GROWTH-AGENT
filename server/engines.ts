@@ -52,10 +52,39 @@ export function evaluateEligibility(
   };
 }
 
+export const OPPORTUNITY_SCORING_VERSION = 'opportunity-score-v1-2026-12';
+
 export function computeOpportunityScore(
   opp: Opportunity,
   eligibility: EligibilityStatus
 ): OpportunityScoreBreakdown {
+  const vetoes: string[] = [];
+  const reasons: string[] = [];
+  const missing: string[] = [];
+
+  if (eligibility === 'EXPIRED') vetoes.push('Campagne expirée : jamais recommandée comme active.');
+  if (eligibility === 'NOT_ELIGIBLE') vetoes.push('Pays exclu par la source officielle.');
+  if (opp.verification?.verdict === 'FAKE') {
+    vetoes.push('Risque critique : opportunité classée FAKE par le moteur de confiance.');
+  }
+
+  if (vetoes.length > 0) {
+    return {
+      version: OPPORTUNITY_SCORING_VERSION,
+      total: 0,
+      eligibility: 0,
+      noDeposit: 0,
+      fees: 0,
+      reliability: 0,
+      netValue: 0,
+      effort: 0,
+      deadline: 0,
+      vetoes,
+      reasons,
+      missing,
+    };
+  }
+
   const eligibilityPts =
     eligibility === 'CONFIRMED'
       ? 25
@@ -81,8 +110,19 @@ export function computeOpportunityScore(
   const daysLeft = (new Date(opp.deadlineUtc).getTime() - Date.now()) / 86400_000;
   const deadlinePts = daysLeft <= 0 ? 0 : daysLeft >= 7 ? 5 : daysLeft >= 3 ? 4 : 2;
 
+  if (!opp.evidence?.distributionProof) missing.push('Preuve de paiement antérieur non fournie.');
+  if (opp.evidence?.changeDetected) {
+    reasons.push('Les conditions ont changé depuis la capture : fiabilité réduite.');
+  }
+  if (opp.requiresDeposit) reasons.push(`Dépôt requis (${opp.minDepositUsdt} USDT) : pénalité de score.`);
+  if (totalFees > 0) reasons.push(`Frais estimés totaux : ${totalFees.toFixed(4)} USDT.`);
+  if (opp.evidence?.changeDetected) {
+    missing.push('Confirmation des nouvelles conditions après changement.');
+  }
+
   const total = eligibilityPts + noDepositPts + feesPts + reliabilityPts + netValuePts + effortPts + deadlinePts;
   return {
+    version: OPPORTUNITY_SCORING_VERSION,
     total,
     eligibility: eligibilityPts,
     noDeposit: noDepositPts,
@@ -91,6 +131,9 @@ export function computeOpportunityScore(
     netValue: netValuePts,
     effort: effortPts,
     deadline: deadlinePts,
+    vetoes,
+    reasons,
+    missing,
   };
 }
 
@@ -180,7 +223,7 @@ export async function computePortfolioSummary(user: UserProfile): Promise<Portfo
       (l) =>
         l.status === 'CONFIRMED' &&
         l.source === 'MANUAL' &&
-        (l.type === 'INITIAL_CAPITAL' || l.type === 'DEPOSIT' || l.type === 'WITHDRAWAL' || l.type === 'ADJUSTMENT')
+        (l.type === 'INITIAL_CAPITAL' || l.type === 'DEPOSIT' || l.type === 'WITHDRAWAL' || l.type === 'ADJUSTMENT' || l.type === 'REVERSAL')
     )
     .reduce((acc, item) => acc + item.netAmount, 0);
 

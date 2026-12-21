@@ -421,8 +421,28 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
                 <div>Conv. : -{selectedOpp.estimatedConversionCostUsdt}</div>
               </div>
               <p className="text-[var(--text-muted)]">
-                Score explicable {selectedOpp.score?.total ?? 0}/100 : Éligibilité {selectedOpp.score?.eligibility}/25 · Sans dépôt {selectedOpp.score?.noDeposit}/20 · Frais {selectedOpp.score?.fees}/15 · Fiabilité {selectedOpp.score?.reliability}/15 · Gain net {selectedOpp.score?.netValue}/10 · Effort {selectedOpp.score?.effort}/10 · Échéance {selectedOpp.score?.deadline}/5. Probabilité de paiement non estimée sans données historiques.
+                Score explicable {selectedOpp.score?.total ?? 0}/100 (version {selectedOpp.score?.version ?? 'inconnue'}) : Éligibilité {selectedOpp.score?.eligibility}/25 · Sans dépôt {selectedOpp.score?.noDeposit}/20 · Frais {selectedOpp.score?.fees}/15 · Fiabilité {selectedOpp.score?.reliability}/15 · Gain net {selectedOpp.score?.netValue}/10 · Effort {selectedOpp.score?.effort}/10 · Échéance {selectedOpp.score?.deadline}/5. Probabilité de paiement non estimée sans données historiques.
               </p>
+              {(selectedOpp.score?.vetoes?.length ?? 0) > 0 && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-200 space-y-1">
+                  <p className="font-semibold">Règle éliminatoire : score ramené à 0.</p>
+                  {(selectedOpp.score?.vetoes ?? []).map((v, idx) => (
+                    <p key={idx}>• {v}</p>
+                  ))}
+                </div>
+              )}
+              {(selectedOpp.score?.reasons?.length ?? 0) > 0 && (
+                <ul className="text-[var(--text-muted)] space-y-0.5">
+                  {(selectedOpp.score?.reasons ?? []).map((r, idx) => (
+                    <li key={idx}>• {r}</li>
+                  ))}
+                </ul>
+              )}
+              {(selectedOpp.score?.missing?.length ?? 0) > 0 && (
+                <p className="text-[var(--status-pending)]">
+                  Éléments manquants : {(selectedOpp.score?.missing ?? []).join(' ')}
+                </p>
+              )}
             </div>
 
             <div className="space-y-2 text-xs">

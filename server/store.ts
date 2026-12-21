@@ -21,11 +21,13 @@ import type {
   JobRunReport,
   LedgerEvent,
   MissionTask,
+  NetworkFeeParam,
   Opportunity,
   PaperOrder,
   RealOrder,
   RealTradingConnection,
   RealTradingMandate,
+  ReconciliationReport,
   RewardRecord,
   SessionInfo,
   SimulatedPosition,
@@ -111,6 +113,8 @@ export interface StoreState {
   exchanges: StoredExchange[];
   wallets: WalletConnection[];
   transfers: TransferIntent[];
+  networkFeeParams: NetworkFeeParam[];
+  reconciliations: ReconciliationReport[];
   ledger: LedgerEvent[];
   rewards: RewardRecord[];
   opportunities: Opportunity[];
@@ -381,6 +385,8 @@ const TABLE_NAMES = [
   'exchanges',
   'wallets',
   'transfers',
+  'networkFeeParams',
+  'reconciliations',
   'ledger',
   'rewards',
   'opportunities',
@@ -412,6 +418,8 @@ function createEmptyState(): StoreState {
     exchanges: [],
     wallets: [],
     transfers: [],
+    networkFeeParams: [],
+    reconciliations: [],
     ledger: [],
     rewards: [],
     opportunities: [],

@@ -17,6 +17,7 @@
 const PATH = '/api/v1/internal/run-scheduled-scans';
 const MONITOR_PATH = '/api/v1/internal/capital/monitor';
 const BOTS_PATH = '/api/v1/internal/bots/tick';
+const RECONCILE_PATH = '/api/v1/internal/reconcile';
 
 function trimmed(value) {
   return typeof value === 'string' ? value.replace(/\/+$/, '') : '';
@@ -49,9 +50,11 @@ async function trigger(env) {
   const monitor = await callTarget(base, secret, MONITOR_PATH, '{}', [200]);
   // 3) Robots simulés : un tick sur les prix réels pour chaque robot en cours.
   const bots = await callTarget(base, secret, BOTS_PATH, '{}', [200]);
-  const ok = scans.ok && monitor.ok && bots.ok;
-  const body = JSON.stringify({ scans, monitor, bots });
-  const firstBad = [scans, monitor, bots].find((call) => !call.ok);
+  // 4) Réconciliation du ledger et des soldes, sans écriture financière.
+  const reconcile = await callTarget(base, secret, RECONCILE_PATH, '{}', [200]);
+  const ok = scans.ok && monitor.ok && bots.ok && reconcile.ok;
+  const body = JSON.stringify({ scans, monitor, bots, reconcile });
+  const firstBad = [scans, monitor, bots, reconcile].find((call) => !call.ok);
   return { ok, status: firstBad ? firstBad.status : 200, body };
 }
 
