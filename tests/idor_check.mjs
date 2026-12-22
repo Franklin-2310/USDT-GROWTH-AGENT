@@ -84,6 +84,13 @@ async function main() {
   const bSessions = (await req('/api/v1/auth/sessions', { token: b.token })).json.sessions;
   const bSessionId = bSessions?.[0]?.id ?? null;
 
+  const bEventRes = await req('/api/v1/portfolio/events', {
+    token: b.token,
+    method: 'POST',
+    body: { type: 'ADJUSTMENT', asset: 'USDT', grossAmount: 5, fee: 0, note: 'Test IDOR B', source: 'MANUAL' },
+  });
+  const bEventId = bEventRes.json?.event?.id ?? null;
+
   // ── Tentatives du compte A sur les ressources de B ──
   expectDenied('A teste l’exchange de B', await req(`/api/v1/exchanges/${bExchangeId}/test`, { token: a.token, method: 'POST', body: {} }));
   expectDenied('A synchronise l’exchange de B', await req(`/api/v1/exchanges/${bExchangeId}/sync`, { token: a.token, method: 'POST', body: {} }));
@@ -124,6 +131,31 @@ async function main() {
     const after = (await req('/api/v1/reports', { token: b.token })).json.alerts.find((alert) => alert.id === bAlert.id);
     record('L’alerte de B reste non lue après action de A', after?.read === false, `read=${String(after?.read)}`);
   }
+
+  if (bEventId) {
+    expectDenied(
+      'A compense l’écriture ledger de B',
+      await req(`/api/v1/portfolio/events/${bEventId}/reverse`, {
+        token: a.token,
+        method: 'POST',
+        body: { reason: 'Tentative IDOR' },
+      })
+    );
+    const bLedgerAfter = (await req('/api/v1/portfolio/summary', { token: b.token })).json.ledger ?? [];
+    const originalStillConfirmed = bLedgerAfter.find((l) => l.id === bEventId)?.status === 'CONFIRMED';
+    const noReversal = bLedgerAfter.every((l) => l.reversalOf !== bEventId && !String(l.idempotencyKey ?? '').includes(bEventId));
+    record('L’écriture de B reste confirmée et non compensée', originalStillConfirmed && noReversal);
+  } else {
+    record('Écriture ledger de B créée pour le test', false, `HTTP ${bEventRes.status} ${bEventRes.text.slice(0, 120)}`);
+  }
+
+  // Routes à identifiant non couvertes par les ressources DEMO de B : elles
+  // doivent au minimum refuser un identifiant inconnu (404) ou un compte DEMO (403).
+  expectDenied('Tick de robot sur identifiant inconnu refusé', await req('/api/v1/bots/runs/run-inexistant/tick', { token: a.token, method: 'POST', body: {} }));
+  expectDenied('Arrêt de robot sur identifiant inconnu refusé', await req('/api/v1/bots/runs/run-inexistant/stop', { token: a.token, method: 'POST', body: {} }));
+  expectDenied('Sortie de position simulée inconnue refusée', await req('/api/v1/capital/positions/pos-inexistante/exit', { token: a.token, method: 'POST', body: {} }));
+  expectDenied('Annulation d’ordre réel inconnu refusée', await req('/api/v1/real/orders/ord-inexistant/cancel', { token: a.token, method: 'POST', body: {} }));
+  expectDenied('Suppression de connexion réelle inconnue refusée', await req('/api/v1/real/connections/conn-inexistante', { token: a.token, method: 'DELETE' }));
 
   // ── Vérifications d'état et de listes ──
   const bExchangeStillThere = (await req('/api/v1/exchanges', { token: b.token })).json.exchanges.some((e) => e.id === bExchangeId);

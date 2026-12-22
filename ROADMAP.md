@@ -154,11 +154,11 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
       valeur d'exemple ou est identique à l'autre clé. En développement, clés éphémères
       générées + avertissement explicite au démarrage (`warnIfEphemeralSecrets()`)
 - [x] Clés de 32 octets minimum (64 caractères hexadécimaux générés), valeurs distinctes
-- [ ] Stockage des clés hors du dépôt : variables Render et `gh secret set` pour la CI
-      (à faire en phase 8 : les secrets locaux sont dans `.env`, non commité)
-- [ ] Procédure de **rotation** documentée : double clé (courante + précédente) pour l'enveloppe, re-chiffrement progressif
-- [ ] `git-secrets`/`gitleaks` en pre-commit + *secret scanning* GitHub activé
-- [ ] Interdire `.env` en clair ; aucun secret dans les logs (`npm run lint` ne suffit pas : revue des `console.log`)
+- [ ] Stockage des clés hors du dépôt : variables Render et `gh secret set` pour la CI — **bloqué** : `gh auth status` échoue (jeton invalide) ; les secrets locaux sont dans `.env`, non commité et ignoré par Git
+- [x] Procédure de **rotation** documentée et outillée : double clé `ENVELOPE_MASTER_KEY_PREVIOUS` (repli au déchiffrement), re-chiffrement par `npm run rotate:envelopes` (`scripts/rotate-envelopes.ts`, option `--dry-run`), clé précédente validée par `auditSecrets()` ; testé par 18 contrôles (`npm run test:phase16`)
+- [x] `gitleaks` en pre-commit (`.gitleaks.toml`, `.githooks/pre-commit`, `npm run hooks:install`, `npm run secrets:scan` / `secrets:staged`) ; dépôt local : 0 fuite sur 28 commits
+- [ ] *Secret scanning* et *push protection* GitHub activés — **bloqué** : `gh auth status` échoue (jeton invalide), à faire manuellement dans Settings → Code security
+- [x] Interdire `.env` en clair (`.gitignore` : `.env*` sauf `.env.example`) ; aucun secret dans les logs (revue des `console.log`/`console.error` du serveur : journalisation via `server/logSafety.ts` avec masquage)
 
 ### 4.2 Authentification et sessions
 
@@ -229,7 +229,7 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 - [x] Brevo : webhooks de bounce/spam — `POST /api/v1/webhooks/brevo` (jeton `BREVO_WEBHOOK_TOKEN`), adresse marquée `emailDeliveryBlocked`
 - [x] Gabarits d'e-mails (vérification, reset, alerte) avec version texte — `sendSecurityAlertEmail` ajouté, 5 langues, HTML + texte
 - [x] Telegram : gestion des erreurs 429 — `retry_after` respecté, file sortante 1 message/s
-- [ ] Telegram : bot de prod — `usdt_growth_bot` fonctionne (envoi réel vérifié) ; aucun webhook entrant n'est nécessaire, l'application n'émet que des messages
+- [x] Telegram : bot de prod — `usdt_growth_bot` vérifié (`getMe` OK, id `9085364810`, envoi réel vérifié) ; aucun webhook entrant n'est nécessaire, l'application n'émet que des messages
 - [x] Rate limiting sortant par fournisseur (Brevo ~300 e-mails/jour en free, Gemini, CoinGecko, CCXT) avec file d'attente et backoff — `server/outbound.ts`, plafonds 250 Brevo / 90 Resend / 1 msg/s Telegram
 
 **Porte de sortie** : e-mail réel reçu (pas en spam), alerte Telegram reçue, aucun dépassement de quota en test de 24 h.
@@ -370,7 +370,7 @@ Détail complet : [`docs/PHASE13-FIABILISATION.md`](./docs/PHASE13-FIABILISATION
 - [x] Worker Cloudflare : 4e appel de réconciliation périodique
 - [x] Recette : 20 contrôles unitaires, 39 contrôles E2E, recettes existantes rejouées
 
-## Phase 14 (auto-réel) — Robots automatiques sur l'exchange (faite, wallet en garde à venir)
+## Phase 14 (auto-réel) — Robots automatiques sur l'exchange (faite, wallet en garde étape 1 faite)
 
 Détail complet : [`docs/PHASE14-AUTO-REEL.md`](./docs/PHASE14-AUTO-REEL.md).
 
@@ -381,8 +381,9 @@ Détail complet : [`docs/PHASE14-AUTO-REEL.md`](./docs/PHASE14-AUTO-REEL.md).
 - [x] Tick planifié (cron) étendu aux robots réels, 5 robots réels traités au maximum par appel
 - [x] UI : choix Simulation / Réel, badge RÉEL sur robots et ordres, section « mandat auto » dans Trading réel
 - [x] Recette : 37 contrôles unitaires, 18 contrôles HTTP, recettes phases 11 à 13 rejouées
-- [ ] Wallet détenu par l'utilisateur (fonds en garde par l'app) : non commencé, chantier sécurité et légal séparé
-- [ ] Opportunités en réel : non commencé, aucune action automatique possible via un exchange (à décider)
+- [x] Décision opportunités en réel : auto-réel limité aux robots ; opportunités en exécution manuelle (mention dans l'écran Opportunités, aucun ordre déclenché)
+- [x] Wallet en garde **étape 1 sans blockchain** : wallet interne `CUSTODY`, dépôt déclaré + virement vers l'exchange, confirmation opérateur via route interne `x-scan-secret`, ledger idempotent, flag `CUSTODY_WALLET_ENABLED` — [`docs/PHASE16-CUSTODY.md`](./docs/PHASE16-CUSTODY.md) ; 18 contrôles unitaires + 28 contrôles HTTP
+- [ ] Wallet en garde **étape 2 on-chain** (clés privées, EVM avec `@noble/curves` / `@noble/hashes`) : non commencée, chantier sécurité et légal séparé
 
 ## Phase 15 (modèles) — Trois nouveaux modèles de robots (faite)
 
@@ -396,6 +397,16 @@ Détail complet : [`docs/PHASE15-NOUVEAUX-MODELES.md`](./docs/PHASE15-NOUVEAUX-M
 - [x] Écran « Robots » : 6 modèles, paramètres stop suiveur et niveaux de grille affichés
 - [x] Classement mesuré sur données réelles Binance : Prudent < Équilibré < Agressif < Grille < Tortue < Sentinelle
 - [x] Recette : 47 contrôles unitaires, 17 contrôles HTTP, `npm run rank:bots`, recettes phases 11 à 14 et i18n rejouées
+
+## Phase 16 (garde interne) — Wallet en garde étape 1, sans blockchain (faite)
+
+Détail complet : [`docs/PHASE16-CUSTODY.md`](./docs/PHASE16-CUSTODY.md).
+
+- [x] Wallet interne `CUSTODY` par compte (compte vérifié requis, flag `CUSTODY_WALLET_ENABLED`, aucune clé privée, aucune adresse on-chain)
+- [x] Dépôt déclaré (`ledgerOnly`) + confirmation opérateur via route interne protégée par `x-scan-secret`, crédit ledger idempotent
+- [x] Virement vers l'exchange avec allowlist, délai de 15 minutes et contrôle de solde avant débit
+- [x] UI adaptée (ouverture du wallet en garde, bandeaux, historique « GARDE INTERNE »)
+- [x] Recette : 18 contrôles unitaires (rotation d'enveloppe) + 28 contrôles HTTP + IDOR étendu (21 contrôles)
 
 ## Phase 9 — Après la mise en ligne
 

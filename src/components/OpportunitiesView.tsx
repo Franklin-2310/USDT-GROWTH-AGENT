@@ -469,6 +469,10 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({ user, oppo
               </div>
             )}
 
+            <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)]">
+              Exécution manuelle uniquement : cette opportunité ne déclenche aucun ordre automatique. Le mode réel automatique est limité aux robots (mandat auto-réel). Toute action sur une opportunité (« Suivre & créer mission ») reste à votre main.
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--border-subtle)]">
               <div className="flex gap-2">
                 <button

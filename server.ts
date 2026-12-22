@@ -1505,11 +1505,10 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
 
 // Require verified email on all workspace routes below
 app.use('/api/v1', (req: Request, res: Response, next: NextFunction) => {
-  // Route machine à machine : pas de session, elle s'authentifie par
-  // SCAN_TRIGGER_SECRET dans son propre gestionnaire.
-  // Les routes internes /internal/* portent leur propre authentification par
-  // secret partagé (voir plus bas) : elles ne passent pas par la session.
-  if (req.method === 'POST' && req.path.startsWith('/internal/')) {
+  // Routes machine à machine : pas de session, chaque route /internal/*
+  // vérifie elle-même le secret partagé x-scan-secret (SCAN_TRIGGER_SECRET)
+  // dans son gestionnaire. Elles ne passent pas par la session.
+  if (req.path.startsWith('/internal/')) {
     next();
     return;
   }
@@ -2822,10 +2821,78 @@ app.post('/api/v1/real/orders/:id/cancel', requireAuth, requireVerifiedEmail, as
 // ==========================================
 // NON-CUSTODIAL WALLETS & TRANSFER CENTER
 // ==========================================
+const CUSTODY_DISCLAIMER =
+  'Wallet en garde étape 1 : registre interne sans clé privée et sans transaction on-chain. Les dépôts et virements vers l’exchange sont déclarés puis confirmés par l’opérateur. Aucun fonds réel n’est encore détenu à ce stade.';
+
+function custodyWalletEnabled(): boolean {
+  return String(process.env.CUSTODY_WALLET_ENABLED ?? '').trim().toLowerCase() === 'true';
+}
+
 app.get('/api/v1/wallets', requireAuth, (req: AuthedRequest, res: Response) => {
   const wallets = store.wallets.filter((w) => w.userId === req.user!.id);
   ensureNetworkFeeParams();
-  res.json({ wallets, supportedNetworks: networkCatalogWithFees() });
+  res.json({
+    wallets,
+    supportedNetworks: networkCatalogWithFees(),
+    custodyEnabled: custodyWalletEnabled(),
+    custodyDisclaimer: CUSTODY_DISCLAIMER,
+  });
+});
+
+// Ouvre (ou renvoie) le wallet en garde interne du compte. Étape 1 sans
+// blockchain : aucune clé privée, aucun mouvement on-chain automatique.
+app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+  if (!custodyWalletEnabled()) {
+    res.status(403).json({
+      code: 'CUSTODY_DISABLED',
+      error: 'Le wallet en garde est désactivé. Définissez CUSTODY_WALLET_ENABLED=true sur le serveur pour l’ouvrir.',
+    });
+    return;
+  }
+  const user = req.user!;
+  const existing = store.wallets.find((w) => w.userId === user.id && w.connectorType === 'CUSTODY');
+  if (existing) {
+    res.json({ wallet: existing, created: false, mode: 'ledger', disclaimer: CUSTODY_DISCLAIMER });
+    return;
+  }
+  const requestedNetwork = typeof req.body?.network === 'string' ? req.body.network : '';
+  const network = requestedNetwork && SUPPORTED_NETWORKS[requestedNetwork] ? requestedNetwork : 'Arbitrum One';
+  if (!SUPPORTED_NETWORKS[network].assets.includes('USDT')) {
+    res.status(400).json({ error: `Le réseau ${network} ne prend pas en charge USDT.` });
+    return;
+  }
+  const reference = `CUST-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  const now = new Date().toISOString();
+  const wallet: WalletConnection = {
+    id: `wal-${crypto.randomUUID()}`,
+    userId: user.id,
+    connectorType: 'CUSTODY',
+    label:
+      typeof req.body?.label === 'string' && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 48)
+        : 'Wallet en garde (registre interne)',
+    address: `custody:${reference}`,
+    network,
+    chainId: network.includes('Sepolia') ? 421614 : 42161,
+    custodyReference: reference,
+    allowlistedAddresses: [],
+    balanceUsdt: 0,
+    balanceSource: 'LEDGER_ESTIMATE',
+    balanceSourceDetail: 'Registre interne en garde (étape sans blockchain, sans clé privée)',
+    balanceUpdatedAtUtc: now,
+    isDemo: user.isDemo,
+    connectedAtUtc: now,
+  };
+  store.wallets.push(wallet);
+  saveStore();
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'CUSTODY_WALLET_OPENED',
+    'SUCCESS',
+    `Wallet en garde ${reference} ouvert (${network}, registre interne)`
+  );
+  res.status(201).json({ wallet, created: true, mode: 'ledger', disclaimer: CUSTODY_DISCLAIMER });
 });
 
 app.get('/api/v1/transfers/network-params', requireAuth, (_req: AuthedRequest, res: Response) => {
@@ -2926,7 +2993,21 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     res.status(400).json({ error: `Le réseau choisi (${network}) ne correspond pas au réseau du wallet (${wallet.network}).` });
     return;
   }
-  const check = validateTransferParams({ asset, network, address: wallet.address, amount });
+  const isCustodyWallet = wallet.connectorType === 'CUSTODY';
+  let check: { ok: true; networkSpec: (typeof SUPPORTED_NETWORKS)[string] } | { ok: false; error: string };
+  if (isCustodyWallet) {
+    const spec = SUPPORTED_NETWORKS[network];
+    if (!spec) check = { ok: false, error: `Réseau non supporté : ${network}.` };
+    else if (!spec.assets.includes(asset)) {
+      check = { ok: false, error: `Incompatibilité réseau/actif (TRF-03) : ${asset} n'est pas supporté sur ${network}.` };
+    } else if (!Number.isFinite(amount) || amount <= 0) {
+      check = { ok: false, error: 'Le montant doit être strictement positif.' };
+    } else {
+      check = { ok: true, networkSpec: spec };
+    }
+  } else {
+    check = validateTransferParams({ asset, network, address: wallet.address, amount });
+  }
   if (!check.ok) {
     res.status(400).json({ error: check.error });
     return;
@@ -2957,9 +3038,12 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     requiredConfirmations: check.networkSpec.requiredConfirmations,
     isInternalTransfer: Boolean(isInternalTransfer),
     isDemo: isDemoTransfer,
-    verificationStatus: isDemoTransfer ? 'SIMULATED' : 'PENDING',
-    verificationProvider: null,
-    verificationDetail: null,
+    ...(isCustodyWallet ? { ledgerOnly: true } : {}),
+    verificationStatus: isCustodyWallet ? 'PENDING' : isDemoTransfer ? 'SIMULATED' : 'PENDING',
+    verificationProvider: isCustodyWallet ? 'CUSTODY_LEDGER' : null,
+    verificationDetail: isCustodyWallet
+      ? 'Dépôt en garde interne : confirmation par l’opérateur requise (sans on-chain).'
+      : null,
     verifiedAtUtc: null,
     receivedAmount: null,
     createdAtUtc: now,
@@ -3039,6 +3123,7 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
   }
   const now = new Date().toISOString();
   const isDemoTransfer = wallet.isDemo || network.includes('Testnet');
+  const isCustodyWallet = wallet.connectorType === 'CUSTODY';
   const intent: TransferIntent = {
     id: `trf-${crypto.randomUUID()}`,
     userId: req.user!.id,
@@ -3061,9 +3146,12 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     requiredConfirmations: check.networkSpec.requiredConfirmations,
     isInternalTransfer: Boolean(isInternalTransfer),
     isDemo: isDemoTransfer,
-    verificationStatus: isDemoTransfer ? 'SIMULATED' : 'PENDING',
-    verificationProvider: null,
-    verificationDetail: null,
+    ...(isCustodyWallet ? { ledgerOnly: true } : {}),
+    verificationStatus: isCustodyWallet ? 'PENDING' : isDemoTransfer ? 'SIMULATED' : 'PENDING',
+    verificationProvider: isCustodyWallet ? 'CUSTODY_LEDGER' : null,
+    verificationDetail: isCustodyWallet
+      ? 'Virement en garde interne : confirmation par l’opérateur requise (sans on-chain).'
+      : null,
     verifiedAtUtc: null,
     receivedAmount: null,
     createdAtUtc: now,
@@ -3088,16 +3176,25 @@ app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: 
   }
   const { txHash } = req.body ?? {};
   const providedHash = typeof txHash === 'string' ? txHash.trim() : '';
-  if (!trf.isDemo && providedHash.length < 12) {
+  if (trf.ledgerOnly && trf.txHash && trf.state === 'PENDING') {
+    res.json({ transfer: trf, idempotent: true });
+    return;
+  }
+  if (!trf.isDemo && !trf.ledgerOnly && providedHash.length < 12) {
     res.status(400).json({
       code: 'TX_HASH_REQUIRED',
       error: 'Hash de transaction réel requis. Copiez-le depuis votre exchange ou votre wallet après l’envoi.',
     });
     return;
   }
-  const cleanHash = providedHash.length >= 12 ? providedHash : `0x${crypto.randomBytes(32).toString('hex')}`;
+  const cleanHash = trf.ledgerOnly
+    ? providedHash || `CUSTODY-${crypto.randomBytes(8).toString('hex').toUpperCase()}`
+    : providedHash.length >= 12
+      ? providedHash
+      : `0x${crypto.randomBytes(32).toString('hex')}`;
   if (
     !trf.isDemo &&
+    !trf.ledgerOnly &&
     store.transfers.some((other) => other.id !== trf.id && other.userId === req.user!.id && other.txHash === cleanHash)
   ) {
     res.status(409).json({ code: 'DUPLICATE_TX_HASH', error: 'Ce hash de transaction est déjà utilisé par un autre transfert de votre compte.' });
@@ -3105,12 +3202,14 @@ app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: 
   }
   trf.txHash = cleanHash;
   trf.state = 'PENDING';
-  trf.confirmations = trf.isDemo ? 1 : 0;
-  trf.verificationStatus = trf.isDemo ? 'SIMULATED' : 'PENDING';
-  trf.verificationProvider = null;
-  trf.verificationDetail = trf.isDemo
-    ? 'Transfert de démonstration : confirmation simulée, aucune vérification blockchain.'
-    : 'En attente de vérification serveur on-chain.';
+  trf.confirmations = trf.isDemo && !trf.ledgerOnly ? 1 : 0;
+  trf.verificationStatus = trf.ledgerOnly ? 'PENDING' : trf.isDemo ? 'SIMULATED' : 'PENDING';
+  trf.verificationProvider = trf.ledgerOnly ? 'CUSTODY_LEDGER' : null;
+  trf.verificationDetail = trf.ledgerOnly
+    ? 'Transfert en garde interne soumis : confirmation par l’opérateur requise (sans on-chain).'
+    : trf.isDemo
+      ? 'Transfert de démonstration : confirmation simulée, aucune vérification blockchain.'
+      : 'En attente de vérification serveur on-chain.';
   trf.verifiedAtUtc = null;
   trf.receivedAmount = null;
   trf.updatedAtUtc = new Date().toISOString();
@@ -3143,6 +3242,13 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, async (req: AuthedRequest
   // Un transfert déjà confirmé reste idempotent : aucune double écriture.
   if (trf.state === 'CONFIRMED') {
     res.json({ transfer: trf, idempotent: true });
+    return;
+  }
+  if (trf.ledgerOnly) {
+    res.status(403).json({
+      code: 'OPERATOR_CONFIRMATION_REQUIRED',
+      error: 'Transfert en garde interne : la confirmation est réalisée par l’opérateur (route interne protégée, aucune vérification on-chain).',
+    });
     return;
   }
 
@@ -4939,6 +5045,147 @@ app.post('/api/v1/internal/capital/monitor', (req: Request, res: Response) => {
     );
   }
   res.json({ processed, accrued: accruedCount, exitedTrust, exitedShock, matured });
+});
+
+// WALLET EN GARDE INTERNE (étape 1, sans blockchain) — liste et confirmation
+// opérateur des transferts « ledgerOnly ». Protégées par le secret de scan.
+function internalSecretOk(req: Request, res: Response): boolean {
+  const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
+  if (!secret || secret.length < 16) {
+    res.status(503).json({ error: 'SCAN_TRIGGER_SECRET absent ou trop court (16 caractères minimum).' });
+    return false;
+  }
+  const provided = String(req.headers['x-scan-secret'] ?? '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf = Buffer.from(secret, 'utf8');
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
+    res.status(401).json({ error: 'Secret de scan invalide.' });
+    return false;
+  }
+  return true;
+}
+
+app.get('/api/v1/internal/custody/transfers', (req: Request, res: Response) => {
+  if (!internalSecretOk(req, res)) return;
+  const pending = store.transfers
+    .filter((trf) => trf.ledgerOnly && trf.state !== 'CONFIRMED' && trf.state !== 'FAILED' && trf.state !== 'REJECTED')
+    .map((trf) => ({
+      id: trf.id,
+      userId: trf.userId,
+      direction: trf.direction,
+      asset: trf.asset,
+      network: trf.network,
+      grossAmount: trf.grossAmount,
+      netAmount: trf.netAmount,
+      estimatedFee: trf.estimatedFee,
+      fromAddress: trf.fromAddress,
+      toAddress: trf.toAddress,
+      state: trf.state,
+      isDemo: trf.isDemo,
+      createdAtUtc: trf.createdAtUtc,
+    }));
+  res.json({ transfers: pending, count: pending.length, disclaimer: CUSTODY_DISCLAIMER });
+});
+
+app.post('/api/v1/internal/custody/transfers/:id/confirm', (req: Request, res: Response) => {
+  if (!internalSecretOk(req, res)) return;
+  const trf = store.transfers.find((t) => t.id === req.params.id);
+  if (!trf) {
+    res.status(404).json({ error: 'Transfert introuvable.' });
+    return;
+  }
+  if (!trf.ledgerOnly) {
+    res.status(400).json({ code: 'NOT_CUSTODY_TRANSFER', error: 'Ce transfert n’est pas un transfert en garde interne.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  if (trf.state === 'CONFIRMED') {
+    res.json({ transfer: trf, idempotent: true });
+    return;
+  }
+  if (trf.state === 'FAILED' || trf.state === 'REJECTED' || trf.state === 'REPLACED') {
+    res.status(409).json({ code: 'TRANSFER_NOT_PENDING', error: `Transfert dans l’état ${trf.state} : confirmation impossible.` });
+    return;
+  }
+  const wallet = store.wallets.find(
+    (w) => w.userId === trf.userId && w.address === (trf.direction === 'DEPOSIT_TO_WALLET' ? trf.toAddress : trf.fromAddress)
+  );
+  if (!wallet || wallet.connectorType !== 'CUSTODY') {
+    res.status(404).json({ code: 'CUSTODY_WALLET_NOT_FOUND', error: 'Wallet en garde associé introuvable.' });
+    return;
+  }
+  if (trf.direction === 'WITHDRAW_TO_EXCHANGE') {
+    const allowed = wallet.allowlistedAddresses.find(
+      (entry) => entry.network === trf.network && entry.address.trim().toLowerCase() === trf.toAddress.trim().toLowerCase()
+    );
+    if (!allowed || (Number.isFinite(Date.parse(allowed.unlocksAtUtc)) && Date.now() < Date.parse(allowed.unlocksAtUtc))) {
+      trf.state = 'REJECTED';
+      trf.verificationStatus = 'FAILED';
+      trf.verificationProvider = 'CUSTODY_LEDGER';
+      trf.verificationDetail = 'Destination absente de l’allowlist ou délai de sécurité de 15 minutes non écoulé.';
+      trf.updatedAtUtc = now;
+      saveStore();
+      appendAuditEvent('internal:custody', 'internal:custody', 'CUSTODY_TRANSFER_CONFIRMED', 'REJECTED', 'Retrait hors allowlist bloqué avant débit');
+      res.status(403).json({ code: 'DESTINATION_NOT_ALLOWLISTED', error: trf.verificationDetail, transfer: trf });
+      return;
+    }
+    if (wallet.balanceUsdt + 1e-9 < trf.grossAmount) {
+      res.status(400).json({ code: 'INSUFFICIENT_BALANCE', error: 'Solde du wallet en garde insuffisant pour ce virement.' });
+      return;
+    }
+  }
+  if (!trf.txHash) {
+    trf.txHash = `CUSTODY-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+  }
+  trf.state = 'CONFIRMED';
+  trf.confirmations = trf.requiredConfirmations;
+  trf.verificationStatus = 'NOT_REQUIRED';
+  trf.verificationProvider = 'CUSTODY_LEDGER';
+  trf.verificationDetail = 'Confirmé par l’opérateur sur registre interne en garde (sans transaction on-chain).';
+  trf.verifiedAtUtc = now;
+  trf.receivedAmount = trf.direction === 'DEPOSIT_TO_WALLET' ? trf.netAmount : trf.grossAmount;
+  trf.updatedAtUtc = now;
+
+  const idemKey = `trf-confirmed:${trf.id}`;
+  const alreadyInLedger = store.ledger.some((l) => l.idempotencyKey === idemKey);
+  if (!alreadyInLedger) {
+    if (trf.direction === 'DEPOSIT_TO_WALLET') {
+      wallet.balanceUsdt = Number((wallet.balanceUsdt + trf.netAmount).toFixed(4));
+    } else {
+      wallet.balanceUsdt = Math.max(0, Number((wallet.balanceUsdt - trf.grossAmount).toFixed(4)));
+    }
+    wallet.balanceSource = 'LEDGER_ESTIMATE';
+    wallet.balanceSourceDetail = 'Solde interne en garde mis à jour par le ledger (confirmation opérateur, sans on-chain)';
+    wallet.balanceUpdatedAtUtc = now;
+    store.ledger.unshift({
+      id: `led-${crypto.randomUUID()}`,
+      userId: trf.userId,
+      idempotencyKey: idemKey,
+      type: trf.direction === 'DEPOSIT_TO_WALLET' ? 'DEPOSIT' : 'WITHDRAWAL',
+      source: 'WALLET',
+      sourceDetail: `${trf.network} (wallet en garde interne)`,
+      proofOrHash: trf.txHash,
+      timestampUtc: now,
+      asset: trf.asset,
+      grossAmount: trf.direction === 'DEPOSIT_TO_WALLET' ? trf.grossAmount : -trf.grossAmount,
+      fee: trf.estimatedFee,
+      netAmount: trf.direction === 'DEPOSIT_TO_WALLET' ? trf.netAmount : -trf.grossAmount,
+      status: 'CONFIRMED',
+      reference: trf.id.slice(0, 12).toUpperCase(),
+      note: 'Transfert en garde interne confirmé par opérateur (registre applicatif, sans blockchain)',
+      isDemo: trf.isDemo,
+    });
+  }
+  saveStore();
+  const owner = store.users.find((u) => u.id === trf.userId);
+  appendAuditEvent(
+    'internal:custody',
+    'internal:custody',
+    'CUSTODY_TRANSFER_CONFIRMED',
+    'SUCCESS',
+    `${trf.direction} ${trf.grossAmount} ${trf.asset} confirmé sur le registre interne (${owner ? maskEmail(owner.email) : trf.userId})`
+  );
+  res.json({ transfer: trf, wallet, idempotent: false });
 });
 
 // RÉCONCILIATION PÉRIODIQUE — appelée par le cron, sans écriture financière.

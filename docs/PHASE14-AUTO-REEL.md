@@ -52,11 +52,15 @@ Deux voies possibles, décidées avec l'utilisateur :
   serveur local.
 - Un robot réel n'est pas notifié quand le mandat expire : ses ordres sont
   refusés par les garde-fous (alerte à chaque tentative).
-- Les opportunités ne sont pas exécutées en réel : ce sont des tâches externes
-  (quiz, quêtes, airdrops) sans action automatique possible via une API
-  d'exchange. À décider : limiter l'auto-réel aux robots, ou ajouter un champ
-  « marché exécutable » sur certaines opportunités.
-- Le wallet en garde (clés privées détenues par l'app) n'est pas commencé.
+- **Décision actée** : l'auto-réel est limité aux robots. Les opportunités
+  restent en exécution manuelle : elles ne déclenchent aucun ordre automatique.
+  Ce point est indiqué dans l'écran Opportunités (« Exécution manuelle
+  uniquement »). Aucune action automatique n'est possible via une API
+  d'exchange pour ces tâches externes (quiz, quêtes, airdrops).
+- Le wallet en garde a commencé par une **étape 1 sans blockchain** : wallet
+  en garde interne, registre applicatif, sans clé privée ni transaction
+  on-chain (voir [`PHASE16-CUSTODY.md`](./PHASE16-CUSTODY.md)). L'étape 2
+  (clés privées et EVM on-chain) reste à faire.
 
 ## Vérifier
 

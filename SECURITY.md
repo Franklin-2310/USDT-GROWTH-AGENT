@@ -27,10 +27,54 @@ que la génération du site, pas le code servi, et la seule correction proposée
 serait une rétrogradation majeure. À réévaluer à chaque montée de
 `vite-plugin-pwa`.
 
-## Protection de `main` (à faire après création du dépôt distant)
+## Rotation de la clé d'enveloppe
 
-Aucun dépôt distant n'est configuré à ce jour : ces réglages se posent dans
-GitHub, une seule fois.
+Les secrets exchange et le `chat_id` Telegram sont chiffrés avec
+`ENVELOPE_MASTER_KEY` (AES-256-GCM, AAD lié au compte). La rotation utilise une
+double clé :
+
+1. Générer une nouvelle clé de 32 octets (64 caractères hexadécimaux).
+2. Dans Render (ou `.env` en local) : mettre l'ancienne valeur dans
+   `ENVELOPE_MASTER_KEY_PREVIOUS` et la nouvelle dans `ENVELOPE_MASTER_KEY`.
+   La clé précédente doit être valide et différente des autres clés
+   (`auditSecrets()` refuse une clé trop courte ou identique).
+3. Redémarrer le serveur : les anciennes enveloppes restent lisibles grâce au
+   repli sur la clé précédente.
+4. Re-chiffrer les données stockées : `npm run rotate:envelopes` (ajouter
+   `--dry-run` pour compter sans écrire). Le script re-chiffre les enveloppes
+   des tables `users` (`telegramChatIdEncrypted`), `exchanges` et
+   `realConnections` (`encryptedCredentialsRef`). Il signale toute enveloppe
+   illisible et sort en code 1 si sa clé précédente ne correspond pas.
+5. Vérifier qu'aucune enveloppe n'est illisible, puis **retirer**
+   `ENVELOPE_MASTER_KEY_PREVIOUS` et redémarrer.
+
+Sans `DATABASE_URL` (mode mémoire), il n'y a rien à re-chiffrer. Ne jamais
+retirer l'ancienne clé avant d'avoir exécuté l'étape 4.
+
+## Détection de secrets (gitleaks)
+
+Le dépôt contient `.gitleaks.toml` (règles par défaut + règle maison pour les
+variables applicatives) et un hook pré-commit `.githooks/pre-commit`.
+
+- Installer le hook dans le clone local : `npm run hooks:install`
+  (`git config core.hooksPath .githooks`).
+- Contrôler les fichiers indexés : `npm run secrets:staged`.
+- Scanner tout le dépôt (28 commits contrôlés, 0 fuite au 22/12/2026) :
+  `npm run secrets:scan`.
+- Les chemins `.env.example`, `docs/`, `tests/`, `qa/` et le smoke cron sont
+  autorisés par allowlist (valeurs factices uniquement). Le fichier `.env`
+  n'est jamais suivi (`.gitignore`).
+- Le binaire `gitleaks` est cherché dans le `PATH`, puis dans
+  `~/gitleaks-bin/gitleaks.exe` sous Windows.
+
+Le *secret scanning* et la *push protection* GitHub restent à activer dans
+Settings → Code security (bloqué par un jeton `gh` invalide au 22/12/2026).
+
+## Protection de `main` (à faire dans GitHub)
+
+Le dépôt distant `Franklin-2310/USDT-GROWTH-AGENT` existe, mais l'API GitHub
+refuse le jeton local (`gh auth status` en échec) : ces réglages se posent
+dans GitHub, à la main, une seule fois.
 
 1. Settings → Branches → Add branch ruleset (ou « Add classic branch protection »).
 2. Branche : `main`. Cocher :
@@ -54,7 +98,11 @@ Cocher après relecture du code, pas seulement parce que la fonctionnalité exis
 - [x] V3 Sessions : jeton opaque 256 bits, empreinte HMAC en base, expiration
       7 jours, révocation par appareil et « tous les autres appareils ».
 - [x] V4 Contrôle d'accès : routes à identifiant filtrées par `userId`, test IDOR
-      automatisé (`npm run test:idor`).
+      automatisé (`npm run test:idor`, 21 contrôles). Les routes robots, ordres
+      réels, connexions réelles et positions simulées n'ont pas de ressource
+      DEMO de B : elles sont couvertes par un contrôle d'identifiant inconnu et
+      par le filtre `userId` dans le code ; à compléter avec un compte réel
+      quand une connexion réelle de test existera.
 - [x] V5 Validation : longueurs et types vérifiés, corps JSON limité à 100 Ko.
 - [x] V6 Chiffrement : AES-256-GCM avec AAD lié au compte (secrets exchange,
       `chat_id` Telegram), TLS vers Neon.

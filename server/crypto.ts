@@ -8,10 +8,9 @@ export const MIN_SECRET_BYTES = 32;
 // exchange déjà stockés dès le prochain redémarrage.
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const ENVELOPE_KEY_MATERIAL = process.env.ENVELOPE_MASTER_KEY || crypto.randomBytes(32).toString('hex');
-const ENVELOPE_KEY = crypto.createHash('sha256').update(ENVELOPE_KEY_MATERIAL).digest();
 
 export interface SecretCheck {
-  name: 'SESSION_SECRET' | 'ENVELOPE_MASTER_KEY';
+  name: 'SESSION_SECRET' | 'ENVELOPE_MASTER_KEY' | 'ENVELOPE_MASTER_KEY_PREVIOUS';
   ok: boolean;
   reason?: string;
 }
@@ -46,10 +45,15 @@ function inspectSecret(name: SecretCheck['name'], raw: string | undefined): Secr
 
 /** État des secrets, exposé par la sonde de disponibilité. */
 export function auditSecrets(): SecretCheck[] {
-  return [
+  const checks: SecretCheck[] = [
     inspectSecret('SESSION_SECRET', process.env.SESSION_SECRET),
     inspectSecret('ENVELOPE_MASTER_KEY', process.env.ENVELOPE_MASTER_KEY),
   ];
+  // La clé précédente est facultative : si elle est fournie, elle doit être valide.
+  if (process.env.ENVELOPE_MASTER_KEY_PREVIOUS?.trim()) {
+    checks.push(inspectSecret('ENVELOPE_MASTER_KEY_PREVIOUS', process.env.ENVELOPE_MASTER_KEY_PREVIOUS));
+  }
+  return checks;
 }
 
 export function isProduction(): boolean {
@@ -67,12 +71,29 @@ export function assertProductionSecrets(): void {
 
   const sessionSecret = process.env.SESSION_SECRET?.trim();
   const envelopeKey = process.env.ENVELOPE_MASTER_KEY?.trim();
+  const previousEnvelopeKey = process.env.ENVELOPE_MASTER_KEY_PREVIOUS?.trim();
   if (sessionSecret && envelopeKey && sessionSecret === envelopeKey) {
     problems.push({
       name: 'ENVELOPE_MASTER_KEY',
       ok: false,
       reason: 'identique à SESSION_SECRET : une clé distincte par usage',
     });
+  }
+  if (previousEnvelopeKey) {
+    if (sessionSecret && previousEnvelopeKey === sessionSecret) {
+      problems.push({
+        name: 'ENVELOPE_MASTER_KEY_PREVIOUS',
+        ok: false,
+        reason: 'identique à SESSION_SECRET : une clé distincte par usage',
+      });
+    }
+    if (envelopeKey && previousEnvelopeKey === envelopeKey) {
+      problems.push({
+        name: 'ENVELOPE_MASTER_KEY_PREVIOUS',
+        ok: false,
+        reason: 'identique à ENVELOPE_MASTER_KEY : la double clé doit être différente',
+      });
+    }
   }
 
   if (problems.length === 0) return;
@@ -187,9 +208,68 @@ export function secretEnvelopeAad(userId: string, scope: string): string {
   return `usdt-growth:envelope:v2:${userId}:${scope}`;
 }
 
+interface ParsedEnvelope {
+  v: number;
+  iv: string;
+  tag: string;
+  ct: string;
+}
+
+function keyFromMaterial(material: string): Buffer {
+  return crypto.createHash('sha256').update(material).digest();
+}
+
+/**
+ * Clé courante + clé précédente facultative (rotation). La lecture de
+ * l'environnement est faite ici pour permettre la rotation et les tests sans
+ * recharger le module.
+ */
+function envelopeKeys(): { current: Buffer; previous: Buffer | null } {
+  const currentMaterial = process.env.ENVELOPE_MASTER_KEY?.trim() || ENVELOPE_KEY_MATERIAL;
+  const previousMaterial = process.env.ENVELOPE_MASTER_KEY_PREVIOUS?.trim();
+  return {
+    current: keyFromMaterial(currentMaterial),
+    previous: previousMaterial ? keyFromMaterial(previousMaterial) : null,
+  };
+}
+
+function parseEnvelope(envelope: string, hasAad: boolean): ParsedEnvelope | null {
+  try {
+    const parsed = JSON.parse(envelope) as {
+      v?: number;
+      iv?: string;
+      tag?: string;
+      ct?: string;
+    };
+    if (!parsed?.iv || !parsed?.tag || !parsed?.ct) return null;
+    const version = parsed.v ?? 1;
+    // Une enveloppe v2 exige son AAD : sans elle, on refuse plutôt que de
+    // déchiffrer sans contrôle de contexte.
+    if (version >= 2 && !hasAad) return null;
+    return { v: version, iv: parsed.iv, tag: parsed.tag, ct: parsed.ct };
+  } catch {
+    return null;
+  }
+}
+
+function decryptWithKey(parsed: ParsedEnvelope, key: Buffer, aad?: string): string | null {
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'base64'));
+    if (parsed.v >= 2 && aad) decipher.setAAD(Buffer.from(aad, 'utf8'));
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(parsed.ct, 'base64')),
+      decipher.final(),
+    ]);
+    return plaintext.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
 export function encryptSecretEnvelope(plaintext: string, aad?: string): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', ENVELOPE_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', envelopeKeys().current, iv);
   if (aad) cipher.setAAD(Buffer.from(aad, 'utf8'));
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -206,33 +286,46 @@ export function encryptSecretEnvelope(plaintext: string, aad?: string): string {
 
 /**
  * Déchiffre une enveloppe produite par `encryptSecretEnvelope`.
- * Retourne null si l'enveloppe est illisible (clé différente, donnée corrompue).
+ * Essaie la clé courante puis l'ancienne clé (`ENVELOPE_MASTER_KEY_PREVIOUS`)
+ * pendant une rotation. Retourne null si l'enveloppe est illisible.
  */
 export function decryptSecretEnvelope(envelope: string, aad?: string): string | null {
-  try {
-    const parsed = JSON.parse(envelope) as {
-      alg?: string;
-      v?: number;
-      iv?: string;
-      tag?: string;
-      ct?: string;
-    };
-    if (!parsed?.iv || !parsed?.tag || !parsed?.ct) return null;
-    const version = parsed.v ?? 1;
-    // Une enveloppe v2 exige son AAD : sans elle, on refuse plutôt que de
-    // déchiffrer sans contrôle de contexte.
-    if (version >= 2 && !aad) return null;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', ENVELOPE_KEY, Buffer.from(parsed.iv, 'base64'));
-    if (version >= 2 && aad) decipher.setAAD(Buffer.from(aad, 'utf8'));
-    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
-    const plaintext = Buffer.concat([
-      decipher.update(Buffer.from(parsed.ct, 'base64')),
-      decipher.final(),
-    ]);
-    return plaintext.toString('utf8');
-  } catch {
-    return null;
+  const parsed = parseEnvelope(envelope, Boolean(aad));
+  if (!parsed) return null;
+  const { current, previous } = envelopeKeys();
+  const withCurrent = decryptWithKey(parsed, current, aad);
+  if (withCurrent !== null) return withCurrent;
+  return previous ? decryptWithKey(parsed, previous, aad) : null;
+}
+
+/** Vrai si l'enveloppe n'est lisible qu'avec l'ancienne clé (à re-chiffrer). */
+export function envelopeUsesPreviousKey(envelope: string, aad?: string): boolean {
+  const parsed = parseEnvelope(envelope, Boolean(aad));
+  if (!parsed) return false;
+  const { current, previous } = envelopeKeys();
+  if (!previous) return false;
+  if (decryptWithKey(parsed, current, aad) !== null) return false;
+  return decryptWithKey(parsed, previous, aad) !== null;
+}
+
+/**
+ * Re-chiffre une enveloppe avec la clé courante si elle utilise encore
+ * l'ancienne clé. Retourne null si l'enveloppe est illisible avec les deux clés.
+ */
+export function rotateSecretEnvelope(
+  envelope: string,
+  aad?: string
+): { envelope: string; rotated: boolean } | null {
+  const parsed = parseEnvelope(envelope, Boolean(aad));
+  if (!parsed) return null;
+  const { current, previous } = envelopeKeys();
+  if (decryptWithKey(parsed, current, aad) !== null) {
+    return { envelope, rotated: false };
   }
+  if (!previous) return null;
+  const plaintext = decryptWithKey(parsed, previous, aad);
+  if (plaintext === null) return null;
+  return { envelope: encryptSecretEnvelope(plaintext, aad), rotated: true };
 }
 
 // RFC 6238 TOTP helper

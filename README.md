@@ -92,6 +92,9 @@ rappelé au démarrage.
 | `npm run test:phase15` | nouveaux modèles Tortue, Grille et Sentinelle : signaux, stop suiveur, grille DCA, backtests, auto-réel simulé (aucun serveur requis, aucun ordre réel) |
 | `npm run test:phase15:e2e` | recette de bout en bout des nouveaux modèles sur bougies réelles — **exige un serveur local lancé** et Internet |
 | `npm run rank:bots` | classement des 6 modèles sur bougies réelles Binance (5 marchés, 4 h et 1 j) — Internet requis |
+| `npm run test:phase16` | rotation de l'enveloppe à double clé (`ENVELOPE_MASTER_KEY_PREVIOUS`), re-chiffrement, audit (aucun serveur requis) |
+| `npm run test:phase16:e2e` | recette HTTP du wallet en garde interne (étape 1 sans blockchain) — **exige un serveur local lancé** avec `CUSTODY_WALLET_ENABLED=true` et `SCAN_TRIGGER_SECRET` (voir `docs/PHASE16-CUSTODY.md`) |
+| `npm run secrets:scan` | scan gitleaks du dépôt (`.gitleaks.toml`) ; `npm run secrets:staged` pour les fichiers indexés |
 
 ```bash
 npm run build

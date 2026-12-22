@@ -68,6 +68,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [custodyEnabled, setCustodyEnabled] = useState(false);
+  const [custodyDisclaimer, setCustodyDisclaimer] = useState('');
 
   // Frais versionnés et allowlist (phase fiabilisation).
   const [feeParams, setFeeParams] = useState<NetworkFeeParam[]>([]);
@@ -78,6 +80,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
   useEffect(() => {
     apiFetch<{ fees: NetworkFeeParam[] }>('/api/v1/transfers/network-params')
       .then((res) => setFeeParams(res.fees))
+      .catch(() => {});
+    apiFetch<{ custodyEnabled?: boolean; custodyDisclaimer?: string }>('/api/v1/wallets')
+      .then((res) => {
+        setCustodyEnabled(Boolean(res.custodyEnabled));
+        setCustodyDisclaimer(res.custodyDisclaimer ?? '');
+      })
       .catch(() => {});
   }, []);
 
@@ -149,6 +157,28 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
       onChanged();
     } catch (err) {
       setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Connexion wallet annulée' });
+    }
+  };
+
+  const handleOpenCustodyWallet = async () => {
+    setFeedback(null);
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ wallet: WalletConnection; created: boolean; disclaimer?: string }>(
+        '/api/v1/custody/wallet',
+        { method: 'POST', body: JSON.stringify({ network: 'Arbitrum One' }) }
+      );
+      setSelectedWalletId(res.wallet.id);
+      if (res.disclaimer) setCustodyDisclaimer(res.disclaimer);
+      setFeedback({
+        type: 'success',
+        msg: 'Wallet en garde interne ouvert (registre applicatif, sans blockchain ni clé privée). Confirmez chaque dépôt ou virement via l’opérateur.',
+      });
+      onChanged();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Ouverture du wallet en garde impossible' });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -249,7 +279,9 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
       setSubTab('HISTORY');
       setFeedback({
         type: 'success',
-        msg: 'Transaction soumise en état PENDING. Le capital confirmé reste inchangé jusqu’aux confirmations on-chain.',
+        msg: intent.ledgerOnly
+          ? 'Transfert en garde interne en état PENDING. Il attend la confirmation de l’opérateur sur le registre interne (sans on-chain).'
+          : 'Transaction soumise en état PENDING. Le capital confirmé reste inchangé jusqu’aux confirmations on-chain.',
       });
       onChanged();
     } catch (err) {
@@ -312,6 +344,16 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
           >
             Wallet Testnet / Adresse
           </button>
+          {custodyEnabled && !wallets.some((w) => w.connectorType === 'CUSTODY') && (
+            <button
+              type="button"
+              onClick={handleOpenCustodyWallet}
+              disabled={busy}
+              className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-secondary)] text-[var(--accent-secondary-contrast)] text-xs sm:text-sm font-medium whitespace-nowrap disabled:opacity-50"
+            >
+              Ouvrir un wallet en garde interne
+            </button>
+          )}
         </div>
       </div>
 
@@ -319,9 +361,20 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
       <div className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-start gap-3 text-xs text-[var(--text-secondary)]">
         <Lock className="w-4 h-4 text-[var(--accent-secondary)] shrink-0 mt-0.5" />
         <span>
-          USDT Growth Agent ne demande jamais de seed phrase, clé privée ni approbation token illimitée. Aucun mouvement n’est crédité avant confirmation on-chain vérifiée.
+          USDT Growth Agent ne demande jamais de seed phrase, clé privée ni approbation token illimitée. Aucun mouvement n’est crédité avant confirmation vérifiée (on-chain ou opérateur pour le wallet en garde interne).
         </span>
       </div>
+
+      {activeWallet?.connectorType === 'CUSTODY' && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-100">
+          <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            {custodyDisclaimer ||
+              'Wallet en garde étape 1 : registre interne sans clé privée et sans transaction on-chain. Les dépôts et virements vers l’exchange sont déclarés puis confirmés par l’opérateur.'}{' '}
+            Pour un dépôt, déclarez le montant ci-dessous ; pour un virement vers l’exchange, ajoutez d’abord l’adresse de dépôt à l’allowlist puis attendez 15 minutes.
+          </span>
+        </div>
+      )}
 
       {feedback && (
         <div
@@ -417,7 +470,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
       {wallets.length > 0 && (
         <div className="p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="min-w-0">
-            <span className="text-xs text-[var(--text-muted)]">Portefeuille connecté actif {activeWallet?.isDemo ? '(TESTNET / DEMO)' : ''}</span>
+            <span className="text-xs text-[var(--text-muted)]">
+              {activeWallet?.connectorType === 'CUSTODY'
+                ? 'Wallet en garde interne (registre interne, sans blockchain)'
+                : 'Portefeuille connecté actif'}{' '}
+              {activeWallet?.isDemo ? '(TESTNET / DEMO)' : ''}
+            </span>
             <p className="mt-1 font-mono text-sm text-[var(--text-primary)] break-all">{activeWallet?.address}</p>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">
               {activeWallet?.network} · Solde suivi :{' '}
@@ -426,9 +484,11 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
               </span>
             </p>
             <p className="mt-1 text-[11px] text-[var(--status-pending)]">
-              {activeWallet?.balanceSource === 'DEMO' || activeWallet?.isDemo
-                ? 'Solde DÉMO / ESTIMÉ — aucune valeur réelle.'
-                : 'Solde ESTIMÉ — non vérifié on-chain.'}{' '}
+              {activeWallet?.connectorType === 'CUSTODY'
+                ? 'Solde tenu par le registre interne en garde (sans clé privée, sans on-chain).'
+                : activeWallet?.balanceSource === 'DEMO' || activeWallet?.isDemo
+                  ? 'Solde DÉMO / ESTIMÉ — aucune valeur réelle.'
+                  : 'Solde ESTIMÉ — non vérifié on-chain.'}{' '}
               {activeWallet?.balanceUpdatedAtUtc ? `Mis à jour le ${formatDateTime(activeWallet.balanceUpdatedAtUtc, user.timezone)}.` : ''}
             </p>
           </div>
@@ -571,10 +631,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
         <form onSubmit={handlePrepareDeposit} className="p-6 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-5">
           <div>
             <h2 className="font-display text-lg font-semibold text-[var(--text-primary)]">
-              Déposer depuis un exchange vers votre wallet non dépositaire
+              {activeWallet?.connectorType === 'CUSTODY'
+                ? 'Déclarer un dépôt sur votre wallet en garde interne'
+                : 'Déposer depuis un exchange vers votre wallet non dépositaire'}
             </h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
-              L’adresse de réception provient de votre wallet connecté. Vous effectuez le retrait dans votre exchange officiel puis vous suivez le hash ici.
+              {activeWallet?.connectorType === 'CUSTODY'
+                ? 'Étape sans blockchain : aucune adresse on-chain n’est fournie. Déclarez le montant ; l’opérateur confirme le crédit sur le registre interne. Le solde n’est pas utilisable par les robots avant cette confirmation.'
+                : 'L’adresse de réception provient de votre wallet connecté. Vous effectuez le retrait dans votre exchange officiel puis vous suivez le hash ici.'}
             </p>
           </div>
 
@@ -648,10 +712,15 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
         <form onSubmit={handlePrepareWithdraw} className="p-6 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-5">
           <div>
             <h2 className="font-display text-lg font-semibold text-[var(--text-primary)]">
-              Retirer du wallet vers une adresse de dépôt exchange
+              {activeWallet?.connectorType === 'CUSTODY'
+                ? 'Virer du wallet en garde interne vers une adresse de dépôt exchange'
+                : 'Retirer du wallet vers une adresse de dépôt exchange'}
             </h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
-              Validation stricte de compatibilité réseau/actif, format d’adresse, memo/tag et simulation de frais avant toute signature.
+              Validation stricte de compatibilité réseau/actif, format d’adresse, memo/tag et simulation de frais avant toute signature.{' '}
+              {activeWallet?.connectorType === 'CUSTODY'
+                ? 'Le virement est débité du registre interne après confirmation de l’opérateur (allowlist et délai de 15 minutes obligatoires).'
+                : ''}
             </p>
           </div>
 
@@ -803,6 +872,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                       {trf.state} ({trf.confirmations}/{trf.requiredConfirmations})
                     </span>
                     {trf.isDemo && <span className="text-[var(--accent-secondary)] font-semibold">· DEMO</span>}
+                    {trf.ledgerOnly && <span className="text-[var(--accent-secondary)] font-semibold">· GARDE INTERNE</span>}
                   </div>
 
                   <p className="font-mono text-xs text-[var(--text-muted)] break-all">
@@ -840,7 +910,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                       Signer / Soumettre hash
                     </button>
                   )}
-                  {trf.state === 'PENDING' && (
+                  {trf.state === 'PENDING' && trf.ledgerOnly && (
+                    <span className="text-xs text-[var(--status-pending)] font-medium">
+                      En attente de confirmation opérateur (registre interne)
+                    </span>
+                  )}
+                  {trf.state === 'PENDING' && !trf.ledgerOnly && (
                     <>
                       <button
                         type="button"
@@ -886,7 +961,9 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
             <div className="p-3.5 rounded-[10px] bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-100">
               <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
               <span>
-                Avertissement d’irréversibilité : toute transaction blockchain signée et diffusée est définitive. Vérifiez l’adresse complète et le réseau ci-dessous.
+                {pendingConfirmIntent.ledgerOnly
+                  ? 'Wallet en garde interne : aucune transaction on-chain n’est signée. Le transfert est inscrit au registre interne seulement après confirmation de l’opérateur.'
+                  : 'Avertissement d’irréversibilité : toute transaction blockchain signée et diffusée est définitive. Vérifiez l’adresse complète et le réseau ci-dessous.'}
               </span>
             </div>
 
@@ -921,18 +998,20 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                Hash de transaction (collez un txHash réel ou laissez vide pour hash testnet DEMO)
-              </label>
-              <input
-                type="text"
-                value={customTxHash}
-                onChange={(e) => setCustomTxHash(e.target.value)}
-                placeholder="0x..."
-                className="w-full min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)]"
-              />
-            </div>
+            {!pendingConfirmIntent.ledgerOnly && (
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+                  Hash de transaction (collez un txHash réel ou laissez vide pour hash testnet DEMO)
+                </label>
+                <input
+                  type="text"
+                  value={customTxHash}
+                  onChange={(e) => setCustomTxHash(e.target.value)}
+                  placeholder="0x..."
+                  className="w-full min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+            )}
 
             <div className="flex flex-col sm:flex-row justify-end gap-2.5 pt-2">
               <button

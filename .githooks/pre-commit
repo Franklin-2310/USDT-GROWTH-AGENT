@@ -1,0 +1,10 @@
+#!/bin/sh
+# Contrôle anti-secret avant commit. Installer avec : npm run hooks:install
+# (git config core.hooksPath .githooks)
+node scripts/secrets-scan.mjs staged
+status=$?
+if [ $status -ne 0 ]; then
+  echo "[pre-commit] Commit bloqué : gitleaks a détecté un secret (ou le binaire est absent)."
+  echo "Corrigez le fichier concerné. Pour installer gitleaks : voir SECURITY.md."
+  exit 1
+fi

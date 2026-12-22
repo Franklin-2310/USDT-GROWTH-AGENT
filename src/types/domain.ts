@@ -116,11 +116,13 @@ export interface ExchangeConnection {
 export interface WalletConnection {
   id: string;
   userId: string;
-  connectorType: 'EVM_INJECTED' | 'WALLETCONNECT_DEMO' | 'WATCH_ONLY';
+  connectorType: 'EVM_INJECTED' | 'WALLETCONNECT_DEMO' | 'WATCH_ONLY' | 'CUSTODY';
   label: string;
   address: string;
   network: string;
   chainId: number;
+  /** Référence interne d'un wallet en garde (registre applicatif, sans clé privée). */
+  custodyReference?: string;
   allowlistedAddresses: Array<{
     address: string;
     network: string;
@@ -167,6 +169,12 @@ export interface TransferIntent {
   requiredConfirmations: number;
   isInternalTransfer: boolean;
   isDemo: boolean;
+  /**
+   * Transfert d'un wallet en garde interne (étape sans blockchain) : aucune
+   * transaction on-chain n'est vérifiée ; la confirmation est faite par
+   * l'opérateur via la route interne protégée par le secret de scan.
+   */
+  ledgerOnly?: boolean;
   /** Résultat de la vérification serveur de la transaction réelle. */
   verificationStatus?: TransferVerificationStatus;
   verificationProvider?: string | null;

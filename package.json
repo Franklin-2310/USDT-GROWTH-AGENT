@@ -38,7 +38,13 @@
     "test:phase14:e2e": "node tests/phase14_e2e_check.mjs",
     "test:phase15": "tsx tests/phase15_modeles_check.ts",
     "test:phase15:e2e": "node tests/phase15_e2e_check.mjs",
-    "rank:bots": "tsx scripts/rank_bot_models.ts"
+    "test:phase16": "tsx tests/phase16_custody_check.ts",
+    "test:phase16:e2e": "node tests/phase16_custody_e2e_check.mjs",
+    "rank:bots": "tsx scripts/rank_bot_models.ts",
+    "rotate:envelopes": "tsx --env-file=.env scripts/rotate-envelopes.ts",
+    "secrets:scan": "node scripts/secrets-scan.mjs",
+    "secrets:staged": "node scripts/secrets-scan.mjs staged",
+    "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

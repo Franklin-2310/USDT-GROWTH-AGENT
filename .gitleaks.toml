@@ -1,0 +1,22 @@
+title = "USDT Growth Agent — détection de secrets"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "usdt-growth-secret-env"
+description = "Secret applicatif affecté en clair"
+regex = '''(?i)(SESSION_SECRET|ENVELOPE_MASTER_KEY|ENVELOPE_MASTER_KEY_PREVIOUS|SCAN_TRIGGER_SECRET|INGEST_SECRET|TELEGRAM_BOT_TOKEN|BREVO_API_KEY|RESEND_API_KEY|GEMINI_API_KEY|METRICS_TOKEN|BREVO_WEBHOOK_TOKEN)\s*=\s*["']?[A-Za-z0-9_\-]{16,}'''
+keywords = ["secret", "token", "api_key", "envelope_master_key"]
+
+[allowlist]
+description = "Fichiers d'exemple, documentation, tests et smoke (valeurs factices uniquement)"
+paths = [
+  '''\.env\.example$''',
+  '''README\.md$''',
+  '''SECURITY\.md$''',
+  '''(^|[\\/])docs[\\/]''',
+  '''(^|[\\/])tests[\\/]''',
+  '''(^|[\\/])qa[\\/]''',
+  '''deploy[\\/]cloudflare-cron[\\/]smoke\.mjs$''',
+]
