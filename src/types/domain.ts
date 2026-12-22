@@ -121,8 +121,12 @@ export interface WalletConnection {
   address: string;
   network: string;
   chainId: number;
-  /** Référence interne d'un wallet en garde (registre applicatif, sans clé privée). */
+  /** Référence interne d'un wallet en garde. */
   custodyReference?: string;
+  /** Mode du wallet en garde : LEDGER (étape 1, sans blockchain) ou EVM (étape 2, on-chain). */
+  custodyMode?: 'LEDGER' | 'EVM';
+  /** Dernier bloc scanné pour les dépôts ERC-20 du wallet en garde EVM. */
+  custodyLastScannedBlock?: number;
   allowlistedAddresses: Array<{
     address: string;
     network: string;
@@ -132,7 +136,7 @@ export interface WalletConnection {
   }>;
   balanceUsdt: number;
   /** Provenance du solde affiché : jamais présenté comme une vérité on-chain. */
-  balanceSource?: 'DEMO' | 'USER_ESTIMATE' | 'LEDGER_ESTIMATE';
+  balanceSource?: 'DEMO' | 'USER_ESTIMATE' | 'LEDGER_ESTIMATE' | 'ONCHAIN_VERIFIED';
   balanceSourceDetail?: string;
   balanceUpdatedAtUtc?: string;
   isDemo: boolean;
@@ -175,6 +179,8 @@ export interface TransferIntent {
    * l'opérateur via la route interne protégée par le secret de scan.
    */
   ledgerOnly?: boolean;
+  /** Transfert d'un wallet en garde EVM (étape 2, on-chain). */
+  custodyMode?: 'LEDGER' | 'EVM';
   /** Résultat de la vérification serveur de la transaction réelle. */
   verificationStatus?: TransferVerificationStatus;
   verificationProvider?: string | null;

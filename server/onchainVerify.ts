@@ -35,21 +35,21 @@ export interface OnChainVerifyResult {
   detail: string;
 }
 
-const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+export const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 
-const EVM_RPC_ENV: Record<string, string> = {
+export const EVM_RPC_ENV: Record<string, string> = {
   'Arbitrum One': 'ONCHAIN_RPC_ARBITRUM_ONE',
   'Arbitrum Sepolia (Testnet)': 'ONCHAIN_RPC_ARBITRUM_SEPOLIA',
   'ERC20 (Ethereum)': 'ONCHAIN_RPC_ETHEREUM',
 };
 
-const EVM_RPC_DEFAULT: Record<string, string> = {
+export const EVM_RPC_DEFAULT: Record<string, string> = {
   'Arbitrum One': 'https://arb1.arbitrum.io/rpc',
   'Arbitrum Sepolia (Testnet)': 'https://sepolia-rollup.arbitrum.io/rpc',
   'ERC20 (Ethereum)': 'https://ethereum-rpc.publicnode.com',
 };
 
-const EVM_TOKENS: Record<string, Record<string, string>> = {
+export const EVM_TOKENS: Record<string, Record<string, string>> = {
   'Arbitrum One': {
     USDT: '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9',
     USDC: '0xaf88d065e77c8cc2239327c5edb3a432268e5831',
@@ -59,6 +59,17 @@ const EVM_TOKENS: Record<string, Record<string, string>> = {
     USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
   },
 };
+
+// Jeton optionnel sur le testnet Arbitrum Sepolia (adresse fournie par l'opérateur).
+export function getEvmTokenAddress(network: string, asset: string): string | undefined {
+  const known = EVM_TOKENS[network]?.[asset.toUpperCase()];
+  if (known) return known;
+  if (network === 'Arbitrum Sepolia (Testnet)' && asset.toUpperCase() === 'USDT') {
+    const configured = process.env.CUSTODY_EVM_SEPOLIA_USDT_ADDRESS?.trim().toLowerCase();
+    if (configured && /^0x[0-9a-f]{40}$/.test(configured)) return configured;
+  }
+  return undefined;
+}
 
 const SOL_MINTS: Record<string, string> = {
   USDT: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
@@ -239,7 +250,7 @@ async function verifyEvm(input: OnChainVerifyInput): Promise<OnChainVerifyResult
     }
     receivedAmount = Number(BigInt(tx.value && /^0x[0-9a-fA-F]+$/.test(tx.value) ? tx.value : '0x0')) / 1e18;
   } else {
-    const tokenAddress = EVM_TOKENS[network]?.[asset];
+    const tokenAddress = getEvmTokenAddress(network, asset);
     if (!tokenAddress) {
       return result('UNAVAILABLE', provider, `Contrat ${asset} non configuré pour ${network}.`, {
         requiredConfirmations: required,

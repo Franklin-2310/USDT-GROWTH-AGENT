@@ -88,8 +88,9 @@ Périmètre choisi avec l'utilisateur : **sans blockchain d'abord**, puis
   logique de débit/confirmation est la même que pour le dépôt testé.
 - La recette E2E est faite avec des comptes non-DEMO vérifiés par e-mail en
   mode aperçu.
-- L'étape 2 (EVM on-chain avec `@noble/curves` et `@noble/hashes`) reste à
-  faire.
+- L'étape 2 (EVM on-chain avec `@noble/curves` et `@noble/hashes`) est
+  livrée dans [`PHASE17-CUSTODY-EVM.md`](./PHASE17-CUSTODY-EVM.md), derrière le
+  flag `CUSTODY_EVM_ENABLED`.
 
 ## Vérifier
 

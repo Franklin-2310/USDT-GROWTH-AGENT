@@ -130,16 +130,23 @@ export async function buildReconciliationReport(user: UserProfile): Promise<Reco
   }
 
   for (const wallet of userWallets) {
-    const estimated = wallet.balanceSource !== 'LEDGER_ESTIMATE' || wallet.isDemo;
+    const verifiedOnChain = wallet.balanceSource === 'ONCHAIN_VERIFIED' && !wallet.isDemo;
+    const estimated = !verifiedOnChain;
     items.push({
       id: `wallet:${wallet.id}`,
       label: `Wallet ${wallet.label}`,
       status: estimated ? 'WARNING' : 'OK',
-      internalValue: `${wallet.balanceUsdt} USDT (estimé)`,
-      externalValue: wallet.isDemo ? 'démo / testnet' : 'non vérifié on-chain',
-      detail: estimated
-        ? 'Solde estimé ou de démonstration : il n’est pas une preuve de détention on-chain.'
-        : 'Solde issu des écritures du ledger, sans lecture on-chain du wallet.',
+      internalValue: `${wallet.balanceUsdt} USDT${estimated ? ' (estimé)' : ' (lu on-chain)'}`,
+      externalValue: wallet.isDemo
+        ? 'démo / testnet'
+        : verifiedOnChain
+          ? 'lecture on-chain RPC'
+          : 'non vérifié on-chain',
+      detail: verifiedOnChain
+        ? 'Solde lu on-chain via RPC (wallet en garde EVM) : preuve de détention vérifiée.'
+        : estimated
+          ? 'Solde estimé ou de démonstration : il n’est pas une preuve de détention on-chain.'
+          : 'Solde issu des écritures du ledger, sans lecture on-chain du wallet.',
     });
   }
 

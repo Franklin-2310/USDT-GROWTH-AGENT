@@ -43,6 +43,21 @@ import {
   validateFeeParamUpdate,
 } from './server/networkParams.ts';
 import { verifyOnChainTransfer } from './server/onchainVerify.ts';
+import {
+  CustodyEvmError,
+  createCustodyEvmKey,
+  decryptCustodyEvmKey,
+  fetchErc20Deposits,
+  getCustodyEvmNetwork,
+  getCustodyEvmToken,
+  getCustodyRpcUrl,
+  getEvmBlockNumber,
+  getEvmNativeBalance,
+  getEvmTokenBalance,
+  sendErc20Transfer,
+  tokenAmountToUnits,
+  unitsToTokenAmount,
+} from './server/custodyEvm.ts';
 import { buildReconciliationReport } from './server/reconciliation.ts';
 import { ingestOpportunities } from './server/opportunityIngest.ts';
 import { buildVerification } from './server/trust.ts';
@@ -1467,6 +1482,29 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
     return;
   }
   const uid = u.id;
+  // Un wallet en garde EVM détient une clé privée : sa suppression définitive
+  // détruirait l'accès aux fonds. On refuse tant qu'il reste un solde ou un
+  // transfert en attente.
+  const evmWallets = store.wallets.filter(
+    (w) => w.userId === uid && w.connectorType === 'CUSTODY' && w.custodyMode === 'EVM'
+  );
+  const evmPending = store.transfers.some(
+    (t) =>
+      t.userId === uid &&
+      t.custodyMode === 'EVM' &&
+      (t.state === 'AWAITING_SIGNATURE' || t.state === 'PENDING' || t.state === 'DRAFT')
+  );
+  if (evmWallets.some((w) => w.balanceUsdt > 0) || evmPending) {
+    res.status(409).json({
+      code: 'CUSTODY_EVM_FUNDS_PRESENT',
+      error: 'Suppression refusée : un wallet en garde EVM contient un solde ou un transfert en attente. Retirez d’abord les fonds et terminez les transferts.',
+    });
+    return;
+  }
+  for (const key of store.custodyKeys) {
+    if (key.userId === uid) key.encryptedPrivateKey = '';
+  }
+  store.custodyKeys = store.custodyKeys.filter((x) => x.userId !== uid);
   store.users = store.users.filter((x) => x.id !== uid);
   store.sessions = store.sessions.filter((x) => x.userId !== uid);
   store.emailVerificationTokens = store.emailVerificationTokens.filter((x) => x.userId !== uid);
@@ -2824,8 +2862,209 @@ app.post('/api/v1/real/orders/:id/cancel', requireAuth, requireVerifiedEmail, as
 const CUSTODY_DISCLAIMER =
   'Wallet en garde étape 1 : registre interne sans clé privée et sans transaction on-chain. Les dépôts et virements vers l’exchange sont déclarés puis confirmés par l’opérateur. Aucun fonds réel n’est encore détenu à ce stade.';
 
+const CUSTODY_EVM_DISCLAIMER =
+  'Wallet en garde EVM : l’application génère et conserve une clé privée chiffrée, puis signe de vraies transactions ERC-20 on-chain. Vous devez alimenter l’adresse en jeton natif (ETH) pour payer le gaz. Ne déposez que des fonds que vous acceptez de confier à la plateforme.';
+
 function custodyWalletEnabled(): boolean {
   return String(process.env.CUSTODY_WALLET_ENABLED ?? '').trim().toLowerCase() === 'true';
+}
+
+function custodyEvmEnabled(): boolean {
+  return (
+    custodyWalletEnabled() &&
+    String(process.env.CUSTODY_EVM_ENABLED ?? '').trim().toLowerCase() === 'true'
+  );
+}
+
+function custodyModeOf(wallet: WalletConnection): 'LEDGER' | 'EVM' {
+  return wallet.connectorType === 'CUSTODY' && wallet.custodyMode === 'EVM' ? 'EVM' : 'LEDGER';
+}
+
+function allowlistDelayMs(): number {
+  const raw = Number(process.env.CUSTODY_ALLOWLIST_DELAY_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 15 * 60 * 1000;
+}
+
+function custodyDisclaimerFor(mode: 'LEDGER' | 'EVM'): string {
+  return mode === 'EVM' ? CUSTODY_EVM_DISCLAIMER : CUSTODY_DISCLAIMER;
+}
+
+// Sérialise la signature/diffusion d'un même virement EVM (évite deux nonces
+// concurrents si l'opérateur rappelle la route au même instant).
+const custodyEvmBroadcastLocks = new Set<string>();
+
+function custodyEvmWalletForUser(userId: string): WalletConnection | undefined {
+  return store.wallets.find(
+    (w) => w.userId === userId && w.connectorType === 'CUSTODY' && w.custodyMode === 'EVM'
+  );
+}
+
+interface CustodyEvmScanResult {
+  walletId: string;
+  userId: string;
+  network: string;
+  address: string;
+  fromBlock: number;
+  toBlock: number;
+  creditedCount: number;
+  creditedAmount: number;
+  deposits: Array<{ asset: string; txHash: string; amount: number; blockNumber: number; logIndex: number }>;
+}
+
+/** Scanne les logs ERC-20 reçus par le wallet et crédite chaque dépôt une seule fois. */
+async function scanCustodyEvmDeposits(wallet: WalletConnection): Promise<CustodyEvmScanResult> {
+  const cfg = getCustodyEvmNetwork(wallet.network);
+  if (!cfg) {
+    throw new CustodyEvmError('CUSTODY_EVM_NETWORK_UNSUPPORTED', `Réseau EVM non supporté : ${wallet.network}.`);
+  }
+  const rpcUrl = getCustodyRpcUrl(wallet.network);
+  const required = SUPPORTED_NETWORKS[wallet.network]?.requiredConfirmations ?? 1;
+  const latest = await getEvmBlockNumber(rpcUrl);
+  const toBlock = latest - required + 1;
+  const lookbackRaw = Number(process.env.CUSTODY_EVM_DEPOSIT_LOOKBACK_BLOCKS);
+  const lookback = Number.isFinite(lookbackRaw) && lookbackRaw > 0 ? Math.floor(lookbackRaw) : 5000;
+  const fromBlock =
+    typeof wallet.custodyLastScannedBlock === 'number'
+      ? wallet.custodyLastScannedBlock + 1
+      : Math.max(0, toBlock - lookback + 1);
+  const result: CustodyEvmScanResult = {
+    walletId: wallet.id,
+    userId: wallet.userId,
+    network: wallet.network,
+    address: wallet.address,
+    fromBlock,
+    toBlock,
+    creditedCount: 0,
+    creditedAmount: 0,
+    deposits: [],
+  };
+  if (toBlock < 0 || toBlock < fromBlock) return result;
+
+  const deposits = await fetchErc20Deposits({
+    network: wallet.network,
+    walletAddress: wallet.address,
+    fromBlock,
+    toBlock,
+    rpcUrl,
+  });
+  const now = new Date().toISOString();
+  for (const deposit of deposits) {
+    const idemKey = `custody-evm-deposit:${deposit.txHash}:${deposit.logIndex}:${deposit.asset}`;
+    if (store.ledger.some((l) => l.idempotencyKey === idemKey)) continue;
+    if (
+      store.ledger.some(
+        (l) =>
+          l.userId === wallet.userId &&
+          l.type === 'DEPOSIT' &&
+          l.asset === deposit.asset &&
+          String(l.proofOrHash ?? '').toLowerCase() === deposit.txHash
+      )
+    ) {
+      continue;
+    }
+    const amount = Number(deposit.amount.toFixed(4));
+    if (amount <= 0) continue;
+    const transfer: TransferIntent = {
+      id: `trf-${crypto.randomUUID()}`,
+      userId: wallet.userId,
+      direction: 'DEPOSIT_TO_WALLET',
+      asset: deposit.asset,
+      network: wallet.network,
+      fromAddress: deposit.fromAddress,
+      toAddress: wallet.address,
+      memoTag: null,
+      memoRequired: false,
+      grossAmount: amount,
+      estimatedFee: 0,
+      netAmount: amount,
+      feeSource: 'Dépôt ERC-20 : frais payés par l’émetteur',
+      feeVersion: 'custody-evm',
+      feeTimestampUtc: now,
+      state: 'CONFIRMED',
+      txHash: deposit.txHash,
+      confirmations: required,
+      requiredConfirmations: required,
+      isInternalTransfer: false,
+      isDemo: false,
+      custodyMode: 'EVM',
+      verificationStatus: 'VERIFIED',
+      verificationProvider: 'CUSTODY_EVM_RPC',
+      verificationDetail: `Dépôt ERC-20 détecté on-chain (bloc ${deposit.blockNumber}, ${required} confirmations).`,
+      verifiedAtUtc: now,
+      receivedAmount: amount,
+      createdAtUtc: now,
+      updatedAtUtc: now,
+    };
+    store.transfers.unshift(transfer);
+    store.ledger.unshift({
+      id: `led-${crypto.randomUUID()}`,
+      userId: wallet.userId,
+      idempotencyKey: idemKey,
+      type: 'DEPOSIT',
+      source: 'WALLET',
+      sourceDetail: `${wallet.network} (wallet en garde EVM)`,
+      proofOrHash: deposit.txHash,
+      timestampUtc: now,
+      asset: deposit.asset,
+      grossAmount: amount,
+      fee: 0,
+      netAmount: amount,
+      status: 'CONFIRMED',
+      reference: `EVM-${deposit.txHash.slice(2, 10).toUpperCase()}`,
+      note: 'Dépôt ERC-20 en garde EVM détecté on-chain (idempotent par transaction et index de log)',
+      isDemo: false,
+    });
+    wallet.balanceUsdt = Number((wallet.balanceUsdt + amount).toFixed(4));
+    wallet.balanceSource = 'LEDGER_ESTIMATE';
+    wallet.balanceSourceDetail = 'Dépôt détecté on-chain : solde à confirmer par synchronisation RPC';
+    wallet.balanceUpdatedAtUtc = now;
+    result.creditedCount += 1;
+    result.creditedAmount = Number((result.creditedAmount + amount).toFixed(4));
+    result.deposits.push({
+      asset: deposit.asset,
+      txHash: deposit.txHash,
+      amount,
+      blockNumber: deposit.blockNumber,
+      logIndex: deposit.logIndex,
+    });
+    appendAuditEvent(
+      wallet.userId,
+      'internal:custody-evm',
+      'CUSTODY_EVM_DEPOSIT_CREDITED',
+      'SUCCESS',
+      `${deposit.asset} ${amount} crédité (${deposit.txHash.slice(0, 12)}..., log ${deposit.logIndex})`
+    );
+  }
+  wallet.custodyLastScannedBlock = toBlock;
+  return result;
+}
+
+/** Relit le solde ERC-20 et le gaz natif du wallet sur le nœud RPC. */
+async function refreshCustodyEvmWalletBalance(wallet: WalletConnection): Promise<{
+  tokens: Record<string, string>;
+  totalUsdt: number;
+  nativeBalanceWei: string;
+}> {
+  const cfg = getCustodyEvmNetwork(wallet.network);
+  if (!cfg) {
+    throw new CustodyEvmError('CUSTODY_EVM_NETWORK_UNSUPPORTED', `Réseau EVM non supporté : ${wallet.network}.`);
+  }
+  const rpcUrl = getCustodyRpcUrl(wallet.network);
+  const tokens: Record<string, string> = {};
+  let total = 0;
+  for (const [asset, token] of Object.entries(cfg.tokens)) {
+    const units = await getEvmTokenBalance(rpcUrl, token.address, wallet.address);
+    const amount = unitsToTokenAmount(units, token.decimals);
+    tokens[asset] = String(amount);
+    total += amount;
+  }
+  const native = await getEvmNativeBalance(rpcUrl, wallet.address);
+  const now = new Date().toISOString();
+  wallet.balanceUsdt = Number(total.toFixed(4));
+  wallet.balanceSource = 'ONCHAIN_VERIFIED';
+  wallet.balanceSourceDetail = `Solde lu on-chain via RPC (${Object.keys(cfg.tokens).join(', ')}), gaz natif ${native.toString()} wei`;
+  wallet.balanceUpdatedAtUtc = now;
+  return { tokens, totalUsdt: wallet.balanceUsdt, nativeBalanceWei: native.toString() };
 }
 
 app.get('/api/v1/wallets', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -2835,12 +3074,16 @@ app.get('/api/v1/wallets', requireAuth, (req: AuthedRequest, res: Response) => {
     wallets,
     supportedNetworks: networkCatalogWithFees(),
     custodyEnabled: custodyWalletEnabled(),
-    custodyDisclaimer: CUSTODY_DISCLAIMER,
+    custodyEvmEnabled: custodyEvmEnabled(),
+    custodyMode: custodyEvmEnabled() ? 'evm' : 'ledger',
+    custodyDisclaimer: custodyDisclaimerFor(custodyEvmEnabled() ? 'EVM' : 'LEDGER'),
+    custodyLedgerDisclaimer: CUSTODY_DISCLAIMER,
+    custodyEvmDisclaimer: CUSTODY_EVM_DISCLAIMER,
   });
 });
 
-// Ouvre (ou renvoie) le wallet en garde interne du compte. Étape 1 sans
-// blockchain : aucune clé privée, aucun mouvement on-chain automatique.
+// Ouvre (ou renvoie) le wallet en garde du compte. Avec CUSTODY_EVM_ENABLED=true,
+// l'étape 2 crée une vraie adresse EVM et une clé privée chiffrée.
 app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
   if (!custodyWalletEnabled()) {
     res.status(403).json({
@@ -2852,10 +3095,88 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
   const user = req.user!;
   const existing = store.wallets.find((w) => w.userId === user.id && w.connectorType === 'CUSTODY');
   if (existing) {
-    res.json({ wallet: existing, created: false, mode: 'ledger', disclaimer: CUSTODY_DISCLAIMER });
+    const mode = custodyModeOf(existing);
+    res.json({
+      wallet: existing,
+      created: false,
+      mode: mode === 'EVM' ? 'evm' : 'ledger',
+      disclaimer: custodyDisclaimerFor(mode),
+      ...(mode === 'EVM' ? { depositAddress: existing.address } : {}),
+    });
     return;
   }
   const requestedNetwork = typeof req.body?.network === 'string' ? req.body.network : '';
+  if (custodyEvmEnabled()) {
+    if (user.isDemo) {
+      res.status(403).json({
+        code: 'CUSTODY_EVM_REAL_ACCOUNT_REQUIRED',
+        error: 'Le wallet en garde EVM est réservé aux comptes réels vérifiés (pas de mode DEMO).',
+      });
+      return;
+    }
+    const network = requestedNetwork || 'Arbitrum One';
+    const cfg = getCustodyEvmNetwork(network);
+    if (!cfg) {
+      res.status(400).json({
+        code: 'CUSTODY_EVM_NETWORK_UNSUPPORTED',
+        error: `Réseau EVM non supporté pour le wallet en garde : ${network}. Réseaux acceptés : Arbitrum One, Arbitrum Sepolia (Testnet) si jeton configuré, ERC20 (Ethereum).`,
+      });
+      return;
+    }
+    const reference = `CUST-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+    const walletId = `wal-${crypto.randomUUID()}`;
+    const generated = createCustodyEvmKey(user.id, walletId);
+    const now = new Date().toISOString();
+    const wallet: WalletConnection = {
+      id: walletId,
+      userId: user.id,
+      connectorType: 'CUSTODY',
+      custodyMode: 'EVM',
+      label:
+        typeof req.body?.label === 'string' && req.body.label.trim()
+          ? req.body.label.trim().slice(0, 48)
+          : 'Wallet en garde EVM',
+      address: generated.address,
+      network,
+      chainId: cfg.chainId,
+      custodyReference: reference,
+      allowlistedAddresses: [],
+      balanceUsdt: 0,
+      balanceSource: 'LEDGER_ESTIMATE',
+      balanceSourceDetail: 'Wallet en garde EVM : solde non encore synchronisé on-chain',
+      balanceUpdatedAtUtc: now,
+      isDemo: false,
+      connectedAtUtc: now,
+    };
+    store.wallets.push(wallet);
+    store.custodyKeys.push({
+      id: `ck-${crypto.randomUUID()}`,
+      userId: user.id,
+      walletId,
+      address: generated.address,
+      network,
+      algorithm: 'secp256k1',
+      encryptedPrivateKey: generated.encryptedPrivateKey,
+      createdAtUtc: now,
+    });
+    saveStore();
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'CUSTODY_WALLET_OPENED',
+      'SUCCESS',
+      `Wallet en garde EVM ${reference} ouvert (${network}, adresse ${generated.address.slice(0, 8)}...${generated.address.slice(-4)}, clé chiffrée)`
+    );
+    res.status(201).json({
+      wallet,
+      created: true,
+      mode: 'evm',
+      disclaimer: CUSTODY_EVM_DISCLAIMER,
+      depositAddress: wallet.address,
+    });
+    return;
+  }
+  // Étape 1 : registre interne sans clé privée ni blockchain.
   const network = requestedNetwork && SUPPORTED_NETWORKS[requestedNetwork] ? requestedNetwork : 'Arbitrum One';
   if (!SUPPORTED_NETWORKS[network].assets.includes('USDT')) {
     res.status(400).json({ error: `Le réseau ${network} ne prend pas en charge USDT.` });
@@ -2867,6 +3188,7 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
     id: `wal-${crypto.randomUUID()}`,
     userId: user.id,
     connectorType: 'CUSTODY',
+    custodyMode: 'LEDGER',
     label:
       typeof req.body?.label === 'string' && req.body.label.trim()
         ? req.body.label.trim().slice(0, 48)
@@ -2893,6 +3215,40 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
     `Wallet en garde ${reference} ouvert (${network}, registre interne)`
   );
   res.status(201).json({ wallet, created: true, mode: 'ledger', disclaimer: CUSTODY_DISCLAIMER });
+});
+
+// Synchronise les dépôts ERC-20 et le solde on-chain du wallet en garde EVM.
+app.post('/api/v1/custody/evm/sync', requireAuth, async (req: AuthedRequest, res: Response) => {
+  if (!custodyEvmEnabled()) {
+    res.status(403).json({
+      code: 'CUSTODY_EVM_DISABLED',
+      error: 'Le wallet en garde EVM est désactivé. Définissez CUSTODY_WALLET_ENABLED=true et CUSTODY_EVM_ENABLED=true sur le serveur.',
+    });
+    return;
+  }
+  const wallet = custodyEvmWalletForUser(req.user!.id);
+  if (!wallet) {
+    res.status(404).json({ code: 'CUSTODY_EVM_WALLET_NOT_FOUND', error: 'Aucun wallet en garde EVM sur ce compte.' });
+    return;
+  }
+  try {
+    const scan = await scanCustodyEvmDeposits(wallet);
+    const balance = await refreshCustodyEvmWalletBalance(wallet);
+    saveStore();
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'CUSTODY_EVM_SYNC',
+      'SUCCESS',
+      `${scan.creditedCount} dépôt(s) crédité(s), solde on-chain ${balance.totalUsdt} (${wallet.network})`
+    );
+    res.json({ wallet, scan, balance });
+  } catch (error) {
+    const code = error instanceof CustodyEvmError ? error.code : 'CUSTODY_EVM_SYNC_FAILED';
+    const message = error instanceof Error ? error.message : 'Synchronisation impossible.';
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'CUSTODY_EVM_SYNC', 'ERROR', message.slice(0, 160));
+    res.status(code === 'CUSTODY_EVM_NETWORK_UNSUPPORTED' ? 400 : 502).json({ code, error: message });
+  }
 });
 
 app.get('/api/v1/transfers/network-params', requireAuth, (_req: AuthedRequest, res: Response) => {
@@ -2969,7 +3325,7 @@ app.post('/api/v1/wallets/:id/allowlist', requireAuth, (req: AuthedRequest, res:
     network,
     label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 40) : 'Adresse de dépôt exchange',
     addedAtUtc: new Date(now).toISOString(),
-    unlocksAtUtc: new Date(now + 1000 * 60 * 15).toISOString(), // 15m security delay example
+    unlocksAtUtc: new Date(now + allowlistDelayMs()).toISOString(), // 15 min par défaut
   });
   saveStore();
   res.json({ wallet });
@@ -2994,12 +3350,15 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     return;
   }
   const isCustodyWallet = wallet.connectorType === 'CUSTODY';
+  const isCustodyEvm = isCustodyWallet && wallet.custodyMode === 'EVM';
   let check: { ok: true; networkSpec: (typeof SUPPORTED_NETWORKS)[string] } | { ok: false; error: string };
   if (isCustodyWallet) {
     const spec = SUPPORTED_NETWORKS[network];
     if (!spec) check = { ok: false, error: `Réseau non supporté : ${network}.` };
     else if (!spec.assets.includes(asset)) {
       check = { ok: false, error: `Incompatibilité réseau/actif (TRF-03) : ${asset} n'est pas supporté sur ${network}.` };
+    } else if (isCustodyEvm && !getCustodyEvmToken(network, asset)) {
+      check = { ok: false, error: `Le wallet en garde EVM ne prend en charge que les jetons ERC-20 configurés (USDT, USDC) sur ${network}.` };
     } else if (!Number.isFinite(amount) || amount <= 0) {
       check = { ok: false, error: 'Le montant doit être strictement positif.' };
     } else {
@@ -3014,8 +3373,12 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
   }
   const now = new Date().toISOString();
   const feeParam = getNetworkFeeParam(network, asset);
-  const fee = feeParam.estimatedFeeUsdt;
-  const isDemoTransfer = wallet.isDemo || network.includes('Testnet');
+  const fee = isCustodyEvm ? 0 : feeParam.estimatedFeeUsdt;
+  const feeSource = isCustodyEvm
+    ? 'Dépôt ERC-20 : frais payés par l’émetteur (aucun frais déduit)'
+    : `${feeParam.source} (v${feeParam.version})`;
+  const feeVersion = isCustodyEvm ? 'custody-evm' : feeParam.version;
+  const isDemoTransfer = isCustodyEvm ? false : wallet.isDemo || network.includes('Testnet');
   const intent: TransferIntent = {
     id: `trf-${crypto.randomUUID()}`,
     userId: req.user!.id,
@@ -3029,8 +3392,8 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     grossAmount: amount,
     estimatedFee: fee,
     netAmount: Math.max(0, Number((amount - fee).toFixed(4))),
-    feeSource: `${feeParam.source} (v${feeParam.version})`,
-    feeVersion: feeParam.version,
+    feeSource,
+    feeVersion,
     feeTimestampUtc: now,
     state: 'AWAITING_SIGNATURE',
     txHash: null,
@@ -3038,12 +3401,15 @@ app.post('/api/v1/transfers/deposit-intents', requireAuth, (req: AuthedRequest, 
     requiredConfirmations: check.networkSpec.requiredConfirmations,
     isInternalTransfer: Boolean(isInternalTransfer),
     isDemo: isDemoTransfer,
-    ...(isCustodyWallet ? { ledgerOnly: true } : {}),
-    verificationStatus: isCustodyWallet ? 'PENDING' : isDemoTransfer ? 'SIMULATED' : 'PENDING',
-    verificationProvider: isCustodyWallet ? 'CUSTODY_LEDGER' : null,
-    verificationDetail: isCustodyWallet
-      ? 'Dépôt en garde interne : confirmation par l’opérateur requise (sans on-chain).'
-      : null,
+    ...(isCustodyWallet && !isCustodyEvm ? { ledgerOnly: true } : {}),
+    ...(isCustodyWallet ? { custodyMode: isCustodyEvm ? 'EVM' : 'LEDGER' } : {}),
+    verificationStatus: isCustodyEvm ? 'PENDING' : isCustodyWallet ? 'PENDING' : isDemoTransfer ? 'SIMULATED' : 'PENDING',
+    verificationProvider: isCustodyEvm ? 'CUSTODY_EVM' : isCustodyWallet ? 'CUSTODY_LEDGER' : null,
+    verificationDetail: isCustodyEvm
+      ? 'Dépôt en garde EVM : soumettez le hash réel de la transaction on-chain pour vérification.'
+      : isCustodyWallet
+        ? 'Dépôt en garde interne : confirmation par l’opérateur requise (sans on-chain).'
+        : null,
     verifiedAtUtc: null,
     receivedAmount: null,
     createdAtUtc: now,
@@ -3066,6 +3432,15 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
   const amount = Number(grossAmount);
   if (wallet.network !== network) {
     res.status(400).json({ error: `Le réseau choisi (${network}) ne correspond pas au réseau du wallet (${wallet.network}).` });
+    return;
+  }
+  const isCustodyWallet = wallet.connectorType === 'CUSTODY';
+  const isCustodyEvm = isCustodyWallet && wallet.custodyMode === 'EVM';
+  if (isCustodyEvm && !getCustodyEvmToken(network, String(asset || '').toUpperCase())) {
+    res.status(400).json({
+      code: 'CUSTODY_EVM_ASSET_UNSUPPORTED',
+      error: `Le wallet en garde EVM ne peut signer que des transferts ERC-20 configurés (USDT, USDC) sur ${network}.`,
+    });
     return;
   }
   const check = validateTransferParams({
@@ -3116,14 +3491,17 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     return;
   }
   const feeParam = getNetworkFeeParam(network, asset);
-  const fee = feeParam.estimatedFeeUsdt;
+  const fee = isCustodyEvm ? 0 : feeParam.estimatedFeeUsdt;
+  const feeSource = isCustodyEvm
+    ? 'Frais gas natif payés par le wallet (hors montant ERC-20)'
+    : `${feeParam.source} (v${feeParam.version})`;
+  const feeVersion = isCustodyEvm ? 'custody-evm' : feeParam.version;
   if (amount > wallet.balanceUsdt) {
     res.status(400).json({ error: `Solde estimé insuffisant sur le wallet (${wallet.balanceUsdt} USDT).` });
     return;
   }
   const now = new Date().toISOString();
-  const isDemoTransfer = wallet.isDemo || network.includes('Testnet');
-  const isCustodyWallet = wallet.connectorType === 'CUSTODY';
+  const isDemoTransfer = isCustodyEvm ? false : wallet.isDemo || network.includes('Testnet');
   const intent: TransferIntent = {
     id: `trf-${crypto.randomUUID()}`,
     userId: req.user!.id,
@@ -3137,8 +3515,8 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     grossAmount: amount,
     estimatedFee: fee,
     netAmount: Math.max(0, Number((amount - fee).toFixed(4))),
-    feeSource: `${feeParam.source} (v${feeParam.version})`,
-    feeVersion: feeParam.version,
+    feeSource,
+    feeVersion,
     feeTimestampUtc: now,
     state: 'AWAITING_SIGNATURE',
     txHash: null,
@@ -3146,12 +3524,15 @@ app.post('/api/v1/transfers/withdraw-intents', requireAuth, (req: AuthedRequest,
     requiredConfirmations: check.networkSpec.requiredConfirmations,
     isInternalTransfer: Boolean(isInternalTransfer),
     isDemo: isDemoTransfer,
-    ...(isCustodyWallet ? { ledgerOnly: true } : {}),
-    verificationStatus: isCustodyWallet ? 'PENDING' : isDemoTransfer ? 'SIMULATED' : 'PENDING',
-    verificationProvider: isCustodyWallet ? 'CUSTODY_LEDGER' : null,
-    verificationDetail: isCustodyWallet
-      ? 'Virement en garde interne : confirmation par l’opérateur requise (sans on-chain).'
-      : null,
+    ...(isCustodyWallet && !isCustodyEvm ? { ledgerOnly: true } : {}),
+    ...(isCustodyWallet ? { custodyMode: isCustodyEvm ? 'EVM' : 'LEDGER' } : {}),
+    verificationStatus: isCustodyEvm ? 'PENDING' : isCustodyWallet ? 'PENDING' : isDemoTransfer ? 'SIMULATED' : 'PENDING',
+    verificationProvider: isCustodyEvm ? 'CUSTODY_EVM' : isCustodyWallet ? 'CUSTODY_LEDGER' : null,
+    verificationDetail: isCustodyEvm
+      ? 'Virement en garde EVM : en attente de signature et de diffusion on-chain par l’opérateur.'
+      : isCustodyWallet
+        ? 'Virement en garde interne : confirmation par l’opérateur requise (sans on-chain).'
+        : null,
     verifiedAtUtc: null,
     receivedAmount: null,
     createdAtUtc: now,
@@ -3180,6 +3561,13 @@ app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: 
     res.json({ transfer: trf, idempotent: true });
     return;
   }
+  if (trf.custodyMode === 'EVM' && trf.direction === 'WITHDRAW_TO_EXCHANGE') {
+    res.status(409).json({
+      code: 'CUSTODY_EVM_OPERATOR_BROADCAST_REQUIRED',
+      error: 'Le virement EVM est signé et diffusé par l’opérateur. Aucun hash ne doit être fourni par l’utilisateur.',
+    });
+    return;
+  }
   if (!trf.isDemo && !trf.ledgerOnly && providedHash.length < 12) {
     res.status(400).json({
       code: 'TX_HASH_REQUIRED',
@@ -3204,12 +3592,14 @@ app.post('/api/v1/transfers/:id/submit', requireAuth, (req: AuthedRequest, res: 
   trf.state = 'PENDING';
   trf.confirmations = trf.isDemo && !trf.ledgerOnly ? 1 : 0;
   trf.verificationStatus = trf.ledgerOnly ? 'PENDING' : trf.isDemo ? 'SIMULATED' : 'PENDING';
-  trf.verificationProvider = trf.ledgerOnly ? 'CUSTODY_LEDGER' : null;
+  trf.verificationProvider = trf.ledgerOnly ? 'CUSTODY_LEDGER' : trf.custodyMode === 'EVM' ? 'CUSTODY_EVM' : null;
   trf.verificationDetail = trf.ledgerOnly
     ? 'Transfert en garde interne soumis : confirmation par l’opérateur requise (sans on-chain).'
-    : trf.isDemo
-      ? 'Transfert de démonstration : confirmation simulée, aucune vérification blockchain.'
-      : 'En attente de vérification serveur on-chain.';
+    : trf.custodyMode === 'EVM'
+      ? 'Dépôt en garde EVM soumis : vérification on-chain du hash en attente.'
+      : trf.isDemo
+        ? 'Transfert de démonstration : confirmation simulée, aucune vérification blockchain.'
+        : 'En attente de vérification serveur on-chain.';
   trf.verifiedAtUtc = null;
   trf.receivedAmount = null;
   trf.updatedAtUtc = new Date().toISOString();
@@ -3248,6 +3638,13 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, async (req: AuthedRequest
     res.status(403).json({
       code: 'OPERATOR_CONFIRMATION_REQUIRED',
       error: 'Transfert en garde interne : la confirmation est réalisée par l’opérateur (route interne protégée, aucune vérification on-chain).',
+    });
+    return;
+  }
+  if (trf.custodyMode === 'EVM' && trf.direction === 'WITHDRAW_TO_EXCHANGE' && !trf.txHash) {
+    res.status(409).json({
+      code: 'CUSTODY_EVM_AWAITING_BROADCAST',
+      error: 'Virement EVM en attente de signature et de diffusion par l’opérateur. Réessayez après la diffusion.',
     });
     return;
   }
@@ -3337,8 +3734,10 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, async (req: AuthedRequest
         wallet.balanceUsdt = Math.max(0, Number((wallet.balanceUsdt - trf.grossAmount).toFixed(4)));
       }
       if (!trf.isDemo) {
-        wallet.balanceSource = 'LEDGER_ESTIMATE';
-        wallet.balanceSourceDetail = 'Solde estimé mis à jour par le ledger après transfert confirmé (non lu on-chain)';
+        wallet.balanceSource = trf.custodyMode === 'EVM' && wallet.balanceSource === 'ONCHAIN_VERIFIED' ? 'ONCHAIN_VERIFIED' : 'LEDGER_ESTIMATE';
+        wallet.balanceSourceDetail = trf.custodyMode === 'EVM'
+          ? 'Solde mis à jour après transfert vérifié on-chain (RPC)'
+          : 'Solde estimé mis à jour par le ledger après transfert confirmé (non lu on-chain)';
         wallet.balanceUpdatedAtUtc = now;
       }
     }
@@ -3371,6 +3770,14 @@ app.post('/api/v1/transfers/:id/confirm', requireAuth, async (req: AuthedRequest
     });
   }
 
+  if (trf.custodyMode === 'EVM') {
+    const evmWallet = store.wallets.find(
+      (w) => w.userId === req.user!.id && w.address === (trf.direction === 'DEPOSIT_TO_WALLET' ? trf.toAddress : trf.fromAddress)
+    );
+    if (evmWallet) {
+      await refreshCustodyEvmWalletBalance(evmWallet).catch(() => undefined);
+    }
+  }
   saveStore();
   appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'TRANSFER_CONFIRMED', 'SUCCESS', `Hash ${trf.txHash.slice(0, 12)}... inscrit au ledger`);
   res.json({ transfer: trf });
@@ -5068,7 +5475,13 @@ function internalSecretOk(req: Request, res: Response): boolean {
 app.get('/api/v1/internal/custody/transfers', (req: Request, res: Response) => {
   if (!internalSecretOk(req, res)) return;
   const pending = store.transfers
-    .filter((trf) => trf.ledgerOnly && trf.state !== 'CONFIRMED' && trf.state !== 'FAILED' && trf.state !== 'REJECTED')
+    .filter(
+      (trf) =>
+        (trf.ledgerOnly || trf.custodyMode === 'EVM') &&
+        trf.state !== 'CONFIRMED' &&
+        trf.state !== 'FAILED' &&
+        trf.state !== 'REJECTED'
+    )
     .map((trf) => ({
       id: trf.id,
       userId: trf.userId,
@@ -5081,30 +5494,25 @@ app.get('/api/v1/internal/custody/transfers', (req: Request, res: Response) => {
       fromAddress: trf.fromAddress,
       toAddress: trf.toAddress,
       state: trf.state,
+      txHash: trf.txHash,
+      custodyMode: trf.custodyMode ?? 'LEDGER',
+      ledgerOnly: Boolean(trf.ledgerOnly),
+      verificationStatus: trf.verificationStatus,
       isDemo: trf.isDemo,
       createdAtUtc: trf.createdAtUtc,
     }));
-  res.json({ transfers: pending, count: pending.length, disclaimer: CUSTODY_DISCLAIMER });
+  res.json({
+    transfers: pending,
+    count: pending.length,
+    disclaimer: custodyEvmEnabled() ? CUSTODY_EVM_DISCLAIMER : CUSTODY_DISCLAIMER,
+  });
 });
 
-app.post('/api/v1/internal/custody/transfers/:id/confirm', (req: Request, res: Response) => {
+app.post('/api/v1/internal/custody/transfers/:id/confirm', async (req: Request, res: Response) => {
   if (!internalSecretOk(req, res)) return;
   const trf = store.transfers.find((t) => t.id === req.params.id);
   if (!trf) {
     res.status(404).json({ error: 'Transfert introuvable.' });
-    return;
-  }
-  if (!trf.ledgerOnly) {
-    res.status(400).json({ code: 'NOT_CUSTODY_TRANSFER', error: 'Ce transfert n’est pas un transfert en garde interne.' });
-    return;
-  }
-  const now = new Date().toISOString();
-  if (trf.state === 'CONFIRMED') {
-    res.json({ transfer: trf, idempotent: true });
-    return;
-  }
-  if (trf.state === 'FAILED' || trf.state === 'REJECTED' || trf.state === 'REPLACED') {
-    res.status(409).json({ code: 'TRANSFER_NOT_PENDING', error: `Transfert dans l’état ${trf.state} : confirmation impossible.` });
     return;
   }
   const wallet = store.wallets.find(
@@ -5114,6 +5522,140 @@ app.post('/api/v1/internal/custody/transfers/:id/confirm', (req: Request, res: R
     res.status(404).json({ code: 'CUSTODY_WALLET_NOT_FOUND', error: 'Wallet en garde associé introuvable.' });
     return;
   }
+  const isEvmCustody = trf.custodyMode === 'EVM' || wallet.custodyMode === 'EVM';
+  if (!trf.ledgerOnly && !isEvmCustody) {
+    res.status(400).json({ code: 'NOT_CUSTODY_TRANSFER', error: 'Ce transfert n’est pas un transfert en garde.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  if (trf.state === 'CONFIRMED') {
+    res.json({ transfer: trf, wallet, idempotent: true });
+    return;
+  }
+  if (trf.state === 'FAILED' || trf.state === 'REJECTED' || trf.state === 'REPLACED') {
+    res.status(409).json({ code: 'TRANSFER_NOT_PENDING', error: `Transfert dans l’état ${trf.state} : confirmation impossible.` });
+    return;
+  }
+
+  if (isEvmCustody) {
+    if (trf.direction !== 'WITHDRAW_TO_EXCHANGE') {
+      res.status(400).json({
+        code: 'CUSTODY_EVM_DEPOSIT_AUTO_VERIFY',
+        error: 'Les dépôts EVM sont vérifiés on-chain par la route utilisateur ou le scan automatique, pas par la confirmation opérateur.',
+      });
+      return;
+    }
+    const allowed = wallet.allowlistedAddresses.find(
+      (entry) => entry.network === trf.network && entry.address.trim().toLowerCase() === trf.toAddress.trim().toLowerCase()
+    );
+    if (!allowed || (Number.isFinite(Date.parse(allowed.unlocksAtUtc)) && Date.now() < Date.parse(allowed.unlocksAtUtc))) {
+      trf.state = 'REJECTED';
+      trf.verificationStatus = 'FAILED';
+      trf.verificationProvider = 'CUSTODY_EVM';
+      trf.verificationDetail = 'Destination absente de l’allowlist ou délai de sécurité de 15 minutes non écoulé.';
+      trf.updatedAtUtc = now;
+      saveStore();
+      appendAuditEvent('internal:custody', 'internal:custody', 'CUSTODY_TRANSFER_CONFIRMED', 'REJECTED', 'Retrait EVM hors allowlist bloqué avant signature');
+      res.status(403).json({ code: 'DESTINATION_NOT_ALLOWLISTED', error: trf.verificationDetail, transfer: trf });
+      return;
+    }
+    if (wallet.balanceUsdt + 1e-9 < trf.grossAmount) {
+      res.status(400).json({ code: 'INSUFFICIENT_BALANCE', error: 'Solde du wallet en garde insuffisant pour ce virement.' });
+      return;
+    }
+    if (trf.txHash) {
+      res.json({ transfer: trf, wallet, idempotent: true, message: 'Transaction déjà diffusée : aucune nouvelle signature.' });
+      return;
+    }
+    if (custodyEvmBroadcastLocks.has(trf.id)) {
+      res.status(409).json({
+        code: 'CUSTODY_EVM_BROADCAST_IN_PROGRESS',
+        error: 'Signature et diffusion déjà en cours pour ce virement. Réessayez dans quelques secondes.',
+      });
+      return;
+    }
+    custodyEvmBroadcastLocks.add(trf.id);
+    const token = getCustodyEvmToken(trf.network, trf.asset);
+    const cfg = getCustodyEvmNetwork(trf.network);
+    if (!token || !cfg) {
+      custodyEvmBroadcastLocks.delete(trf.id);
+      res.status(400).json({
+        code: 'CUSTODY_EVM_ASSET_UNSUPPORTED',
+        error: `Jeton ERC-20 non configuré pour ${trf.asset} sur ${trf.network}.`,
+      });
+      return;
+    }
+    const keyRecord = store.custodyKeys.find((k) => k.userId === wallet.userId && k.walletId === wallet.id);
+    if (!keyRecord) {
+      custodyEvmBroadcastLocks.delete(trf.id);
+      appendAuditEvent('internal:custody', 'internal:custody', 'CUSTODY_EVM_WITHDRAWAL_BROADCAST', 'ERROR', 'Clé chiffrée introuvable pour ce wallet');
+      res.status(500).json({ code: 'CUSTODY_EVM_KEY_UNAVAILABLE', error: 'Clé privée chiffrée introuvable pour ce wallet en garde.' });
+      return;
+    }
+    const privateKeyHex = decryptCustodyEvmKey(keyRecord.encryptedPrivateKey, wallet.userId, wallet.id);
+    if (!privateKeyHex) {
+      custodyEvmBroadcastLocks.delete(trf.id);
+      appendAuditEvent('internal:custody', 'internal:custody', 'CUSTODY_EVM_WITHDRAWAL_BROADCAST', 'ERROR', 'Clé chiffrée illisible (clé maîtresse ou AAD)');
+      res.status(500).json({ code: 'CUSTODY_EVM_KEY_UNREADABLE', error: 'Clé privée chiffrée illisible. Vérifiez ENVELOPPE_MASTER_KEY et la rotation.' });
+      return;
+    }
+    try {
+      const amountUnits = tokenAmountToUnits(trf.grossAmount, token.decimals);
+      const rpcUrl = getCustodyRpcUrl(trf.network);
+      const onchainBalance = await getEvmTokenBalance(rpcUrl, token.address, wallet.address);
+      if (onchainBalance < amountUnits) {
+        res.status(400).json({
+          code: 'CUSTODY_EVM_INSUFFICIENT_ONCHAIN_BALANCE',
+          error: `Solde on-chain insuffisant : ${unitsToTokenAmount(onchainBalance, token.decimals)} ${trf.asset} disponible, ${trf.grossAmount} demandé. Synchronisez le solde.`,
+        });
+        return;
+      }
+      const sent = await sendErc20Transfer({
+        network: trf.network,
+        privateKeyHex,
+        tokenAddress: token.address,
+        toAddress: trf.toAddress,
+        amountUnits,
+        rpcUrl,
+      });
+      trf.txHash = sent.txHash;
+      trf.state = 'PENDING';
+      trf.confirmations = 0;
+      trf.verificationStatus = 'PENDING';
+      trf.verificationProvider = 'CUSTODY_EVM';
+      trf.verificationDetail = `Transaction signée et diffusée on-chain (nonce ${sent.nonce}). En attente de ${trf.requiredConfirmations} confirmations.`;
+      trf.verifiedAtUtc = null;
+      trf.receivedAmount = null;
+      trf.updatedAtUtc = now;
+      saveStore();
+      appendAuditEvent(
+        'internal:custody',
+        'internal:custody',
+        'CUSTODY_EVM_WITHDRAWAL_BROADCAST',
+        'SUCCESS',
+        `${trf.grossAmount} ${trf.asset} vers ${trf.toAddress.slice(0, 8)}...${trf.toAddress.slice(-4)} (tx ${sent.txHash.slice(0, 12)}..., nonce ${sent.nonce})`
+      );
+      res.json({ transfer: trf, wallet, idempotent: false, broadcast: { txHash: sent.txHash, nonce: sent.nonce } });
+    } catch (error) {
+      const code = error instanceof CustodyEvmError ? error.code : 'CUSTODY_EVM_BROADCAST_FAILED';
+      const message = error instanceof Error ? error.message : 'Diffusion on-chain impossible.';
+      trf.verificationDetail = `Échec de diffusion : ${message}`.slice(0, 220);
+      trf.updatedAtUtc = now;
+      saveStore();
+      appendAuditEvent('internal:custody', 'internal:custody', 'CUSTODY_EVM_WITHDRAWAL_BROADCAST', 'ERROR', message.slice(0, 160));
+      const clientError = [
+        'CUSTODY_EVM_GAS_REQUIRED',
+        'CUSTODY_EVM_INVALID_AMOUNT',
+        'CUSTODY_EVM_ESTIMATE_FAILED',
+        'CUSTODY_EVM_NETWORK_UNSUPPORTED',
+      ].includes(code);
+      res.status(clientError ? 400 : 502).json({ code, error: message, transfer: trf });
+    } finally {
+      custodyEvmBroadcastLocks.delete(trf.id);
+    }
+    return;
+  }
+
   if (trf.direction === 'WITHDRAW_TO_EXCHANGE') {
     const allowed = wallet.allowlistedAddresses.find(
       (entry) => entry.network === trf.network && entry.address.trim().toLowerCase() === trf.toAddress.trim().toLowerCase()
@@ -5186,6 +5728,55 @@ app.post('/api/v1/internal/custody/transfers/:id/confirm', (req: Request, res: R
     `${trf.direction} ${trf.grossAmount} ${trf.asset} confirmé sur le registre interne (${owner ? maskEmail(owner.email) : trf.userId})`
   );
   res.json({ transfer: trf, wallet, idempotent: false });
+});
+
+// Scan planifié des dépôts ERC-20 des wallets en garde EVM (route interne).
+app.post('/api/v1/internal/custody/evm/scan-deposits', async (req: Request, res: Response) => {
+  if (!internalSecretOk(req, res)) return;
+  if (!custodyEvmEnabled()) {
+    res.status(403).json({
+      code: 'CUSTODY_EVM_DISABLED',
+      error: 'Le wallet en garde EVM est désactivé (CUSTODY_WALLET_ENABLED et CUSTODY_EVM_ENABLED).',
+    });
+    return;
+  }
+  const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId : null;
+  const wallets = store.wallets.filter(
+    (w) =>
+      w.connectorType === 'CUSTODY' &&
+      w.custodyMode === 'EVM' &&
+      (!requestedUserId || w.userId === requestedUserId)
+  );
+  const results: Array<Record<string, unknown>> = [];
+  let creditedTotal = 0;
+  for (const wallet of wallets) {
+    try {
+      const scan = await scanCustodyEvmDeposits(wallet);
+      const balance = await refreshCustodyEvmWalletBalance(wallet);
+      creditedTotal += scan.creditedCount;
+      results.push({ ...scan, balance });
+    } catch (error) {
+      results.push({
+        walletId: wallet.id,
+        userId: wallet.userId,
+        network: wallet.network,
+        address: wallet.address,
+        error: error instanceof Error ? error.message : 'Scan impossible.',
+        code: error instanceof CustodyEvmError ? error.code : 'CUSTODY_EVM_SCAN_FAILED',
+      });
+    }
+  }
+  if (wallets.length > 0) {
+    saveStore();
+    appendAuditEvent(
+      'internal:custody-evm',
+      'internal:custody-evm',
+      'CUSTODY_EVM_DEPOSIT_SCAN',
+      'SUCCESS',
+      `${wallets.length} wallet(s), ${creditedTotal} dépôt(s) crédité(s)`
+    );
+  }
+  res.json({ processed: wallets.length, credited: creditedTotal, results });
 });
 
 // RÉCONCILIATION PÉRIODIQUE — appelée par le cron, sans écriture financière.

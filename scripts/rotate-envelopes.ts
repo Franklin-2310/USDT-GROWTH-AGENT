@@ -28,9 +28,9 @@ if (!process.env.ENVELOPE_MASTER_KEY_PREVIOUS?.trim()) {
 type Row = { store_name: string; id: string; payload: Record<string, unknown> };
 
 type Job = {
-  store: 'users' | 'exchanges' | 'realConnections';
+  store: 'users' | 'exchanges' | 'realConnections' | 'custodyKeys';
   id: string;
-  field: 'telegramChatIdEncrypted' | 'encryptedCredentialsRef';
+  field: 'telegramChatIdEncrypted' | 'encryptedCredentialsRef' | 'encryptedPrivateKey';
   aad: string;
 };
 
@@ -68,6 +68,18 @@ function jobsFor(row: Row): Job[] {
       },
     ];
   }
+  if (row.store_name === 'custodyKeys' && typeof payload.encryptedPrivateKey === 'string') {
+    const userId = String(payload.userId ?? '');
+    const walletId = String(payload.walletId ?? '');
+    return [
+      {
+        store: 'custodyKeys',
+        id: row.id,
+        field: 'encryptedPrivateKey',
+        aad: secretEnvelopeAad(userId, `custody:evm:${walletId}`),
+      },
+    ];
+  }
   return [];
 }
 
@@ -76,10 +88,11 @@ async function main(): Promise<void> {
   try {
     const { rows } = await pool.query<Row>(
       `select store_name, id, payload from app_records
-        where store_name in ('users', 'exchanges', 'realConnections')
+        where store_name in ('users', 'exchanges', 'realConnections', 'custodyKeys')
           and (
             payload ? 'telegramChatIdEncrypted'
             or payload ? 'encryptedCredentialsRef'
+            or payload ? 'encryptedPrivateKey'
           )`
     );
 

@@ -69,7 +69,10 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [custodyEnabled, setCustodyEnabled] = useState(false);
+  const [custodyEvmEnabled, setCustodyEvmEnabled] = useState(false);
   const [custodyDisclaimer, setCustodyDisclaimer] = useState('');
+  const [custodyLedgerDisclaimer, setCustodyLedgerDisclaimer] = useState('');
+  const [custodyEvmDisclaimer, setCustodyEvmDisclaimer] = useState('');
 
   // Frais versionnés et allowlist (phase fiabilisation).
   const [feeParams, setFeeParams] = useState<NetworkFeeParam[]>([]);
@@ -81,10 +84,19 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
     apiFetch<{ fees: NetworkFeeParam[] }>('/api/v1/transfers/network-params')
       .then((res) => setFeeParams(res.fees))
       .catch(() => {});
-    apiFetch<{ custodyEnabled?: boolean; custodyDisclaimer?: string }>('/api/v1/wallets')
+    apiFetch<{
+      custodyEnabled?: boolean;
+      custodyEvmEnabled?: boolean;
+      custodyDisclaimer?: string;
+      custodyLedgerDisclaimer?: string;
+      custodyEvmDisclaimer?: string;
+    }>('/api/v1/wallets')
       .then((res) => {
         setCustodyEnabled(Boolean(res.custodyEnabled));
+        setCustodyEvmEnabled(Boolean(res.custodyEvmEnabled));
         setCustodyDisclaimer(res.custodyDisclaimer ?? '');
+        setCustodyLedgerDisclaimer(res.custodyLedgerDisclaimer ?? res.custodyDisclaimer ?? '');
+        setCustodyEvmDisclaimer(res.custodyEvmDisclaimer ?? res.custodyDisclaimer ?? '');
       })
       .catch(() => {});
   }, []);
@@ -99,6 +111,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
 
   const depFeeParam = feeParams.find((f) => f.network === depNetwork && f.asset === depAsset);
   const wdFeeParam = feeParams.find((f) => f.network === wdNetwork && f.asset === wdAsset);
+  const assetOptions = activeWallet?.custodyMode === 'EVM' ? ['USDT', 'USDC'] : ASSET_LIST;
 
   const handleAddAllowlist = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,7 +177,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
     setFeedback(null);
     setBusy(true);
     try {
-      const res = await apiFetch<{ wallet: WalletConnection; created: boolean; disclaimer?: string }>(
+      const res = await apiFetch<{ wallet: WalletConnection; created: boolean; mode?: string; disclaimer?: string }>(
         '/api/v1/custody/wallet',
         { method: 'POST', body: JSON.stringify({ network: 'Arbitrum One' }) }
       );
@@ -172,7 +185,10 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
       if (res.disclaimer) setCustodyDisclaimer(res.disclaimer);
       setFeedback({
         type: 'success',
-        msg: 'Wallet en garde interne ouvert (registre applicatif, sans blockchain ni clé privée). Confirmez chaque dépôt ou virement via l’opérateur.',
+        msg:
+          res.mode === 'evm'
+            ? 'Wallet en garde EVM ouvert : adresse on-chain et clé privée chiffrée créées. Déposez des USDT/USDC sur cette adresse, puis synchronisez les dépôts. Le gaz natif (ETH) doit être présent pour les virements.'
+            : 'Wallet en garde interne ouvert (registre applicatif, sans blockchain ni clé privée). Confirmez chaque dépôt ou virement via l’opérateur.',
       });
       onChanged();
     } catch (err) {
@@ -257,10 +273,39 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
           isInternalTransfer: wdInternal,
         }),
       });
-      setPendingConfirmIntent(res.transfer);
+      if (res.transfer.custodyMode === 'EVM') {
+        setPendingConfirmIntent(null);
+        setSubTab('HISTORY');
+        setFeedback({
+          type: 'success',
+          msg: 'Virement EVM préparé. L’opérateur doit valider l’allowlist puis signer et diffuser la transaction on-chain. Le débit n’aura lieu qu’après vérification des confirmations.',
+        });
+      } else {
+        setPendingConfirmIntent(res.transfer);
+      }
       onChanged();
     } catch (err) {
       setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Blocage de sécurité avant signature' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncCustodyEvm = async () => {
+    setFeedback(null);
+    setBusy(true);
+    try {
+      const res = await apiFetch<{
+        scan?: { creditedCount?: number; creditedAmount?: number };
+        balance?: { totalUsdt?: number; nativeBalanceWei?: string };
+      }>('/api/v1/custody/evm/sync', { method: 'POST' });
+      setFeedback({
+        type: 'success',
+        msg: `Synchronisation on-chain terminée : ${res.scan?.creditedCount ?? 0} dépôt(s) crédité(s) pour ${res.scan?.creditedAmount ?? 0} USDT/USDC, solde lu ${res.balance?.totalUsdt ?? '—'} USDT.`,
+      });
+      onChanged();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: err instanceof Error ? err.message : 'Synchronisation on-chain impossible' });
     } finally {
       setBusy(false);
     }
@@ -351,7 +396,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
               disabled={busy}
               className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-secondary)] text-[var(--accent-secondary-contrast)] text-xs sm:text-sm font-medium whitespace-nowrap disabled:opacity-50"
             >
-              Ouvrir un wallet en garde interne
+              {custodyEvmEnabled ? 'Ouvrir un wallet en garde EVM' : 'Ouvrir un wallet en garde interne'}
             </button>
           )}
         </div>
@@ -361,7 +406,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
       <div className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-start gap-3 text-xs text-[var(--text-secondary)]">
         <Lock className="w-4 h-4 text-[var(--accent-secondary)] shrink-0 mt-0.5" />
         <span>
-          USDT Growth Agent ne demande jamais de seed phrase, clé privée ni approbation token illimitée. Aucun mouvement n’est crédité avant confirmation vérifiée (on-chain ou opérateur pour le wallet en garde interne).
+          USDT Growth Agent ne demande jamais de seed phrase, clé privée ni approbation token illimitée. Aucun mouvement n’est crédité avant confirmation vérifiée (on-chain, opérateur, ou scan de dépôts pour le wallet en garde EVM).
         </span>
       </div>
 
@@ -369,9 +414,13 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
         <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-100">
           <Lock className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            {custodyDisclaimer ||
-              'Wallet en garde étape 1 : registre interne sans clé privée et sans transaction on-chain. Les dépôts et virements vers l’exchange sont déclarés puis confirmés par l’opérateur.'}{' '}
-            Pour un dépôt, déclarez le montant ci-dessous ; pour un virement vers l’exchange, ajoutez d’abord l’adresse de dépôt à l’allowlist puis attendez 15 minutes.
+            {(activeWallet?.custodyMode === 'EVM'
+              ? custodyEvmDisclaimer || custodyDisclaimer
+              : custodyLedgerDisclaimer || custodyDisclaimer ||
+                'Wallet en garde étape 1 : registre interne sans clé privée et sans transaction on-chain. Les dépôts et virements vers l’exchange sont déclarés puis confirmés par l’opérateur.')}{' '}
+            {activeWallet?.custodyMode === 'EVM'
+              ? 'Déposez des USDT/USDC sur l’adresse de ce wallet sur le même réseau, puis synchronisez les dépôts. Pour un virement, ajoutez l’adresse exchange à l’allowlist, attendez 15 minutes, puis l’opérateur signe et diffuse la transaction.'
+              : 'Pour un dépôt, déclarez le montant ci-dessous ; pour un virement vers l’exchange, ajoutez d’abord l’adresse de dépôt à l’allowlist puis attendez 15 minutes.'}
           </span>
         </div>
       )}
@@ -472,7 +521,9 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
           <div className="min-w-0">
             <span className="text-xs text-[var(--text-muted)]">
               {activeWallet?.connectorType === 'CUSTODY'
-                ? 'Wallet en garde interne (registre interne, sans blockchain)'
+                ? activeWallet?.custodyMode === 'EVM'
+                  ? 'Wallet en garde EVM (adresse on-chain, clé privée chiffrée)'
+                  : 'Wallet en garde interne (registre interne, sans blockchain)'
                 : 'Portefeuille connecté actif'}{' '}
               {activeWallet?.isDemo ? '(TESTNET / DEMO)' : ''}
             </span>
@@ -485,14 +536,20 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
             </p>
             <p className="mt-1 text-[11px] text-[var(--status-pending)]">
               {activeWallet?.connectorType === 'CUSTODY'
-                ? 'Solde tenu par le registre interne en garde (sans clé privée, sans on-chain).'
+                ? activeWallet?.custodyMode === 'EVM'
+                  ? activeWallet?.balanceSource === 'ONCHAIN_VERIFIED'
+                    ? 'Solde lu on-chain via RPC (USDT/USDC).'
+                    : 'Solde estimé en garde EVM — lancez une synchronisation on-chain.'
+                  : 'Solde tenu par le registre interne en garde (sans clé privée, sans on-chain).'
                 : activeWallet?.balanceSource === 'DEMO' || activeWallet?.isDemo
                   ? 'Solde DÉMO / ESTIMÉ — aucune valeur réelle.'
-                  : 'Solde ESTIMÉ — non vérifié on-chain.'}{' '}
+                  : activeWallet?.balanceSource === 'ONCHAIN_VERIFIED'
+                    ? 'Solde lu on-chain via RPC.'
+                    : 'Solde ESTIMÉ — non vérifié on-chain.'}{' '}
               {activeWallet?.balanceUpdatedAtUtc ? `Mis à jour le ${formatDateTime(activeWallet.balanceUpdatedAtUtc, user.timezone)}.` : ''}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {wallets.length > 1 && (
               <select
                 value={activeWallet?.id}
@@ -503,6 +560,17 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                   <option key={w.id} value={w.id}>{w.label}</option>
                 ))}
               </select>
+            )}
+            {activeWallet?.connectorType === 'CUSTODY' && activeWallet?.custodyMode === 'EVM' && (
+              <button
+                type="button"
+                onClick={handleSyncCustodyEvm}
+                disabled={busy}
+                className="min-h-[44px] px-3.5 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Synchroniser dépôts & solde on-chain</span>
+              </button>
             )}
             <button
               type="button"
@@ -632,12 +700,16 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
           <div>
             <h2 className="font-display text-lg font-semibold text-[var(--text-primary)]">
               {activeWallet?.connectorType === 'CUSTODY'
-                ? 'Déclarer un dépôt sur votre wallet en garde interne'
+                ? activeWallet?.custodyMode === 'EVM'
+                  ? 'Déposer des USDT/USDC sur votre wallet en garde EVM'
+                  : 'Déclarer un dépôt sur votre wallet en garde interne'
                 : 'Déposer depuis un exchange vers votre wallet non dépositaire'}
             </h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
               {activeWallet?.connectorType === 'CUSTODY'
-                ? 'Étape sans blockchain : aucune adresse on-chain n’est fournie. Déclarez le montant ; l’opérateur confirme le crédit sur le registre interne. Le solde n’est pas utilisable par les robots avant cette confirmation.'
+                ? activeWallet?.custodyMode === 'EVM'
+                  ? `Envoyez uniquement des USDT/USDC sur le réseau ${activeWallet?.network} à l’adresse ${activeWallet?.address}. Alimentez aussi l’adresse en ETH pour le gaz. Les dépôts sont détectés on-chain par synchronisation, ou vous pouvez déclarer le montant puis soumettre le hash de la transaction pour vérification.`
+                  : 'Étape sans blockchain : aucune adresse on-chain n’est fournie. Déclarez le montant ; l’opérateur confirme le crédit sur le registre interne. Le solde n’est pas utilisable par les robots avant cette confirmation.'
                 : 'L’adresse de réception provient de votre wallet connecté. Vous effectuez le retrait dans votre exchange officiel puis vous suivez le hash ici.'}
             </p>
           </div>
@@ -650,7 +722,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                 onChange={(e) => setDepAsset(e.target.value)}
                 className="w-full min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
               >
-                {ASSET_LIST.map((a) => <option key={a} value={a}>{a}</option>)}
+                {assetOptions.map((a) => <option key={a} value={a}>{a}</option>)}
               </select>
             </div>
             <div>
@@ -713,13 +785,17 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
           <div>
             <h2 className="font-display text-lg font-semibold text-[var(--text-primary)]">
               {activeWallet?.connectorType === 'CUSTODY'
-                ? 'Virer du wallet en garde interne vers une adresse de dépôt exchange'
+                ? activeWallet?.custodyMode === 'EVM'
+                  ? 'Virer du wallet en garde EVM vers une adresse de dépôt exchange'
+                  : 'Virer du wallet en garde interne vers une adresse de dépôt exchange'
                 : 'Retirer du wallet vers une adresse de dépôt exchange'}
             </h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
               Validation stricte de compatibilité réseau/actif, format d’adresse, memo/tag et simulation de frais avant toute signature.{' '}
               {activeWallet?.connectorType === 'CUSTODY'
-                ? 'Le virement est débité du registre interne après confirmation de l’opérateur (allowlist et délai de 15 minutes obligatoires).'
+                ? activeWallet?.custodyMode === 'EVM'
+                  ? 'Allowlist et délai de 15 minutes obligatoires. L’opérateur signe et diffuse ensuite un transfert ERC-20 on-chain depuis le wallet ; le débit n’est appliqué qu’après vérification des confirmations. Le gaz est payé en ETH natif par le wallet.'
+                  : 'Le virement est débité du registre interne après confirmation de l’opérateur (allowlist et délai de 15 minutes obligatoires).'
                 : ''}
             </p>
           </div>
@@ -732,7 +808,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                 onChange={(e) => setWdAsset(e.target.value)}
                 className="w-full min-h-[44px] px-3.5 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
               >
-                {ASSET_LIST.map((a) => <option key={a} value={a}>{a}</option>)}
+                {assetOptions.map((a) => <option key={a} value={a}>{a}</option>)}
               </select>
             </div>
             <div>
@@ -873,6 +949,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                     </span>
                     {trf.isDemo && <span className="text-[var(--accent-secondary)] font-semibold">· DEMO</span>}
                     {trf.ledgerOnly && <span className="text-[var(--accent-secondary)] font-semibold">· GARDE INTERNE</span>}
+                    {trf.custodyMode === 'EVM' && <span className="text-[var(--accent-secondary)] font-semibold">· GARDE EVM</span>}
                   </div>
 
                   <p className="font-mono text-xs text-[var(--text-muted)] break-all">
@@ -901,14 +978,20 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {(trf.state === 'AWAITING_SIGNATURE' || trf.state === 'DRAFT') && (
+                  {(trf.state === 'AWAITING_SIGNATURE' || trf.state === 'DRAFT') &&
+                    !(trf.custodyMode === 'EVM' && trf.direction === 'WITHDRAW_TO_EXCHANGE') && (
                     <button
                       type="button"
                       onClick={() => setPendingConfirmIntent(trf)}
                       className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-medium text-white"
                     >
-                      Signer / Soumettre hash
+                      {trf.custodyMode === 'EVM' ? 'Soumettre le hash on-chain' : 'Signer / Soumettre hash'}
                     </button>
+                  )}
+                  {trf.state === 'AWAITING_SIGNATURE' && trf.custodyMode === 'EVM' && trf.direction === 'WITHDRAW_TO_EXCHANGE' && (
+                    <span className="text-xs text-[var(--status-pending)] font-medium">
+                      En attente de signature et diffusion on-chain par l’opérateur
+                    </span>
                   )}
                   {trf.state === 'PENDING' && trf.ledgerOnly && (
                     <span className="text-xs text-[var(--status-pending)] font-medium">
@@ -1001,7 +1084,9 @@ export const TransfersView: React.FC<TransfersViewProps> = ({ user, wallets, tra
             {!pendingConfirmIntent.ledgerOnly && (
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                  Hash de transaction (collez un txHash réel ou laissez vide pour hash testnet DEMO)
+                  {pendingConfirmIntent.custodyMode === 'EVM'
+                    ? 'Hash de la transaction on-chain (0x…, requis pour vérifier le dépôt)'
+                    : 'Hash de transaction (collez un txHash réel ou laissez vide pour hash testnet DEMO)'}
                 </label>
                 <input
                   type="text"

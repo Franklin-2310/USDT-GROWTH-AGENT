@@ -71,6 +71,18 @@ export interface StoredRealConnection extends RealTradingConnection {
   encryptedCredentialsRef: string;
 }
 
+/** Clé privée EVM chiffrée d'un wallet en garde (jamais renvoyée au client). */
+export interface CustodyKeyRecord {
+  id: string;
+  userId: string;
+  walletId: string;
+  address: string;
+  network: string;
+  algorithm: 'secp256k1';
+  encryptedPrivateKey: string;
+  createdAtUtc: string;
+}
+
 export interface StoredOneTimeToken {
   id: string;
   userId: string;
@@ -112,6 +124,7 @@ export interface StoreState {
   emailChangeRequests: EmailChangeRequest[];
   exchanges: StoredExchange[];
   wallets: WalletConnection[];
+  custodyKeys: CustodyKeyRecord[];
   transfers: TransferIntent[];
   networkFeeParams: NetworkFeeParam[];
   reconciliations: ReconciliationReport[];
@@ -384,6 +397,7 @@ const TABLE_NAMES = [
   'emailChangeRequests',
   'exchanges',
   'wallets',
+  'custodyKeys',
   'transfers',
   'networkFeeParams',
   'reconciliations',
@@ -417,6 +431,7 @@ function createEmptyState(): StoreState {
     emailChangeRequests: [],
     exchanges: [],
     wallets: [],
+    custodyKeys: [],
     transfers: [],
     networkFeeParams: [],
     reconciliations: [],

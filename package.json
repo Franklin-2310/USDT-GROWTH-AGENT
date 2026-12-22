@@ -44,10 +44,14 @@
     "rotate:envelopes": "tsx --env-file=.env scripts/rotate-envelopes.ts",
     "secrets:scan": "node scripts/secrets-scan.mjs",
     "secrets:staged": "node scripts/secrets-scan.mjs staged",
-    "hooks:install": "git config core.hooksPath .githooks"
+    "hooks:install": "git config core.hooksPath .githooks",
+    "test:phase17": "tsx tests/phase17_custody_evm_check.ts",
+    "test:phase17:e2e": "node tests/phase17_custody_evm_e2e_check.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "ccxt": "^4.5.97",

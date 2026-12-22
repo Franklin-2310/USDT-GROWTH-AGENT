@@ -42,14 +42,28 @@ double clé :
    repli sur la clé précédente.
 4. Re-chiffrer les données stockées : `npm run rotate:envelopes` (ajouter
    `--dry-run` pour compter sans écrire). Le script re-chiffre les enveloppes
-   des tables `users` (`telegramChatIdEncrypted`), `exchanges` et
-   `realConnections` (`encryptedCredentialsRef`). Il signale toute enveloppe
-   illisible et sort en code 1 si sa clé précédente ne correspond pas.
+   des tables `users` (`telegramChatIdEncrypted`), `exchanges`,
+   `realConnections` (`encryptedCredentialsRef`) et `custodyKeys`
+   (`encryptedPrivateKey`, phase 17). Il signale toute enveloppe illisible et
+   sort en code 1 si sa clé précédente ne correspond pas.
 5. Vérifier qu'aucune enveloppe n'est illisible, puis **retirer**
    `ENVELOPE_MASTER_KEY_PREVIOUS` et redémarrer.
 
 Sans `DATABASE_URL` (mode mémoire), il n'y a rien à re-chiffrer. Ne jamais
 retirer l'ancienne clé avant d'avoir exécuté l'étape 4.
+
+## Clés privées du wallet en garde EVM (phase 17)
+
+- Clé secp256k1 de 32 octets tirée par `crypto.randomBytes`, adresse dérivée
+  par keccak-256 (`@noble/curves`, `@noble/hashes`).
+- Clé chiffrée avec `ENVELOPE_MASTER_KEY` (AES-256-GCM) et une AAD liée au
+  compte et au wallet (`custody:evm:<walletId>`), stockée dans `custodyKeys`.
+- Jamais renvoyée au client, jamais exportée en RGPD, jamais journalisée.
+- Suppression de compte refusée tant qu'un wallet EVM a un solde ou un
+  transfert en attente : détruire la clé rendrait les fonds inaccessibles.
+- Aucun export de clé ni sauvegarde hors ligne dans cette étape : la perte de
+  la base ou de la clé maîtresse entraîne la perte des fonds. Un audit externe
+  et une revue juridique restent nécessaires avant des montants importants.
 
 ## Détection de secrets (gitleaks)
 
@@ -67,14 +81,19 @@ variables applicatives) et un hook pré-commit `.githooks/pre-commit`.
 - Le binaire `gitleaks` est cherché dans le `PATH`, puis dans
   `~/gitleaks-bin/gitleaks.exe` sous Windows.
 
-Le *secret scanning* et la *push protection* GitHub restent à activer dans
-Settings → Code security (bloqué par un jeton `gh` invalide au 22/12/2026).
+**État GitHub au 22/12/2026** : le jeton `gh` fonctionne pour le compte
+`Franklin-2310` (droits admin sur le dépôt privé). 14 secrets de production
+sont enregistrés dans GitHub Actions (`gh secret list`). Les permissions par
+defaut de `GITHUB_TOKEN` sont déjà en lecture (`read`). En revanche, le dépôt
+est privé sur l'offre GitHub Free : l'API refuse le *secret scanning*
+(`422 Secret scanning is not available for this repository`) et la protection
+de `main` (`403 Upgrade to GitHub Pro or make this repository public`).
 
-## Protection de `main` (à faire dans GitHub)
+## Protection de `main` (bloquée par GitHub Free)
 
-Le dépôt distant `Franklin-2310/USDT-GROWTH-AGENT` existe, mais l'API GitHub
-refuse le jeton local (`gh auth status` en échec) : ces réglages se posent
-dans GitHub, à la main, une seule fois.
+Le dépôt distant `Franklin-2310/USDT-GROWTH-AGENT` est privé et rattaché à une
+offre GitHub gratuite. Pour activer ces réglages, passer le compte à GitHub Pro
+ou rendre le dépôt public, puis appliquer :
 
 1. Settings → Branches → Add branch ruleset (ou « Add classic branch protection »).
 2. Branche : `main`. Cocher :
@@ -83,16 +102,16 @@ dans GitHub, à la main, une seule fois.
      `Install, typecheck, build`, `Analyse statique (javascript-typescript)` ;
    - Require branches to be up to date before merging ;
    - Block force pushes et Do not allow deleting the branch.
-3. Settings → Code security : activer **Secret scanning** et **Push protection**
-   (public), et vérifier que CodeQL est bien en « default setup » ou en workflow.
-4. Settings → Actions : limiter `GITHUB_TOKEN` au minimum (`contents: read`, déjà
-   posé dans les workflows).
+3. Settings → Code security : activer **Secret scanning** et **Push protection**,
+   et vérifier que CodeQL est bien en « default setup » ou en workflow.
+4. Settings → Actions : déjà limité (`default_workflow_permissions: read`,
+   `can_approve_pull_request_reviews: false`).
 
 ## Checklist OWASP ASVS niveau 2 (revue finale)
 
 Cocher après relecture du code, pas seulement parce que la fonctionnalité existe.
 
-- [x] V1 Architecture : application découpée, aucune clé privée ni dépôt de fonds.
+- [x] V1 Architecture : application découpée ; wallet en garde EVM avec clé privée chiffrée AES-256-GCM (AAD) et aucun dépôt hors wallet en garde.
 - [x] V2 Authentification : mot de passe 10+ caractères, scrypt N=2^15, blocage
       progressif, TOTP ±1 pas avec anti-rejeu.
 - [x] V3 Sessions : jeton opaque 256 bits, empreinte HMAC en base, expiration

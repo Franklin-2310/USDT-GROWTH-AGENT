@@ -154,10 +154,10 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
       valeur d'exemple ou est identique à l'autre clé. En développement, clés éphémères
       générées + avertissement explicite au démarrage (`warnIfEphemeralSecrets()`)
 - [x] Clés de 32 octets minimum (64 caractères hexadécimaux générés), valeurs distinctes
-- [ ] Stockage des clés hors du dépôt : variables Render et `gh secret set` pour la CI — **bloqué** : `gh auth status` échoue (jeton invalide) ; les secrets locaux sont dans `.env`, non commité et ignoré par Git
+- [~] Stockage des clés hors du dépôt : 14 secrets de production envoyés dans GitHub Actions (`gh secret set`, compte `Franklin-2310`, 22/12/2026 : `SESSION_SECRET`, `ENVELOPE_MASTER_KEY`, `DATABASE_URL`, Upstash, Brevo, Telegram, secrets internes, `APP_URL`, etc.). Les variables Render restent à saisir dans le tableau de bord Render (aucun jeton Render local) ; `.env` reste non commité et ignoré par Git
 - [x] Procédure de **rotation** documentée et outillée : double clé `ENVELOPE_MASTER_KEY_PREVIOUS` (repli au déchiffrement), re-chiffrement par `npm run rotate:envelopes` (`scripts/rotate-envelopes.ts`, option `--dry-run`), clé précédente validée par `auditSecrets()` ; testé par 18 contrôles (`npm run test:phase16`)
 - [x] `gitleaks` en pre-commit (`.gitleaks.toml`, `.githooks/pre-commit`, `npm run hooks:install`, `npm run secrets:scan` / `secrets:staged`) ; dépôt local : 0 fuite sur 28 commits
-- [ ] *Secret scanning* et *push protection* GitHub activés — **bloqué** : `gh auth status` échoue (jeton invalide), à faire manuellement dans Settings → Code security
+- [ ] *Secret scanning* et *push protection* GitHub activés — **bloqué par l'offre GitHub Free** : dépôt privé, l'API répond `422 Secret scanning is not available for this repository` et la protection de `main` répond `403 Upgrade to GitHub Pro`. À activer si le dépôt devient public ou si le compte passe à GitHub Pro
 - [x] Interdire `.env` en clair (`.gitignore` : `.env*` sauf `.env.example`) ; aucun secret dans les logs (revue des `console.log`/`console.error` du serveur : journalisation via `server/logSafety.ts` avec masquage)
 
 ### 4.2 Authentification et sessions
@@ -383,7 +383,7 @@ Détail complet : [`docs/PHASE14-AUTO-REEL.md`](./docs/PHASE14-AUTO-REEL.md).
 - [x] Recette : 37 contrôles unitaires, 18 contrôles HTTP, recettes phases 11 à 13 rejouées
 - [x] Décision opportunités en réel : auto-réel limité aux robots ; opportunités en exécution manuelle (mention dans l'écran Opportunités, aucun ordre déclenché)
 - [x] Wallet en garde **étape 1 sans blockchain** : wallet interne `CUSTODY`, dépôt déclaré + virement vers l'exchange, confirmation opérateur via route interne `x-scan-secret`, ledger idempotent, flag `CUSTODY_WALLET_ENABLED` — [`docs/PHASE16-CUSTODY.md`](./docs/PHASE16-CUSTODY.md) ; 18 contrôles unitaires + 28 contrôles HTTP
-- [ ] Wallet en garde **étape 2 on-chain** (clés privées, EVM avec `@noble/curves` / `@noble/hashes`) : non commencée, chantier sécurité et légal séparé
+- [x] Wallet en garde **étape 2 on-chain** (clés privées, EVM avec `@noble/curves` / `@noble/hashes`) : flag `CUSTODY_EVM_ENABLED`, clé privée chiffrée AES-256-GCM, dépôts ERC-20 scannés, virements signés EIP-1559 et diffusés par l'opérateur — [`docs/PHASE17-CUSTODY-EVM.md`](./docs/PHASE17-CUSTODY-EVM.md) ; 28 contrôles unitaires + 29 contrôles HTTP
 
 ## Phase 15 (modèles) — Trois nouveaux modèles de robots (faite)
 
@@ -407,6 +407,18 @@ Détail complet : [`docs/PHASE16-CUSTODY.md`](./docs/PHASE16-CUSTODY.md).
 - [x] Virement vers l'exchange avec allowlist, délai de 15 minutes et contrôle de solde avant débit
 - [x] UI adaptée (ouverture du wallet en garde, bandeaux, historique « GARDE INTERNE »)
 - [x] Recette : 18 contrôles unitaires (rotation d'enveloppe) + 28 contrôles HTTP + IDOR étendu (21 contrôles)
+
+## Phase 17 (garde EVM) — Wallet en garde étape 2, clés privées et on-chain (faite)
+
+Détail complet : [`docs/PHASE17-CUSTODY-EVM.md`](./docs/PHASE17-CUSTODY-EVM.md).
+
+- [x] Clé privée secp256k1 tirée par `crypto.randomBytes`, adresse EVM `0x...`, clé chiffrée AES-256-GCM avec AAD liée au compte et au wallet (table `custodyKeys`, jamais renvoyée au client)
+- [x] Dépendances directes `@noble/curves` et `@noble/hashes` ; signature locale des transactions EIP-1559 type 2 et calldata ERC-20
+- [x] Dépôts ERC-20 automatiques par scan des logs `Transfer` (`/api/v1/internal/custody/evm/scan-deposits`, curseur par wallet, ledger idempotent) et synchronisation du solde on-chain (`/api/v1/custody/evm/sync`)
+- [x] Virements : allowlist + délai de 15 min, signature et diffusion par l'opérateur (`/api/v1/internal/custody/transfers/:id/confirm`), débit seulement après vérification on-chain des confirmations
+- [x] Garde-fous : compte DEMO refusé, contrôle du `chainId` RPC, gaz natif requis, suppression du compte bloquée si fonds, rotation d'enveloppe étendue à `custodyKeys`
+- [x] UI adaptée (ouverture EVM, adresse on-chain, synchronisation, badge « GARDE EVM », attente opérateur)
+- [x] Recette : 28 contrôles unitaires, 29 contrôles HTTP avec RPC simulé, phase 16 rejouée (18 + 28)
 
 ## Phase 9 — Après la mise en ligne
 

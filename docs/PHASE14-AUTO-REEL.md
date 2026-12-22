@@ -14,9 +14,11 @@ Deux voies possibles, décidées avec l'utilisateur :
    TRADE, **sans droit de retrait**. L'application n'a jamais la garde des fonds
    et ne peut pas les retirer. Elle envoie seulement des ordres dans les
    plafonds du mandat.
-2. **Wallet détenu par l'utilisateur, clés détenues par l'app (non commencée)** :
-   vrais fonds en garde par la plateforme (clés privées, hot wallet). Chantier
-   de sécurité et de cadre légal séparé, à faire plus tard.
+2. **Wallet détenu par l'utilisateur, clés détenues par l'app (étape 2 livrée)** :
+   vrais fonds en garde par la plateforme (clés privées chiffrées, hot wallet
+   EVM). Voir [`PHASE17-CUSTODY-EVM.md`](./PHASE17-CUSTODY-EVM.md). Un audit
+   externe et une revue juridique restent nécessaires avant des montants
+   importants.
 
 ## Ce qui est livré
 
@@ -60,7 +62,9 @@ Deux voies possibles, décidées avec l'utilisateur :
 - Le wallet en garde a commencé par une **étape 1 sans blockchain** : wallet
   en garde interne, registre applicatif, sans clé privée ni transaction
   on-chain (voir [`PHASE16-CUSTODY.md`](./PHASE16-CUSTODY.md)). L'étape 2
-  (clés privées et EVM on-chain) reste à faire.
+  (clés privées et EVM on-chain) est livrée dans
+  [`PHASE17-CUSTODY-EVM.md`](./PHASE17-CUSTODY-EVM.md), derrière le flag
+  `CUSTODY_EVM_ENABLED`.
 
 ## Vérifier
 
