@@ -1,6 +1,10 @@
-import { GoogleGenAI } from '@google/genai';
 import type { JobRunReport, Opportunity, PortfolioSummary } from '../src/types/domain.ts';
-import { withOutboundSlot } from './outbound.ts';
+import {
+  AllAiProvidersFailedError,
+  isAssistantConfigured,
+  runAssistantCompletion,
+  type AiAttempt,
+} from './aiProviders.ts';
 
 /** Modèle par défaut, surchargeable sans redéploiement de code. */
 const DEFAULT_MODEL = 'gemini-4-hydrogen';
@@ -9,23 +13,19 @@ export function getGeminiModel(): string {
   return process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
 }
 
+/** Conservé pour compatibilité : indique seulement si Gemini a une clé. */
 export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
 }
 
-function getClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY_MISSING');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+export interface AssistantAnswer {
+  answer: string;
+  citations: string[];
+  generatedAtUtc: string;
+  model: string;
+  provider: string;
+  degraded?: true;
+  attempts?: AiAttempt[];
 }
 
 export async function runResearchAssistant(params: {
@@ -35,9 +35,7 @@ export async function runResearchAssistant(params: {
   portfolio: PortfolioSummary;
   opportunities: Opportunity[];
   reports: JobRunReport[];
-}): Promise<{ answer: string; citations: string[]; generatedAtUtc: string; model: string }> {
-  const ai = getClient();
-
+}): Promise<AssistantAnswer> {
   const groundedContext = {
     referenceDateUtc: new Date().toISOString(),
     userCountry: params.userCountry,
@@ -96,33 +94,25 @@ Strict rules:
 4. Make no yield promises and remind that transfers are non-custodial.
 5. Respond concisely and clearly in ${langNames[params.language] || 'French'}.`;
 
-  const model = getGeminiModel();
-  // Un seul appel Gemini à la fois, et un réessai quand le quota minute est
-  // dépassé (429 / RESOURCE_EXHAUSTED) : le SDK ne le fait pas pour nous.
-  const response = await withOutboundSlot('gemini', async () => {
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        return await ai.models.generateContent({
-          model,
-          contents: `Contexte persisté vérifié :\n${JSON.stringify(groundedContext, null, 2)}\n\nQuestion utilisateur :\n${params.question}`,
-          config: {
-            systemInstruction,
-          },
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const quota = /429|RESOURCE_EXHAUSTED|quota/i.test(message);
-        if (!quota || attempt >= 2) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 2_000));
-      }
-    }
-  });
+  const prompt = `Contexte persisté vérifié :\n${JSON.stringify(groundedContext, null, 2)}\n\nQuestion utilisateur :\n${params.question}`;
 
-  const answer = response.text?.trim();
-  if (!answer) {
-    throw new Error('EMPTY_MODEL_RESPONSE');
+  let completion;
+  try {
+    completion = await runAssistantCompletion({ systemInstruction, prompt });
+  } catch (error) {
+    // Tous les fournisseurs ont échoué : réponse locale déterministe, jamais
+    // d'erreur 5xx pour l'utilisateur.
+    if (!(error instanceof AllAiProvidersFailedError)) throw error;
+    const degraded = buildDegradedAnswer({
+      question: params.question,
+      language: params.language,
+      portfolio: params.portfolio,
+      opportunities: params.opportunities,
+    });
+    return { ...degraded, provider: 'local-rules', attempts: error.attempts };
   }
 
+  const { answer } = completion.result;
   const citations = params.opportunities
     .filter((o) => answer.toLowerCase().includes(o.protocolOrPlatform.toLowerCase()) || answer.includes(o.evidence.officialUrl))
     .map((o) => `${o.evidence.sourceName} (${o.evidence.capturedAtUtc.slice(0, 10)}) — ${o.evidence.officialUrl}`);
@@ -131,14 +121,16 @@ Strict rules:
     answer,
     citations,
     generatedAtUtc: new Date().toISOString(),
-    model,
+    model: completion.result.model,
+    provider: completion.result.provider,
+    attempts: completion.attempts,
   };
 }
 
 /**
- * Mode dégradé sans clé API : réponse déterministe construite à partir des
- * mêmes données vérifiées, clairement étiquetée comme non générée par un modèle.
- * Le produit reste utilisable sans dépendre d'un service externe.
+ * Mode dégradé sans fournisseur IA joignable : réponse déterministe construite
+ * à partir des mêmes données vérifiées, clairement étiquetée comme non générée
+ * par un modèle. Le produit reste utilisable sans dépendre d'un service externe.
  */
 export function buildDegradedAnswer(params: {
   question: string;
@@ -152,7 +144,7 @@ export function buildDegradedAnswer(params: {
 
   const lines: string[] = [];
   if (params.language === 'fr') {
-    lines.push('Réponse hors ligne : aucune clé Gemini n’est configurée sur ce serveur.');
+    lines.push('Réponse hors ligne : l’assistant IA est momentanément indisponible.');
     lines.push(
       `Capital confirmé : ${params.portfolio.confirmedCapitalUsdt} USDT · objectif : ${params.portfolio.targetCapitalUsdt} USDT.`
     );
@@ -163,7 +155,7 @@ export function buildDegradedAnswer(params: {
     );
     lines.push('Cette synthèse est calculée localement à partir des données persistées, sans modèle de langage.');
   } else {
-    lines.push('Offline answer: no Gemini key is configured on this server.');
+    lines.push('Offline answer: the AI assistant is temporarily unavailable.');
     lines.push(
       `Confirmed capital: ${params.portfolio.confirmedCapitalUsdt} USDT · target: ${params.portfolio.targetCapitalUsdt} USDT.`
     );
@@ -183,3 +175,5 @@ export function buildDegradedAnswer(params: {
     degraded: true,
   };
 }
+
+export { isAssistantConfigured };

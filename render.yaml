@@ -72,9 +72,16 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
 
-      # Facultatif : assistant IA. Sans clé, le mode déterministe s'applique.
+      # Facultatif : assistant IA. Chaîne de secours Gemini → OpenRouter → Mistral.
+      # Sans fournisseur joignable, le mode déterministe s'applique (réponse 200).
       - key: GEMINI_API_KEY
         sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: MISTRAL_API_KEY
+        sync: false
+      - key: AI_PROVIDER_ORDER
+        value: "gemini,openrouter,mistral"
 
       # Abonnement mensuel et paiement NOWPayments.
       - key: SUBSCRIPTION_PRICE_USD

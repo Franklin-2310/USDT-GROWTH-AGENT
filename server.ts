@@ -166,9 +166,11 @@ import {
 } from './server/engines.ts';
 import {
   buildDegradedAnswer,
+  isAssistantConfigured,
   isGeminiConfigured,
   runResearchAssistant,
 } from './server/gemini.ts';
+import { getAiProviderStatus } from './server/aiProviders.ts';
 import {
   applyNowpaymentsIpn,
   BillingError,
@@ -320,6 +322,8 @@ function getSecurityReadiness() {
     telegramConfigured: telegramConfigured(),
     scanTriggerConfigured: Boolean(process.env.SCAN_TRIGGER_SECRET?.trim()),
     geminiConfigured: isGeminiConfigured(),
+    assistantConfigured: isAssistantConfigured(),
+    aiProviders: getAiProviderStatus(),
   };
 }
 
@@ -6236,9 +6240,9 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
     const portfolio = await computePortfolioSummary(req.user!);
     const opportunities = enrichOpportunitiesForUser(req.user!);
 
-    // Mode dégradé : sans clé, on répond à partir des données persistées
-    // au lieu d'échouer avec une erreur 5xx.
-    if (!isGeminiConfigured()) {
+    // Mode dégradé : sans fournisseur IA configuré, on répond à partir des
+    // données persistées au lieu d'échouer avec une erreur 5xx.
+    if (!isAssistantConfigured()) {
       const degraded = buildDegradedAnswer({
         question: question.trim(),
         language: req.user!.language,
@@ -6250,7 +6254,7 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
         maskEmail(req.user!.email),
         'AI_RESEARCH_QUERY',
         'SUCCESS',
-        'Réponse locale (clé Gemini absente)'
+        'Réponse locale (aucun fournisseur IA configuré)'
       );
       res.json(degraded);
       return;
@@ -6264,16 +6268,20 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
       opportunities,
       reports: store.reports.filter((r) => !r.userId || r.userId === req.user!.id),
     });
-    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'AI_RESEARCH_QUERY', 'SUCCESS', 'Réponse sourcée générée');
-    res.json(result);
+    // Les détails internes des tentatives restent côté serveur.
+    const { attempts: _attempts, ...payload } = result;
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'AI_RESEARCH_QUERY',
+      'SUCCESS',
+      result.degraded
+        ? `Réponse locale (fournisseurs IA indisponibles : ${result.provider})`
+        : `Réponse sourcée générée (${result.provider})`
+    );
+    res.json(payload);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Erreur Gemini API';
-    if (msg === 'GEMINI_API_KEY_MISSING') {
-      res.status(503).json({
-        error: 'Clé GEMINI_API_KEY non configurée sur le serveur (Settings > Secrets).',
-      });
-      return;
-    }
+    const msg = err instanceof Error ? err.message : 'Erreur fournisseur IA';
     res.status(502).json({
       error: `Impossible de générer la réponse IA pour le moment : ${msg}`,
     });

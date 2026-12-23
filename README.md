@@ -7,7 +7,7 @@ suivi du capital **non dépositaire**.
 - **API** : Express 4 dans `server.ts` (~2 200 lignes), modules dans `server/`.
 - **Stockage actuel** : fichier JSON local `data/usdt_growth_store.json` — **preview uniquement**,
   perdu à chaque redéploiement (voir `ROADMAP.md`, phase 2).
-- **IA** : Gemini via `server/gemini.ts`.
+- **IA** : chaîne Gemini → OpenRouter → Mistral via `server/gemini.ts` et `server/aiProviders.ts`.
 - **E-mail** : Resend ou Brevo, tous deux en API HTTPS (`server/mailer.ts`).
 
 La feuille de route complète jusqu'au déploiement est dans [`ROADMAP.md`](./ROADMAP.md).
@@ -40,7 +40,10 @@ Renseigner ensuite `.env` :
 | `EMAIL_FROM` | pour l'e-mail | expéditeur affiché |
 | `TELEGRAM_BOT_TOKEN` | pour Telegram | alertes et message de test (sans lui : 503) |
 | `INGEST_SECRET` | import d'opportunités | en-tête `x-ingest-secret` (défaut : `SCAN_TRIGGER_SECRET`) |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | facultatif | assistant IA, sinon mode dégradé local |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | facultatif | assistant IA (fournisseur principal) |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | facultatif | secours IA (compte gratuit : modèle `:free`) |
+| `MISTRAL_API_KEY` / `MISTRAL_MODEL` | facultatif | second secours IA (budget API requis) |
+| `AI_PROVIDER_ORDER` | facultatif | ordre d'essai (défaut `gemini,openrouter,mistral`) |
 | `MARKET_DATA_DISABLED` | facultatif | `true` force le repli synthétique des bougies |
 | `SCAN_TRIGGER_SECRET` | pour les scans planifiés | secret partagé de `POST /api/v1/internal/run-scheduled-scans` |
 | `REAL_TRADING_ENABLED` | non | `true` active les ordres réels : manuels et robots automatiques autorisés par un mandat auto (désactivé par défaut) |
@@ -237,10 +240,17 @@ met à jour l'adresse, révoque les autres sessions et journalise l'opération.
 
 ## Assistant IA
 
-Avec `GEMINI_API_KEY`, `/api/v1/assistant/query` interroge Gemini (`GEMINI_MODEL`,
-par défaut `gemini-4-hydrogen`) en lui fournissant uniquement les données persistées.
-Sans clé, la route répond `200` avec une synthèse locale déterministe (`model: "local-rules"`,
-`degraded: true`) au lieu d'une erreur : le produit reste utilisable hors ligne.
+`/api/v1/assistant/query` interroge les fournisseurs IA dans l'ordre défini par
+`AI_PROVIDER_ORDER` (défaut : Gemini, puis OpenRouter, puis Mistral) en leur
+fournissant uniquement les données persistées. Si un fournisseur échoue (délai
+maximal `AI_PROVIDER_TIMEOUT_MS`, HTTP 429/5xx, clé refusée), le suivant est
+essayé et le fournisseur en échec est mis en veille `AI_PROVIDER_COOLDOWN_SEC`
+(60 s ; 5 min pour une erreur d'authentification ou de facturation).
+Sans fournisseur joignable, la route répond `200` avec une synthèse locale
+déterministe (`model: "local-rules"`, `degraded: true`) au lieu d'une erreur :
+le produit reste utilisable hors ligne. Les clés absentes ou les échecs sont
+visibles dans `GET /api/v1/security/readiness` (`assistantConfigured`,
+`aiProviders`) sans aucune valeur secrète.
 
 ## Vérification de l'environnement
 
@@ -329,6 +339,8 @@ quotidien applicatif.
 | Resend | 150 ms | 90 (offre gratuite : 100) | 3 |
 | Telegram | 1 s | — | 3 |
 | Gemini | 250 ms | — | 2 |
+| OpenRouter | 400 ms | — | 1 (relais par la chaîne) |
+| Mistral | 300 ms | — | 1 (relais par la chaîne) |
 | Binance (bougies) | 120 ms | — | 2 |
 
 Un dépassement du plafond lève `OUTBOUND_DAILY_LIMIT` : l'action métier aboutit

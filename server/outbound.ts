@@ -13,7 +13,7 @@
 
 import { logError } from './logSafety.ts';
 
-export type OutboundProvider = 'brevo' | 'resend' | 'telegram' | 'gemini' | 'market';
+export type OutboundProvider = 'brevo' | 'resend' | 'telegram' | 'gemini' | 'openrouter' | 'mistral' | 'market';
 
 interface ProviderPolicy {
   /** Intervalle minimal entre deux départs d'appel. */
@@ -36,6 +36,10 @@ const POLICIES: Record<OutboundProvider, ProviderPolicy> = {
   telegram: { minIntervalMs: 1_000, maxAttempts: 3, baseDelayMs: 1_000 },
   // Gemini Flash : quota par minute ; une requête toutes les 250 ms suffit.
   gemini: { minIntervalMs: 250, maxAttempts: 2, baseDelayMs: 1_500 },
+  // Secours IA : un appel à la fois. La chaîne de fournisseurs fait office de
+  // nouvel essai, donc une seule tentative par fournisseur.
+  openrouter: { minIntervalMs: 400, maxAttempts: 1, baseDelayMs: 2_000 },
+  mistral: { minIntervalMs: 300, maxAttempts: 1, baseDelayMs: 1_500 },
   // Binance : 1200 requêtes/minute par IP, et les bougies sont cachées 60 s.
   market: { minIntervalMs: 120, maxAttempts: 2, baseDelayMs: 600 },
 };
