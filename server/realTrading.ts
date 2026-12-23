@@ -49,9 +49,11 @@ function envNumber(raw: string | undefined, fallback: number, min: number, max: 
 export function getRealTradingConfig(env: NodeJS.ProcessEnv = process.env): RealTradingConfig {
   const configured = Boolean(env.REAL_TRADING_ENABLED);
   const enabled = String(env.REAL_TRADING_ENABLED ?? '').trim().toLowerCase() === 'true';
-  const maxOrderUsdt = envNumber(env.REAL_MAX_ORDER_USDT, 50, 1, 100_000);
-  const maxDailyUsdt = Math.max(maxOrderUsdt, envNumber(env.REAL_MAX_DAILY_USDT, 200, 1, 500_000));
-  const maxOrdersPerDay = Math.round(envNumber(env.REAL_MAX_ORDERS_PER_DAY, 5, 1, 100));
+  // Plafonds serveur par défaut : calés sur le plan VIP. Les plans Pro et Free
+  // sont bornés plus bas par `server/plans.ts`.
+  const maxOrderUsdt = envNumber(env.REAL_MAX_ORDER_USDT, 100, 1, 100_000);
+  const maxDailyUsdt = Math.max(maxOrderUsdt, envNumber(env.REAL_MAX_DAILY_USDT, 500, 1, 500_000));
+  const maxOrdersPerDay = Math.round(envNumber(env.REAL_MAX_ORDERS_PER_DAY, 10, 1, 100));
   const mandateHours = Math.round(envNumber(env.REAL_MANDATE_HOURS, 8, 1, 24));
   return { enabled, maxOrderUsdt, maxDailyUsdt, maxOrdersPerDay, mandateHours, configured };
 }

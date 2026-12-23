@@ -87,11 +87,45 @@ export interface SessionInfo {
 
 export type SubscriptionStatus = 'NONE' | 'ACTIVE' | 'EXPIRED';
 
-/** Abonnement mensuel d'un compte (projeté depuis les paiements confirmés). */
+export type PlanId = 'FREE' | 'PRO' | 'VIP';
+export type PaidPlanId = 'PRO' | 'VIP';
+
+export interface PlanLimits {
+  exchanges: number;
+  simulationRobots: number;
+  realRobots: number;
+  realConnections: number;
+  realMaxOrderUsdt: number;
+  realMaxDailyUsdt: number;
+  realMaxOrdersPerDay: number;
+  custodyWallets: number;
+  evmWallet: boolean;
+  scansPerDay: number;
+  backtestsPerDay: number;
+  newsSearchesPerDay: number;
+  aiQuestionsPerDay: number;
+}
+
+export interface PlanUsage {
+  dayKey: string;
+  scansUsed: number;
+  backtestsUsed: number;
+  newsUsed: number;
+  aiUsed: number;
+}
+
+export interface PlanOffer {
+  plan: PaidPlanId;
+  label: string;
+  priceUsd: number;
+  periodDays: number;
+}
+
+/** Abonnement d'un compte (projeté depuis les paiements confirmés). */
 export interface SubscriptionRecord {
   id: string;
   userId: string;
-  plan: 'MONTHLY';
+  plan: PaidPlanId;
   startedAtUtc: string;
   currentPeriodStartUtc: string;
   currentPeriodEndUtc: string;
@@ -113,7 +147,7 @@ export interface SubscriptionPayment {
   id: string;
   userId: string;
   provider: 'NOWPAYMENTS';
-  plan: 'MONTHLY';
+  plan: PaidPlanId;
   amountUsd: number;
   periodDays: number;
   status: SubscriptionPaymentStatus;
@@ -130,9 +164,12 @@ export interface SubscriptionPayment {
 }
 
 export interface SubscriptionView {
-  plan: 'MONTHLY';
+  plan: PlanId;
   priceUsd: number;
   periodDays: number;
+  plans: PlanOffer[];
+  limits: PlanLimits;
+  usage: PlanUsage;
   status: SubscriptionStatus;
   active: boolean;
   currentPeriodStartUtc: string | null;

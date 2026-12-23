@@ -85,6 +85,15 @@ export interface CustodyKeyRecord {
   createdAtUtc: string;
 }
 
+export interface UsageCounterRecord {
+  id: string;
+  userId: string;
+  kind: 'AI' | 'NEWS';
+  dayKey: string;
+  count: number;
+  updatedAtUtc: string;
+}
+
 export interface StoredOneTimeToken {
   id: string;
   userId: string;
@@ -149,6 +158,7 @@ export interface StoreState {
   reports: JobRunReport[];
   subscriptions: SubscriptionRecord[];
   payments: SubscriptionPayment[];
+  usageCounters: UsageCounterRecord[];
   auditEvents: AuditEvent[];
 }
 
@@ -424,6 +434,7 @@ const TABLE_NAMES = [
   'reports',
   'subscriptions',
   'payments',
+  'usageCounters',
 ] as const;
 
 type TableName = (typeof TABLE_NAMES)[number];
@@ -460,6 +471,7 @@ function createEmptyState(): StoreState {
     reports: [],
     subscriptions: [],
     payments: [],
+    usageCounters: [],
     auditEvents: [],
   };
 }

@@ -15,16 +15,26 @@ import { store } from './store.ts';
 import type { StoredUser } from './store.ts';
 import { saveStore } from './store.ts';
 import type {
+  PaidPlanId,
   SubscriptionPayment,
   SubscriptionPaymentStatus,
   SubscriptionRecord,
   SubscriptionStatus,
   SubscriptionView,
 } from '../src/types/domain.ts';
+import {
+  getEffectivePlan,
+  getPlanLabel,
+  getPlanLimits,
+  getPlanUsage,
+  normalizePaidPlan,
+  PLAN_PRICES_DEFAULT,
+} from './plans.ts';
 
 export interface BillingConfig {
   configured: boolean;
   priceUsd: number;
+  priceVipUsd: number;
   periodDays: number;
   apiUrl: string;
   payCurrency: string | null;
@@ -49,8 +59,10 @@ function positiveNumber(raw: string | undefined, fallback: number, min: number, 
 }
 
 export function getBillingConfig(env: NodeJS.ProcessEnv = process.env): BillingConfig {
-  const priceRaw = positiveNumber(env.SUBSCRIPTION_PRICE_USD, 19, 1, 100_000);
+  const priceRaw = positiveNumber(env.SUBSCRIPTION_PRICE_USD, PLAN_PRICES_DEFAULT.PRO, 1, 100_000);
   const priceUsd = Math.round(priceRaw * 100) / 100;
+  const priceVipRaw = positiveNumber(env.SUBSCRIPTION_PRICE_VIP_USD, PLAN_PRICES_DEFAULT.VIP, 1, 100_000);
+  const priceVipUsd = Math.round(priceVipRaw * 100) / 100;
   const periodDays = Math.round(positiveNumber(env.SUBSCRIPTION_DAYS, 30, 1, 3650));
   const apiUrl = (env.NOWPAYMENTS_API_URL?.trim() || 'https://api.nowpayments.io/v1').replace(/\/$/, '');
   const payCurrency = env.NOWPAYMENTS_PAY_CURRENCY?.trim().toLowerCase() || null;
@@ -59,10 +71,15 @@ export function getBillingConfig(env: NodeJS.ProcessEnv = process.env): BillingC
   return {
     configured: apiKey.length >= 8 && ipnSecret.length >= 8,
     priceUsd,
+    priceVipUsd,
     periodDays,
     apiUrl,
     payCurrency,
   };
+}
+
+function priceForPlan(plan: PaidPlanId, config: BillingConfig): number {
+  return plan === 'VIP' ? config.priceVipUsd : config.priceUsd;
 }
 
 export function getSubscriptionRecord(userId: string): SubscriptionRecord | null {
@@ -83,15 +100,22 @@ export function getSubscriptionView(user: StoredUser, now = new Date(), env: Nod
   const active = Boolean(record && Number.isFinite(endMs) && endMs > now.getTime());
   const status: SubscriptionStatus = active ? 'ACTIVE' : record ? 'EXPIRED' : 'NONE';
   const daysRemaining = active ? Math.ceil((endMs - now.getTime()) / 86400_000) : 0;
+  const plan = getEffectivePlan(user.id, now);
   const payments = store.payments
     .filter((p) => p.userId === user.id)
     .slice()
     .sort((a, b) => Date.parse(b.createdAtUtc) - Date.parse(a.createdAtUtc))
     .slice(0, 12);
   return {
-    plan: 'MONTHLY',
-    priceUsd: config.priceUsd,
+    plan,
+    priceUsd: plan === 'VIP' ? config.priceVipUsd : plan === 'PRO' ? config.priceUsd : 0,
     periodDays: config.periodDays,
+    plans: [
+      { plan: 'PRO', label: getPlanLabel('PRO'), priceUsd: config.priceUsd, periodDays: config.periodDays },
+      { plan: 'VIP', label: getPlanLabel('VIP'), priceUsd: config.priceVipUsd, periodDays: config.periodDays },
+    ],
+    limits: getPlanLimits(plan),
+    usage: getPlanUsage(user.id, now),
     status,
     active,
     currentPeriodStartUtc: record?.currentPeriodStartUtc ?? null,
@@ -110,10 +134,17 @@ export async function createNowpaymentsInvoice(params: {
   user: StoredUser;
   baseUrl: string;
   env?: NodeJS.ProcessEnv;
+  plan?: PaidPlanId;
 }): Promise<{ payment: SubscriptionPayment; reused: boolean }> {
   const env = params.env ?? process.env;
   const config = getBillingConfig(env);
   const user = params.user;
+  const rawPlan = typeof params.plan === 'string' ? params.plan.trim().toUpperCase() : 'PRO';
+  if (rawPlan !== 'PRO' && rawPlan !== 'VIP') {
+    throw new BillingError(400, 'INVALID_PLAN', 'Plan invalide. Choisissez Pro ou VIP.');
+  }
+  const plan: PaidPlanId = rawPlan;
+  const amountUsd = priceForPlan(plan, config);
   if (user.isDemo) {
     throw new BillingError(403, 'DEMO_SUBSCRIPTION_NOT_ALLOWED', 'Un compte DEMO ne peut pas s’abonner. Créez un compte réel vérifié.');
   }
@@ -132,7 +163,8 @@ export async function createNowpaymentsInvoice(params: {
     (p) =>
       p.status === 'PENDING' &&
       Boolean(p.invoiceUrl) &&
-      p.amountUsd === config.priceUsd &&
+      normalizePaidPlan(p.plan) === plan &&
+      p.amountUsd === amountUsd &&
       p.periodDays === config.periodDays &&
       nowMs - Date.parse(p.createdAtUtc) < 15 * 60_000
   );
@@ -152,8 +184,8 @@ export async function createNowpaymentsInvoice(params: {
     id: `pay-${crypto.randomUUID()}`,
     userId: user.id,
     provider: 'NOWPAYMENTS',
-    plan: 'MONTHLY',
-    amountUsd: config.priceUsd,
+    plan,
+    amountUsd,
     periodDays: config.periodDays,
     status: 'PENDING',
     providerStatus: null,
@@ -171,10 +203,10 @@ export async function createNowpaymentsInvoice(params: {
 
   const baseUrl = params.baseUrl.replace(/\/$/, '');
   const requestBody: Record<string, unknown> = {
-    price_amount: config.priceUsd,
+    price_amount: amountUsd,
     price_currency: 'usd',
     order_id: payment.id,
-    order_description: `USDT Growth Agent - abonnement mensuel (${config.periodDays} jours)`,
+    order_description: `USDT Growth Agent - abonnement ${getPlanLabel(plan)} (${config.periodDays} jours)`,
     ipn_callback_url: `${baseUrl}/api/v1/billing/nowpayments/ipn`,
     success_url: `${baseUrl}/?billing=success`,
     cancel_url: `${baseUrl}/?billing=cancel`,
@@ -370,8 +402,10 @@ export function applyNowpaymentsIpn(payload: Record<string, unknown>): {
   const existingEndMs = existing ? Date.parse(existing.currentPeriodEndUtc) : 0;
   const baseMs = Number.isFinite(existingEndMs) && existingEndMs > now.getTime() ? existingEndMs : now.getTime();
   const endIso = new Date(baseMs + payment.periodDays * 86400_000).toISOString();
+  const paidPlan = normalizePaidPlan(payment.plan);
 
   if (existing) {
+    existing.plan = paidPlan;
     existing.currentPeriodStartUtc =
       Number.isFinite(existingEndMs) && existingEndMs > now.getTime() ? existing.currentPeriodStartUtc : nowIso;
     existing.currentPeriodEndUtc = endIso;
@@ -381,7 +415,7 @@ export function applyNowpaymentsIpn(payload: Record<string, unknown>): {
     store.subscriptions.push({
       id: `sub-${payment.userId}`,
       userId: payment.userId,
-      plan: 'MONTHLY',
+      plan: paidPlan,
       startedAtUtc: nowIso,
       currentPeriodStartUtc: nowIso,
       currentPeriodEndUtc: endIso,
