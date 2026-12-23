@@ -43,7 +43,10 @@ Renseigner ensuite `.env` :
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | facultatif | assistant IA (fournisseur principal) |
 | `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | facultatif | secours IA (compte gratuit : modèle `:free`) |
 | `MISTRAL_API_KEY` / `MISTRAL_MODEL` | facultatif | second secours IA (budget API requis) |
-| `AI_PROVIDER_ORDER` | facultatif | ordre d'essai (défaut `gemini,openrouter,mistral`) |
+| `COHERE_API_KEY` / `COHERE_MODEL` | facultatif | dernier secours IA (essai gratuit Cohere) |
+| `AI_PROVIDER_ORDER` | facultatif | ordre d'essai (défaut `gemini,openrouter,mistral,cohere`) |
+| `NEWSDATA_API_KEY` / `APITUBE_API_KEY` / `CURRENTS_API_KEY` / `THENEWSAPI_API_KEY` / `NEWSAPI_KEY` / `FINNHUB_API_KEY` | facultatif | veille crypto (`GET /api/v1/news` et contexte de l'assistant), chaîne de secours |
+| `NEWS_PROVIDER_ORDER` | facultatif | ordre d'essai des fournisseurs de news (défaut `newsdata,apitube,currents,thenews,newsapi,finnhub`) |
 | `MARKET_DATA_DISABLED` | facultatif | `true` force le repli synthétique des bougies |
 | `SCAN_TRIGGER_SECRET` | pour les scans planifiés | secret partagé de `POST /api/v1/internal/run-scheduled-scans` |
 | `REAL_TRADING_ENABLED` | non | `true` active les ordres réels : manuels et robots automatiques autorisés par un mandat auto (désactivé par défaut) |

@@ -72,7 +72,7 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
 
-      # Facultatif : assistant IA. Chaîne de secours Gemini → OpenRouter → Mistral.
+      # Facultatif : assistant IA. Chaîne Gemini → OpenRouter → Mistral → Cohere.
       # Sans fournisseur joignable, le mode déterministe s'applique (réponse 200).
       - key: GEMINI_API_KEY
         sync: false
@@ -80,8 +80,26 @@ services:
         sync: false
       - key: MISTRAL_API_KEY
         sync: false
+      - key: COHERE_API_KEY
+        sync: false
       - key: AI_PROVIDER_ORDER
-        value: "gemini,openrouter,mistral"
+        value: "gemini,openrouter,mistral,cohere"
+
+      # Facultatif : veille crypto. Chaîne de secours de fournisseurs de news.
+      - key: NEWSDATA_API_KEY
+        sync: false
+      - key: APITUBE_API_KEY
+        sync: false
+      - key: CURRENTS_API_KEY
+        sync: false
+      - key: THENEWSAPI_API_KEY
+        sync: false
+      - key: NEWSAPI_KEY
+        sync: false
+      - key: FINNHUB_API_KEY
+        sync: false
+      - key: NEWS_PROVIDER_ORDER
+        value: "newsdata,apitube,currents,thenews,newsapi,finnhub"
 
       # Abonnement mensuel et paiement NOWPayments.
       - key: SUBSCRIPTION_PRICE_USD

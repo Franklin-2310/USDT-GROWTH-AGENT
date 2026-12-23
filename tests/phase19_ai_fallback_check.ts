@@ -39,7 +39,7 @@ interface MockServer {
   close: () => Promise<void>;
 }
 
-async function startMock(status: number, content: string): Promise<MockServer> {
+async function startMock(status: number, content: string, format: 'openai' | 'cohere' = 'openai'): Promise<MockServer> {
   let calls = 0;
   const authorizations: string[] = [];
   const server = http.createServer((req, res) => {
@@ -48,10 +48,12 @@ async function startMock(status: number, content: string): Promise<MockServer> {
       calls += 1;
       authorizations.push(String(req.headers.authorization ?? ''));
       res.writeHead(status, { 'Content-Type': 'application/json' });
-      if (status === 200) {
-        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }));
-      } else {
+      if (status !== 200) {
         res.end(JSON.stringify({ error: { message: 'simulated failure' } }));
+      } else if (format === 'cohere') {
+        res.end(JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: content }] } }));
+      } else {
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }));
       }
     });
   });
@@ -77,6 +79,9 @@ const ENV_KEYS = [
   'MISTRAL_API_KEY',
   'MISTRAL_MODEL',
   'MISTRAL_API_URL',
+  'COHERE_API_KEY',
+  'COHERE_MODEL',
+  'COHERE_API_URL',
 ];
 const envBackup = new Map<string, string | undefined>();
 for (const key of ENV_KEYS) envBackup.set(key, process.env[key]);
@@ -98,13 +103,13 @@ async function main(): Promise<void> {
   console.log('== Configuration de la chaîne ==');
 
   for (const key of ENV_KEYS) delete process.env[key];
-  check('ordre par défaut', getAiProviderOrder().join(',') === 'gemini,openrouter,mistral');
+  check('ordre par défaut', getAiProviderOrder().join(',') === 'gemini,openrouter,mistral,cohere');
   check('aucun fournisseur configuré', !isAssistantConfigured());
 
   process.env.AI_PROVIDER_ORDER = 'mistral, inconnu, openrouter,mistral';
   check('ordre personnalisé filtré et dédoublonné', getAiProviderOrder().join(',') === 'mistral,openrouter');
   process.env.AI_PROVIDER_ORDER = 'inexistant';
-  check('ordre invalide → ordre par défaut', getAiProviderOrder().join(',') === 'gemini,openrouter,mistral');
+  check('ordre invalide → ordre par défaut', getAiProviderOrder().join(',') === 'gemini,openrouter,mistral,cohere');
   delete process.env.AI_PROVIDER_ORDER;
 
   console.log('\n== Bascule vers le fournisseur de secours ==');
@@ -183,14 +188,43 @@ async function main(): Promise<void> {
   check('Gemini sans clé ignoré', skipped.attempts[0].outcome === 'NOT_CONFIGURED');
   check('Mistral prend le relais', skipped.result.provider === 'mistral');
 
+  console.log('\n== Cohere en dernier secours ==');
+
+  const mistralStillDown = await startMock(503, '');
+  const cohereUp = await startMock(200, 'Réponse de secours Cohere', 'cohere');
+  process.env.AI_PROVIDER_ORDER = 'openrouter,mistral,cohere';
+  process.env.OPENROUTER_API_URL = openrouterDown.url;
+  process.env.MISTRAL_API_URL = mistralStillDown.url;
+  process.env.COHERE_API_KEY = 'test-cohere-key';
+  process.env.COHERE_API_URL = cohereUp.url;
+  resetAiProviderState();
+  const withCohere = await runAssistantCompletion(request);
+  check('OpenRouter et Mistral en échec → Cohere répond', withCohere.result.provider === 'cohere' && withCohere.result.answer === 'Réponse de secours Cohere');
+  check(
+    'tentatives OpenRouter, Mistral puis Cohere',
+    withCohere.attempts.map((a) => a.outcome).join(',') === 'ERROR,ERROR,SUCCESS'
+  );
+  check('clé Cohere envoyée en Bearer', cohereUp.authorizations()[0] === 'Bearer test-cohere-key');
+
   console.log('\n== Rédaction des journaux ==');
 
   delete process.env.OPENROUTER_API_KEY;
   delete process.env.MISTRAL_API_KEY;
   check('clé OpenRouter masquée', redactForLog('sk-or-v1-abcdefgh12345678').includes('[_cle]'));
   check('clé Mistral masquée', redactForLog('mstrl_abcdefgh12345678').includes('[_cle]'));
+  process.env.COHERE_API_KEY = 'cohere-test-secret-value-1234';
+  check('clé Cohere masquée', redactForLog('cohere-test-secret-value-1234').includes('[COHERE_API_KEY]'));
+  check('diagnostic Cohere sans clé', !JSON.stringify(getAiProviderStatus()).includes('test-cohere-key'));
+  delete process.env.COHERE_API_KEY;
 
-  await Promise.all([openrouterDown.close(), mistralUp.close(), openrouterFail.close(), mistralFail.close()]);
+  await Promise.all([
+    openrouterDown.close(),
+    mistralUp.close(),
+    openrouterFail.close(),
+    mistralFail.close(),
+    mistralStillDown.close(),
+    cohereUp.close(),
+  ]);
 
   for (const key of ENV_KEYS) {
     const value = envBackup.get(key);

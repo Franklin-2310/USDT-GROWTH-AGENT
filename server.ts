@@ -171,6 +171,7 @@ import {
   runResearchAssistant,
 } from './server/gemini.ts';
 import { getAiProviderStatus } from './server/aiProviders.ts';
+import { collectNews, getNewsProviderStatus, isNewsConfigured } from './server/news.ts';
 import {
   applyNowpaymentsIpn,
   BillingError,
@@ -324,6 +325,8 @@ function getSecurityReadiness() {
     geminiConfigured: isGeminiConfigured(),
     assistantConfigured: isAssistantConfigured(),
     aiProviders: getAiProviderStatus(),
+    newsConfigured: isNewsConfigured(),
+    newsProviders: getNewsProviderStatus(),
   };
 }
 
@@ -6230,6 +6233,27 @@ app.post('/api/v1/risk/scan', requireAuth, (req: AuthedRequest, res: Response) =
   res.json({ result });
 });
 
+// Veille crypto (phase 20) : lecture gratuite, sans abonnement. La chaîne de
+// fournisseurs de news est en secours automatique ; en cas d'échec total, la
+// route renvoie une liste vide au lieu d'une erreur 5xx.
+app.get('/api/v1/news', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const raw = typeof req.query.q === 'string' ? req.query.q : 'crypto';
+  const query = raw.trim().slice(0, 80) || 'crypto';
+  try {
+    const report = await collectNews(query);
+    res.json({
+      query: report.query,
+      collectedAtUtc: report.collectedAtUtc,
+      provider: report.provider,
+      articles: report.articles,
+      sources: report.attempts.map((a) => ({ provider: a.provider, outcome: a.outcome })),
+    });
+  } catch (error) {
+    logError('news:route', error);
+    res.json({ query, collectedAtUtc: new Date().toISOString(), provider: null, articles: [], sources: [] });
+  }
+});
+
 app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res: Response) => {
   const { question } = req.body ?? {};
   if (typeof question !== 'string' || !question.trim()) {
@@ -6260,6 +6284,16 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
       return;
     }
 
+    // Contexte news récent, borné à 4 s et jamais bloquant : si la veille
+    // échoue ou dépasse le délai, l'assistant répond avec le reste du contexte.
+    let news: Awaited<ReturnType<typeof collectNews>>['articles'] = [];
+    try {
+      const report = await collectNews('crypto', { totalBudgetMs: 4_000 });
+      news = report.articles;
+    } catch (error) {
+      logError('assistant:news', error);
+    }
+
     const result = await runResearchAssistant({
       question: question.trim().slice(0, 1000),
       language: req.user!.language,
@@ -6267,6 +6301,7 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
       portfolio,
       opportunities,
       reports: store.reports.filter((r) => !r.userId || r.userId === req.user!.id),
+      news,
     });
     // Les détails internes des tentatives restent côté serveur.
     const { attempts: _attempts, ...payload } = result;

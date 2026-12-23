@@ -13,7 +13,7 @@
 
 import { logError } from './logSafety.ts';
 
-export type OutboundProvider = 'brevo' | 'resend' | 'telegram' | 'gemini' | 'openrouter' | 'mistral' | 'market';
+export type OutboundProvider = 'brevo' | 'resend' | 'telegram' | 'gemini' | 'openrouter' | 'mistral' | 'cohere' | 'market' | 'news';
 
 interface ProviderPolicy {
   /** Intervalle minimal entre deux départs d'appel. */
@@ -40,8 +40,12 @@ const POLICIES: Record<OutboundProvider, ProviderPolicy> = {
   // nouvel essai, donc une seule tentative par fournisseur.
   openrouter: { minIntervalMs: 400, maxAttempts: 1, baseDelayMs: 2_000 },
   mistral: { minIntervalMs: 300, maxAttempts: 1, baseDelayMs: 1_500 },
+  cohere: { minIntervalMs: 300, maxAttempts: 1, baseDelayMs: 1_500 },
   // Binance : 1200 requêtes/minute par IP, et les bougies sont cachées 60 s.
   market: { minIntervalMs: 120, maxAttempts: 2, baseDelayMs: 600 },
+  // API de news : une seule tentative, la chaîne de fournisseurs sert de
+  // secours et les résultats sont cachés 10 min par requête.
+  news: { minIntervalMs: 300, maxAttempts: 1, baseDelayMs: 1_000 },
 };
 
 interface ProviderState {

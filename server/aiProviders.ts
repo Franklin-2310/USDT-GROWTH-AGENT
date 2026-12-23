@@ -1,7 +1,8 @@
 /**
- * Fournisseurs IA de l'assistant (phase 19).
+ * Fournisseurs IA de l'assistant (phases 19 et 20).
  *
- * Chaîne ordonnée : Gemini, puis OpenRouter, puis Mistral (réglable via
+ * Chaîne ordonnée : Gemini, puis OpenRouter, puis Mistral, puis Cohere
+ * (réglable via
  * `AI_PROVIDER_ORDER`). Si un fournisseur échoue (délai dépassé, HTTP 429/5xx,
  * clé refusée), le suivant est essayé. Un fournisseur en échec est mis en
  * veille (`AI_PROVIDER_COOLDOWN_SEC`, 60 s par défaut ; 5 min pour une erreur
@@ -15,7 +16,7 @@ import { GoogleGenAI } from '@google/genai';
 import { outboundFetch, withOutboundSlot } from './outbound.ts';
 import { logError } from './logSafety.ts';
 
-export type AiProviderName = 'gemini' | 'openrouter' | 'mistral';
+export type AiProviderName = 'gemini' | 'openrouter' | 'mistral' | 'cohere';
 
 export interface AiCompletionRequest {
   systemInstruction: string;
@@ -59,10 +60,10 @@ class AiProviderError extends Error {
   }
 }
 
-const DEFAULT_ORDER: AiProviderName[] = ['gemini', 'openrouter', 'mistral'];
+const DEFAULT_ORDER: AiProviderName[] = ['gemini', 'openrouter', 'mistral', 'cohere'];
 
 function isProviderName(value: string): value is AiProviderName {
-  return value === 'gemini' || value === 'openrouter' || value === 'mistral';
+  return value === 'gemini' || value === 'openrouter' || value === 'mistral' || value === 'cohere';
 }
 
 export function getAiProviderOrder(env: NodeJS.ProcessEnv = process.env): AiProviderName[] {
@@ -119,6 +120,16 @@ export function getProviderConfig(provider: AiProviderName, env: NodeJS.ProcessE
         model: env.MISTRAL_MODEL?.trim() || 'mistral-small-latest',
         apiKey,
         apiUrl: (env.MISTRAL_API_URL?.trim() || 'https://api.mistral.ai/v1').replace(/\/$/, ''),
+      };
+    }
+    case 'cohere': {
+      const apiKey = env.COHERE_API_KEY?.trim() || '';
+      return {
+        provider,
+        configured: apiKey.length > 0,
+        model: env.COHERE_MODEL?.trim() || 'command-a-03-2025',
+        apiKey,
+        apiUrl: (env.COHERE_API_URL?.trim() || 'https://api.cohere.com').replace(/\/$/, ''),
       };
     }
   }
@@ -314,6 +325,56 @@ async function callOpenAiCompatible(
   return { answer, model: config.model, provider: config.provider };
 }
 
+async function callCohere(
+  config: ProviderConfig,
+  request: AiCompletionRequest,
+  env: NodeJS.ProcessEnv
+): Promise<AiCompletionResult> {
+  const timeout = providerTimeoutMs(env);
+  const url = `${config.apiUrl}/v2/chat`;
+  const res = await outboundFetch(
+    'cohere',
+    url,
+    () => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages: [
+          { role: 'system', content: request.systemInstruction },
+          { role: 'user', content: request.prompt },
+        ],
+        temperature: 0.2,
+        max_tokens: 1200,
+      }),
+      signal: AbortSignal.timeout(timeout),
+    }),
+    { maxAttempts: 1 }
+  );
+
+  if (!res.ok) {
+    const longCooldown = res.status === 401 || res.status === 402 || res.status === 403;
+    throw new AiProviderError('cohere', `HTTP ${res.status}`, res.status, longCooldown);
+  }
+
+  const rawText = await res.text().catch(() => '');
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    parsed = null;
+  }
+  // Réponse v2 : { message: { role: 'assistant', content: [{ type: 'text', text }] } }.
+  const answer = extractChatContent(parsed?.message);
+  if (!answer) {
+    throw new AiProviderError('cohere', 'réponse vide du modèle', undefined, false);
+  }
+  return { answer, model: config.model, provider: 'cohere' };
+}
+
 /**
  * Interroge les fournisseurs dans l'ordre configuré jusqu'au premier succès.
  * Lève `AllAiProvidersFailedError` quand aucun n'aboutit.
@@ -345,7 +406,9 @@ export async function runAssistantCompletion(
       const result =
         provider === 'gemini'
           ? await callGemini(config, request, env)
-          : await callOpenAiCompatible(config, request, env);
+          : provider === 'cohere'
+            ? await callCohere(config, request, env)
+            : await callOpenAiCompatible(config, request, env);
       health.set(provider, { consecutiveFailures: 0, openUntil: 0, lastError: null });
       attempts.push({ provider, outcome: 'SUCCESS', detail: `modèle ${result.model}` });
       return { result, attempts };

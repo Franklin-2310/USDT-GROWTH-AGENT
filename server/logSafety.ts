@@ -10,7 +10,7 @@
 
 const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
-const KNOWN_KEY_RE = /\b(xkeysib|xkeyssib|xsmtpsib|re_|sk-or-|sk_|pk_|ghp_|whsec_|mstrl_)[A-Za-z0-9_-]{6,}/gi;
+const KNOWN_KEY_RE = /\b(xkeysib|xkeyssib|xsmtpsib|re_|sk-or-|sk_|pk_|ghp_|whsec_|mstrl_|api_live_|pub_)[A-Za-z0-9_-]{6,}/gi;
 const LONG_HEX_RE = /\b[a-f0-9]{32,}\b/gi;
 const LONG_B64_RE = /\b[A-Za-z0-9+/_-]{40,}={0,2}\b/g;
 
@@ -25,6 +25,13 @@ const ENV_SECRET_NAMES = [
   'GEMINI_API_KEY',
   'OPENROUTER_API_KEY',
   'MISTRAL_API_KEY',
+  'COHERE_API_KEY',
+  'NEWSDATA_API_KEY',
+  'APITUBE_API_KEY',
+  'CURRENTS_API_KEY',
+  'THENEWSAPI_API_KEY',
+  'NEWSAPI_KEY',
+  'FINNHUB_API_KEY',
   'SESSION_SECRET',
   'ENVELOPE_MASTER_KEY',
   'SCAN_TRIGGER_SECRET',

@@ -1,4 +1,5 @@
 import type { JobRunReport, Opportunity, PortfolioSummary } from '../src/types/domain.ts';
+import type { NewsArticle } from './news.ts';
 import {
   AllAiProvidersFailedError,
   isAssistantConfigured,
@@ -35,6 +36,7 @@ export async function runResearchAssistant(params: {
   portfolio: PortfolioSummary;
   opportunities: Opportunity[];
   reports: JobRunReport[];
+  news?: NewsArticle[];
 }): Promise<AssistantAnswer> {
   const groundedContext = {
     referenceDateUtc: new Date().toISOString(),
@@ -76,6 +78,13 @@ export async function runResearchAssistant(params: {
       sourcesFailed: r.sourcesFailed,
       summaryText: r.summaryText,
     })),
+    recentNews: (params.news ?? []).slice(0, 6).map((n) => ({
+      title: n.title,
+      source: n.source,
+      publishedAtUtc: n.publishedAtUtc,
+      url: n.url,
+      description: n.description,
+    })),
   };
 
   const langNames: Record<'fr' | 'en' | 'es' | 'pt' | 'ar', string> = {
@@ -92,7 +101,8 @@ Strict rules:
 2. Explicitly cite sources (sourceName, officialUrl, capturedAtUtc) and state when entries are DEMO.
 3. Highlight uncertainties, KYC/country conditions, and NEVER state assumptions as facts.
 4. Make no yield promises and remind that transfers are non-custodial.
-5. Respond concisely and clearly in ${langNames[params.language] || 'French'}.`;
+5. Respond concisely and clearly in ${langNames[params.language] || 'French'}.
+6. Recent news items come from external news providers and are unverified leads. Cite the source and publication date, and never present them as verified facts.`;
 
   const prompt = `Contexte persisté vérifié :\n${JSON.stringify(groundedContext, null, 2)}\n\nQuestion utilisateur :\n${params.question}`;
 
