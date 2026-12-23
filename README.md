@@ -52,14 +52,14 @@ Renseigner ensuite `.env` :
 | `MARKET_DATA_DISABLED` | facultatif | `true` force le repli synthétique des bougies |
 | `SCAN_TRIGGER_SECRET` | pour les scans planifiés | secret partagé de `POST /api/v1/internal/run-scheduled-scans` |
 | `REAL_TRADING_ENABLED` | non | `true` active les ordres réels : manuels et robots automatiques autorisés par un mandat auto (désactivé par défaut) |
-| `REAL_MAX_ORDER_USDT` / `REAL_MAX_DAILY_USDT` | non | plafonds serveur par ordre (défaut 50) et par jour (défaut 200) |
-| `REAL_MAX_ORDERS_PER_DAY` / `REAL_MANDATE_HOURS` | non | ordres réels max par jour (défaut 5) et durée du mandat (défaut 8 h) |
+| `REAL_MAX_ORDER_USDT` / `REAL_MAX_DAILY_USDT` | non | plafonds serveur par ordre (défaut 100) et par jour (défaut 500) ; bornés par le plan (Pro 50/200, VIP 100/500) |
+| `REAL_MAX_ORDERS_PER_DAY` / `REAL_MANDATE_HOURS` | non | ordres réels max par jour (défaut 10, bornés par le plan) et durée du mandat (défaut 8 h) |
 | `APP_URL` | oui | URL publique (liens d'e-mail, canonical) |
 | `DATABASE_URL` | oui en prod | PostgreSQL (Neon) ; sans elle, mode mémoire volatile |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | recommandé | rate limiting distribué ; sinon compteur mémoire local |
 | `DATABASE_POOL_MAX` | non | défaut `5` |
 | `PORT` | non | défaut `3000` |
-| `SUBSCRIPTION_PRICE_USD` / `SUBSCRIPTION_DAYS` | non | prix (défaut 19 USD) et durée (défaut 30 jours) de l'abonnement mensuel |
+| `SUBSCRIPTION_PRICE_USD` / `SUBSCRIPTION_PRICE_VIP_USD` / `SUBSCRIPTION_DAYS` | non | prix des plans Pro (défaut 19 USD) et VIP (défaut 59 USD), durée d'une période (défaut 30 jours) |
 | `NOWPAYMENTS_API_KEY` | pour les paiements | clé API NOWPayments (création des factures) |
 | `NOWPAYMENTS_IPN_SECRET` | pour les paiements | secret de signature des notifications IPN NOWPayments |
 | `NOWPAYMENTS_PAY_CURRENCY` | non | crypto imposée (ex. `usdttrc20`) ; vide = choix par le client |

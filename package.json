@@ -49,7 +49,8 @@
     "test:phase17:e2e": "node tests/phase17_custody_evm_e2e_check.mjs",
     "test:phase18": "tsx tests/phase18_billing_check.ts",
     "test:phase19": "tsx tests/phase19_ai_fallback_check.ts",
-    "test:phase20": "tsx tests/phase20_news_check.ts"
+    "test:phase20": "tsx tests/phase20_news_check.ts",
+    "test:phase22": "tsx tests/phase22_plans_check.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

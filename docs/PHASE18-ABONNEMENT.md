@@ -1,25 +1,37 @@
-# Phase 18 — Abonnement mensuel et paiement NOWPayments
+# Phase 18 — Abonnements Free / Pro / VIP et paiement NOWPayments
 
-Accès payant : abonnement mensuel de 30 jours (prix configurable, défaut 19 USD).
-Les paiements sont reçus en cryptomonnaies via NOWPayments.
+Trois plans (proposition 2 « Progression ») :
 
-## Fonctionnalités payantes
+| Plan | Prix | Accès principal |
+| --- | --- | --- |
+| Free | 0 USD | simulation, 2 exchanges, 2 robots simulation, 5 scans/j, 10 backtests/j, news `crypto` seule, IA locale |
+| Pro | 19 USD / 30 j | 5 exchanges, 3 robots sim + 1 réel, 1 connexion réelle (50/200/5 USDT), 1 wallet en garde (registre), 20 scans/j, 20 backtests/j, 4 IA/j, 3 news/j |
+| VIP | 59 USD / 30 j | 10 exchanges, 10 robots sim + 5 réels, 3 connexions réelles (100/500/10 USDT), 3 wallets en garde dont EVM, 50 scans/j, 100 backtests/j, 12 IA/j, 12 news/j |
+
+Le plan effectif vient de l'abonnement actif. Sans abonnement actif : Free. Les anciens
+enregistrements `MONTHLY` sont lus comme Pro. Un compte DEMO reste en Free et ne peut pas
+s'abonner. Les compteurs IA et news sont journaliers (UTC) et persistés ; les scans et
+backtests sont comptés depuis les rapports et backtests stockés.
+
+## Fonctionnalités payantes (Pro ou VIP)
 
 Un abonnement actif est requis pour :
 
 - le trading réel : connecter une clé réelle, armer un mandat (manuel ou auto), envoyer un ordre réel ;
-- les robots en mode `REAL` : démarrage, ticks manuels et ticks du cron ;
-- l'ouverture d'un nouveau wallet en garde (interne ou EVM).
+- les robots en mode `REAL` ;
+- l'ouverture d'un wallet en garde : 1 wallet registre en Pro, jusqu'à 3 wallets dont EVM en VIP ;
+- l'IA avec fournisseur (Pro : 4/j, VIP : 12/j) et les recherches news personnalisées (Pro : 3/j, VIP : 12/j).
 
-Restent toujours accessibles sans abonnement : consultation, opportunités, simulateur de
-capital, backtests, robots en simulation, transferts, retrait des fonds d'un wallet en garde
-existant, désarmement et arrêt d'urgence du trading réel.
+Restent toujours accessibles : consultation, opportunités, simulateur de capital,
+backtests (dans la limite du plan), robots en simulation (dans la limite du plan), transferts,
+retrait des fonds d'un wallet en garde existant, désarmement et arrêt d'urgence du trading réel.
 
 ## Configuration (Render)
 
 | Variable | Rôle |
 | --- | --- |
-| `SUBSCRIPTION_PRICE_USD` | prix en USD (défaut `19`) |
+| `SUBSCRIPTION_PRICE_USD` | prix du plan Pro en USD (défaut `19`) |
+| `SUBSCRIPTION_PRICE_VIP_USD` | prix du plan VIP en USD (défaut `59`) |
 | `SUBSCRIPTION_DAYS` | durée d'une période en jours (défaut `30`) |
 | `NOWPAYMENTS_API_KEY` | clé API NOWPayments (Settings → API keys) |
 | `NOWPAYMENTS_IPN_SECRET` | secret IPN (Settings → IPN) |
@@ -35,7 +47,7 @@ Les autres fonctionnalités ne changent pas.
 | Méthode | Route | Accès | Rôle |
 | --- | --- | --- | --- |
 | GET | `/api/v1/billing` | session | statut, tarif, fin de période, 12 derniers paiements |
-| POST | `/api/v1/billing/checkout` | session | crée (ou réutilise 15 min) une facture NOWPayments et renvoie `invoiceUrl` |
+| POST | `/api/v1/billing/checkout` | session | corps `{ "plan": "PRO" \| "VIP" }` (défaut `PRO`) ; crée (ou réutilise 15 min) une facture NOWPayments et renvoie `invoiceUrl` |
 | POST | `/api/v1/billing/nowpayments/ipn` | signature HMAC | notification de paiement NOWPayments |
 
 L'URL de retour (callback IPN) envoyée à NOWPayments est
