@@ -135,7 +135,9 @@ function parsePositiveInt(raw: string | undefined, fallback: number, min: number
 }
 
 function providerTimeoutMs(env: NodeJS.ProcessEnv): number {
-  return parsePositiveInt(env.AI_PROVIDER_TIMEOUT_MS, 15_000, 1_000, 60_000);
+  // Gemini peut dépasser 10 s sur un petit prompt (raisonnement interne) :
+  // 25 s évite un faux dépassement avant de basculer vers le secours.
+  return parsePositiveInt(env.AI_PROVIDER_TIMEOUT_MS, 25_000, 1_000, 60_000);
 }
 
 function providerCooldownMs(env: NodeJS.ProcessEnv): number {

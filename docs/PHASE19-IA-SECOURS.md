@@ -7,7 +7,7 @@ L'assistant `/api/v1/assistant/query` ne dépend plus d'un seul fournisseur.
 1. Les fournisseurs sont essayés dans l'ordre de `AI_PROVIDER_ORDER`
    (défaut : `gemini,openrouter,mistral`).
 2. Un fournisseur sans clé est ignoré.
-3. Chaque appel a un délai maximal (`AI_PROVIDER_TIMEOUT_MS`, défaut 15 s).
+3. Chaque appel a un délai maximal (`AI_PROVIDER_TIMEOUT_MS`, défaut 25 s).
 4. Si un fournisseur échoue (délai, HTTP 429/5xx, clé refusée), le suivant est essayé.
 5. Le fournisseur en échec est mis en veille (`AI_PROVIDER_COOLDOWN_SEC`, défaut 60 s ;
    5 min pour HTTP 401/402/403). Les requêtes suivantes ne le retentent pas pendant la veille.
@@ -23,7 +23,7 @@ L'assistant `/api/v1/assistant/query` ne dépend plus d'un seul fournisseur.
 | `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | vide / `z-ai/glm-5.3:free` | secours 1 ; le compte gratuit n'a accès qu'aux modèles `:free` |
 | `MISTRAL_API_KEY` / `MISTRAL_MODEL` | vide / `mistral-small-latest` | secours 2 ; le compte Mistral doit avoir un budget API actif |
 | `AI_PROVIDER_ORDER` | `gemini,openrouter,mistral` | ordre d'essai |
-| `AI_PROVIDER_TIMEOUT_MS` | `15000` | délai maximal par fournisseur (1 000 à 60 000) |
+| `AI_PROVIDER_TIMEOUT_MS` | `25000` | délai maximal par fournisseur (1 000 à 60 000) |
 | `AI_PROVIDER_COOLDOWN_SEC` | `60` | veille après échec (5 à 3 600) |
 
 ## Diagnostic
