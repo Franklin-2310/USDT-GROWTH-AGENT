@@ -46,7 +46,8 @@
     "secrets:staged": "node scripts/secrets-scan.mjs staged",
     "hooks:install": "git config core.hooksPath .githooks",
     "test:phase17": "tsx tests/phase17_custody_evm_check.ts",
-    "test:phase17:e2e": "node tests/phase17_custody_evm_e2e_check.mjs"
+    "test:phase17:e2e": "node tests/phase17_custody_evm_e2e_check.mjs",
+    "test:phase18": "tsx tests/phase18_billing_check.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

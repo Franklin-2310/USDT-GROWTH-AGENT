@@ -420,6 +420,17 @@ Détail complet : [`docs/PHASE17-CUSTODY-EVM.md`](./docs/PHASE17-CUSTODY-EVM.md)
 - [x] UI adaptée (ouverture EVM, adresse on-chain, synchronisation, badge « GARDE EVM », attente opérateur)
 - [x] Recette : 28 contrôles unitaires, 29 contrôles HTTP avec RPC simulé, phase 16 rejouée (18 + 28)
 
+## Phase 18 (abonnement) — Abonnement mensuel et paiement NOWPayments (faite)
+
+Détail complet : [`docs/PHASE18-ABONNEMENT.md`](./docs/PHASE18-ABONNEMENT.md).
+
+- [x] Module `server/billing.ts` : tarif et durée configurables (défaut 19 USD / 30 jours), factures NOWPayments, vérification HMAC-SHA512 des IPN, activation idempotente après `finished`, contrôle montant/devise
+- [x] Routes `/api/v1/billing`, `/api/v1/billing/checkout`, `/api/v1/billing/nowpayments/ipn` (hors session, signature vérifiée)
+- [x] Fonctionnalités payantes : trading réel (connexion, mandat, ordres), robots en mode REAL (démarrage, tick manuel et cron), ouverture d’un wallet en garde
+- [x] Écran « Abonnement mensuel » dans Paramètres : statut, tarif, fin de période, paiements récents, bouton de paiement
+- [x] Export RGPD et suppression de compte étendus aux abonnements et paiements
+- [x] Recette : 31 contrôles unitaires (`npm run test:phase18`)
+
 ## Phase 9 — Après la mise en ligne
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)

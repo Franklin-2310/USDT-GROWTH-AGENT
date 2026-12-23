@@ -75,3 +75,15 @@ services:
       # Facultatif : assistant IA. Sans clé, le mode déterministe s'applique.
       - key: GEMINI_API_KEY
         sync: false
+
+      # Abonnement mensuel et paiement NOWPayments.
+      - key: SUBSCRIPTION_PRICE_USD
+        value: "19"
+      - key: SUBSCRIPTION_DAYS
+        value: "30"
+      - key: NOWPAYMENTS_API_KEY
+        sync: false
+      - key: NOWPAYMENTS_IPN_SECRET
+        sync: false
+      - key: NOWPAYMENTS_PAY_CURRENCY
+        sync: false

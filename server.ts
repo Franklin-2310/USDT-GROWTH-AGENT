@@ -169,6 +169,15 @@ import {
   isGeminiConfigured,
   runResearchAssistant,
 } from './server/gemini.ts';
+import {
+  applyNowpaymentsIpn,
+  BillingError,
+  createNowpaymentsInvoice,
+  getBillingConfig,
+  getSubscriptionView,
+  isSubscriptionActive,
+  verifyNowpaymentsSignature,
+} from './server/billing.ts';
 import type {
   BotRealAutoInfo,
   BotRun,
@@ -365,7 +374,15 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   }
   next();
 });
-app.use(express.json({ limit: JSON_BODY_LIMIT }));
+app.use(
+  express.json({
+    limit: JSON_BODY_LIMIT,
+    // Conserve le corps brut pour vérifier la signature HMAC du webhook NOWPayments.
+    verify: (req, _res, buf) => {
+      (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  })
+);
 
 // Phase 6 : identifiant de requête, latence, journal JSON et métriques.
 app.use(requestTelemetry);
@@ -1533,6 +1550,8 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.paperOrders = store.paperOrders.filter((x) => x.userId !== uid);
   store.alerts = store.alerts.filter((x) => x.userId !== uid);
   store.reports = store.reports.filter((x) => x.userId !== uid);
+  store.subscriptions = store.subscriptions.filter((x) => x.userId !== uid);
+  store.payments = store.payments.filter((x) => x.userId !== uid);
   store.auditEvents = store.auditEvents.filter((x) => x.userId !== uid);
   saveStore();
   clearSessionCookie(req, res);
@@ -1553,6 +1572,12 @@ app.use('/api/v1', (req: Request, res: Response, next: NextFunction) => {
   // Webhook Brevo : authentifié par jeton partagé dans son propre gestionnaire
   // (Brevo n'a pas de session). Doit rester avant la garde d'authentification.
   if (req.method === 'POST' && req.path === '/webhooks/brevo') {
+    next();
+    return;
+  }
+  // Notification IPN NOWPayments : authentifiée par signature HMAC-SHA512
+  // vérifiée dans son propre gestionnaire (NOWPayments n'a pas de session).
+  if (req.method === 'POST' && req.path === '/billing/nowpayments/ipn') {
     next();
     return;
   }
@@ -2334,6 +2359,99 @@ app.delete('/api/v1/exchanges/:id', requireAuth, requireVerifiedEmail, (req: Aut
 });
 
 // ==========================================
+// ABONNEMENT MENSUEL & PAIEMENT NOWPAYMENTS
+// ==========================================
+// Fonctionnalités payantes : trading réel (connexion, mandat, ordres),
+// robots en mode REAL et ouverture d'un wallet en garde. La consultation, la
+// simulation et la sortie des fonds restent toujours accessibles.
+function requireActiveSubscription(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentification requise.' });
+    return;
+  }
+  if (!isSubscriptionActive(req.user.id)) {
+    res.status(403).json({
+      code: 'SUBSCRIPTION_REQUIRED',
+      error: 'Un abonnement mensuel actif est requis pour cette fonctionnalité. Activez-le dans Paramètres → Abonnement.',
+      subscription: getSubscriptionView(req.user),
+    });
+    return;
+  }
+  next();
+}
+
+app.get('/api/v1/billing', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(getSubscriptionView(req.user!));
+});
+
+app.post('/api/v1/billing/checkout', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  try {
+    const result = await createNowpaymentsInvoice({ user, baseUrl: getAppBaseUrl(req) });
+    appendAuditEvent(
+      user.id,
+      maskEmail(user.email),
+      'BILLING_INVOICE_CREATE',
+      'SUCCESS',
+      `Facture NOWPayments ${result.payment.id} · ${result.payment.amountUsd} USD · ${result.payment.periodDays} jours${result.reused ? ' (réutilisée)' : ''}`
+    );
+    res.status(result.reused ? 200 : 201).json({
+      payment: result.payment,
+      invoiceUrl: result.payment.invoiceUrl,
+      reused: result.reused,
+      subscription: getSubscriptionView(user),
+    });
+  } catch (error) {
+    if (error instanceof BillingError) {
+      if (error.code !== 'DEMO_SUBSCRIPTION_NOT_ALLOWED') {
+        appendAuditEvent(user.id, maskEmail(user.email), 'BILLING_INVOICE_CREATE', 'REJECTED', `${error.code}: ${error.message}`);
+      }
+      res.status(error.httpStatus).json({ code: error.code, error: error.message });
+      return;
+    }
+    logError('billing:checkout', error);
+    res.status(500).json({ code: 'BILLING_ERROR', error: 'Création de la facture impossible.' });
+  }
+});
+
+// IPN NOWPayments : route machine à machine, hors session, signature HMAC-SHA512.
+// Toujours répondre 200 après traitement d'une notification signée valide, pour
+// éviter les renvois en boucle. Les doublons sont idempotents.
+app.post('/api/v1/billing/nowpayments/ipn', (req: Request, res: Response) => {
+  const secret = process.env.NOWPAYMENTS_IPN_SECRET?.trim() || '';
+  if (secret.length < 8) {
+    res.status(503).json({ error: 'NOWPAYMENTS_IPN_SECRET absent ou trop court.' });
+    return;
+  }
+  const rawSignature = req.headers['x-nowpayments-sig'];
+  const signature = Array.isArray(rawSignature) ? rawSignature[0] : String(rawSignature ?? '');
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ error: 'Corps IPN invalide.' });
+    return;
+  }
+  const rawBody = (req as Request & { rawBody?: string }).rawBody ?? null;
+  if (!verifyNowpaymentsSignature({ rawBody, body, signature, secret })) {
+    logEvent('warn', 'billing_ipn_bad_signature', {});
+    res.status(401).json({ error: 'Signature IPN invalide.' });
+    return;
+  }
+  const result = applyNowpaymentsIpn(body as Record<string, unknown>);
+  const billedUser = result.payment ? store.users.find((u) => u.id === result.payment!.userId) : undefined;
+  if (result.payment && billedUser) {
+    const actor = maskEmail(billedUser.email);
+    if (result.outcome === 'ACTIVATED') {
+      appendAuditEvent(billedUser.id, actor, 'BILLING_SUBSCRIPTION_ACTIVATED', 'SUCCESS', result.detail);
+    } else if (result.outcome === 'MISMATCH') {
+      appendAuditEvent(billedUser.id, actor, 'BILLING_IPN_MISMATCH', 'REJECTED', result.detail);
+    } else if (result.outcome === 'STATUS_UPDATED') {
+      appendAuditEvent(billedUser.id, actor, 'BILLING_IPN_STATUS', 'SUCCESS', result.detail);
+    }
+  }
+  res.json({ ok: true, outcome: result.outcome, activated: result.outcome === 'ACTIVATED' });
+});
+
+// ==========================================
 // PHASE 12 — PASSAGE AU RÉEL (ORDRES MANUELS UNIQUEMENT)
 // ==========================================
 function stripRealSecret(conn: (typeof store.realConnections)[number]) {
@@ -2362,14 +2480,18 @@ function pushRealAlert(
 
 function buildRealSnapshot(user: StoredUser): RealTradingSnapshot {
   const config = getRealTradingConfig();
+  const subscriptionActive = isSubscriptionActive(user.id);
   const disabledReason = user.isDemo
     ? 'Compte DEMO : le trading réel est interdit. Créez un compte réel vérifié.'
-    : config.enabled
-      ? null
-      : realTradingDisabledReason(config);
+    : !config.enabled
+      ? realTradingDisabledReason(config)
+      : !subscriptionActive
+        ? 'Abonnement mensuel inactif : activez l’abonnement dans Paramètres → Abonnement pour utiliser le trading réel.'
+        : null;
   return {
-    enabled: config.enabled && !user.isDemo,
+    enabled: config.enabled && !user.isDemo && subscriptionActive,
     disabledReason,
+    subscriptionActive,
     limits: {
       maxOrderUsdt: config.maxOrderUsdt,
       maxDailyUsdt: config.maxDailyUsdt,
@@ -2397,7 +2519,7 @@ app.get('/api/v1/real', requireAuth, (req: AuthedRequest, res: Response) => {
   res.json(buildRealSnapshot(req.user!));
 });
 
-app.post('/api/v1/real/connections/:provider/connect', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/real/connections/:provider/connect', requireAuth, requireVerifiedEmail, requireActiveSubscription, async (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const config = getRealTradingConfig();
   if (user.isDemo) {
@@ -2620,11 +2742,11 @@ function armRealMandate(req: AuthedRequest, res: Response, auto: boolean): void 
   res.json({ mandate, snapshot: buildRealSnapshot(user) });
 }
 
-app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/real/arm', requireAuth, requireVerifiedEmail, requireActiveSubscription, (req: AuthedRequest, res: Response) => {
   armRealMandate(req, res, false);
 });
 
-app.post('/api/v1/real/arm-auto', requireAuth, requireVerifiedEmail, (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/real/arm-auto', requireAuth, requireVerifiedEmail, requireActiveSubscription, (req: AuthedRequest, res: Response) => {
   armRealMandate(req, res, true);
 });
 
@@ -2649,7 +2771,7 @@ app.post('/api/v1/real/halt', requireAuth, requireVerifiedEmail, (req: AuthedReq
   res.json({ ok: true, changed, snapshot: buildRealSnapshot(user) });
 });
 
-app.post('/api/v1/real/orders', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
+app.post('/api/v1/real/orders', requireAuth, requireVerifiedEmail, requireActiveSubscription, async (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const config = getRealTradingConfig();
   if (user.isDemo) {
@@ -3102,6 +3224,14 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
       mode: mode === 'EVM' ? 'evm' : 'ledger',
       disclaimer: custodyDisclaimerFor(mode),
       ...(mode === 'EVM' ? { depositAddress: existing.address } : {}),
+    });
+    return;
+  }
+  if (!isSubscriptionActive(user.id)) {
+    res.status(403).json({
+      code: 'SUBSCRIPTION_REQUIRED',
+      error: 'Un abonnement mensuel actif est requis pour ouvrir un wallet en garde. Activez-le dans Paramètres → Abonnement.',
+      subscription: getSubscriptionView(user),
     });
     return;
   }
@@ -4402,7 +4532,9 @@ function botRealAutoInfo(user: StoredUser): BotRealAutoInfo {
   if (user.isDemo) reason = 'Compte DEMO : le trading réel est interdit.';
   else if (!config.enabled) reason = realTradingDisabledReason(config);
   else if (!user.emailVerified) reason = 'Confirmez votre adresse e-mail avant de démarrer un robot réel.';
-  else if (connections.length === 0) reason = 'Connectez une clé réelle (lecture + TRADE, sans retrait) dans l’onglet Trading réel.';
+  else if (!isSubscriptionActive(user.id)) {
+    reason = 'Abonnement mensuel inactif : activez l’abonnement dans Paramètres → Abonnement pour utiliser les robots réels.';
+  } else if (connections.length === 0) reason = 'Connectez une clé réelle (lecture + TRADE, sans retrait) dans l’onglet Trading réel.';
   else if (!activeAuto) {
     reason = `Armez le mandat « auto » dans l’onglet Trading réel (mot de passe + phrase « ${REAL_PHRASES.auto} »).`;
   }
@@ -4519,7 +4651,9 @@ async function executeBotTickForRun(
   if (isReal) {
     if (!user || user.isDemo) prepError = 'Compte DEMO : le trading réel est interdit.';
     else if (!config.enabled) prepError = realTradingDisabledReason(config);
-    else {
+    else if (!isSubscriptionActive(run.userId)) {
+      prepError = 'Abonnement mensuel inactif : renouvelez l’abonnement dans Paramètres → Abonnement.';
+    } else {
       conn = store.realConnections.find((c) => c.id === run.connectionId && c.userId === run.userId) ?? null;
       if (!conn) prepError = 'Connexion réelle introuvable pour ce robot.';
       else if (conn.status !== 'CONNECTED') prepError = `Connexion réelle indisponible (${conn.status}).`;
@@ -4768,6 +4902,14 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
       });
       return;
     }
+    if (!isSubscriptionActive(user.id)) {
+      res.status(403).json({
+        code: 'SUBSCRIPTION_REQUIRED',
+        error: 'Abonnement mensuel inactif : activez l’abonnement dans Paramètres → Abonnement pour démarrer un robot réel.',
+        subscription: getSubscriptionView(user),
+      });
+      return;
+    }
     const config = getRealTradingConfig();
     if (!config.enabled) {
       res.status(403).json({ error: realTradingDisabledReason(config), code: 'REAL_TRADING_DISABLED' });
@@ -4893,6 +5035,14 @@ app.post('/api/v1/bots/runs/:id/tick', requireAuth, async (req: AuthedRequest, r
   const run = store.botRuns[index];
   if (run.status !== 'RUNNING') {
     res.status(409).json({ error: 'Ce robot est arrêté.' });
+    return;
+  }
+  if ((run.executionMode ?? 'PAPER') === 'REAL' && !isSubscriptionActive(user.id)) {
+    res.status(403).json({
+      code: 'SUBSCRIPTION_REQUIRED',
+      error: 'Abonnement mensuel inactif : renouvelez l’abonnement dans Paramètres → Abonnement.',
+      subscription: getSubscriptionView(user),
+    });
     return;
   }
   const model = botModelById(run.modelId);
@@ -5304,6 +5454,7 @@ app.post('/api/v1/internal/bots/tick', async (req: Request, res: Response) => {
     if (!model) continue;
     const isReal = (run.executionMode ?? 'PAPER') === 'REAL';
     if (isReal && realProcessed >= 5) continue;
+    if (isReal && !isSubscriptionActive(run.userId)) continue;
     processed += 1;
     if (isReal) realProcessed += 1;
     const key = cacheKey(run.symbol, run.timeframe);
@@ -6151,6 +6302,8 @@ app.get('/api/v1/user/export.json', requireAuth, async (req: AuthedRequest, res:
     paperOrders: store.paperOrders.filter((p) => p.userId === uid),
     alerts: store.alerts.filter((a) => a.userId === uid),
     reports: store.reports.filter((r) => r.userId === uid),
+    subscriptions: store.subscriptions.filter((s) => s.userId === uid),
+    payments: store.payments.filter((p) => p.userId === uid),
     auditEvents: store.auditEvents.filter((a) => a.userId === uid),
     sessions: store.sessions
       .filter((s) => s.userId === uid)

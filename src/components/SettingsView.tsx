@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Download, Key, LogOut, Moon, Shield, Sun, Trash2 } from 'lucide-react';
+import { CheckCircle2, CreditCard, Download, Key, LogOut, Moon, RefreshCw, Shield, Sun, Trash2 } from 'lucide-react';
 import { apiFetch, downloadTextFile, formatDateTime, setAuthToken } from '../lib/api';
 import { getTranslations, SUPPORTED_LANGUAGES, type ThemeMode } from '../lib/i18n';
 import type {
@@ -8,6 +8,8 @@ import type {
   ReferenceCurrency,
   ScanFrequency,
   SessionInfo,
+  SubscriptionPaymentStatus,
+  SubscriptionView,
   UserProfile,
 } from '../types/domain';
 
@@ -41,6 +43,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [language, setLanguage] = useState<LanguageCode>(user.language);
   const [telegramHandle, setTelegramHandle] = useState(user.telegramHandle);
   const [telegramEnabled, setTelegramEnabled] = useState(user.telegramEnabled);
+
+  const [billing, setBilling] = useState<SubscriptionView | null>(null);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingError, setBillingError] = useState<string | null>(null);
+  const [billingNotice, setBillingNotice] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const flag = new URLSearchParams(window.location.search).get('billing');
+    if (flag === 'success') return 'Paiement revenu de NOWPayments. La confirmation peut prendre quelques secondes ; cliquez sur Actualiser si le statut n’est pas encore à jour.';
+    if (flag === 'cancel') return 'Paiement annulé. Aucun montant n’a été débité.';
+    return null;
+  });
 
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [securityStatus, setSecurityStatus] = useState<{
@@ -83,7 +96,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSessions(res.sessions);
   };
 
+  const loadBilling = async () => {
+    try {
+      const res = await apiFetch<SubscriptionView>('/api/v1/billing');
+      setBilling(res);
+      setBillingError(null);
+    } catch (err) {
+      setBillingError(err instanceof Error ? err.message : 'Chargement de l’abonnement impossible.');
+    }
+  };
+
+  const handleSubscribe = async () => {
+    setBillingBusy(true);
+    setBillingError(null);
+    try {
+      const res = await apiFetch<{ invoiceUrl?: string }>('/api/v1/billing/checkout', { method: 'POST' });
+      if (res.invoiceUrl) {
+        window.location.assign(res.invoiceUrl);
+        return;
+      }
+      setBillingError('Lien de paiement absent dans la réponse.');
+    } catch (err) {
+      setBillingError(err instanceof Error ? err.message : 'Création de la facture impossible.');
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
   useEffect(() => {
+    loadBilling().catch(() => {});
     loadSessions().catch(() => {});
     apiFetch<{ securityStatus?: typeof securityStatus }>('/api/v1/auth/me')
       .then((res) => {
@@ -333,6 +374,142 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {feedback.msg}
         </div>
       )}
+
+      {/* Abonnement mensuel */}
+      <div className="p-6 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[var(--text-primary)] flex items-center gap-2">
+              <CreditCard className="w-4 h-4 text-[var(--accent-secondary)]" />
+              <span>Abonnement mensuel</span>
+            </h2>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Accès au trading réel, aux robots réels et à l’ouverture d’un wallet en garde. La consultation, la simulation et la sortie des fonds restent gratuites.
+            </p>
+          </div>
+          {billing && (
+            <span
+              className={`text-xs font-semibold px-2 py-0.5 rounded-full border ${
+                billing.status === 'ACTIVE'
+                  ? 'text-[var(--status-confirmed)] border-[var(--status-confirmed)]'
+                  : billing.status === 'EXPIRED'
+                    ? 'text-[var(--status-pending)] border-[var(--status-pending)]'
+                    : 'text-[var(--text-muted)] border-[var(--border-subtle)]'
+              }`}
+            >
+              {billing.status === 'ACTIVE' ? 'ACTIF' : billing.status === 'EXPIRED' ? 'EXPIRÉ' : 'AUCUN'}
+            </span>
+          )}
+        </div>
+
+        {billingNotice && (
+          <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-xs text-[var(--text-secondary)]">
+            {billingNotice}
+          </div>
+        )}
+        {billingError && (
+          <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-800 dark:text-red-200">
+            {billingError}
+          </div>
+        )}
+
+        {billing ? (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <p className="text-[var(--text-muted)]">Tarif</p>
+                <p className="mt-1 font-semibold text-[var(--text-primary)]">
+                  {billing.priceUsd} USD · {billing.periodDays} jours
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <p className="text-[var(--text-muted)]">Fin de période</p>
+                <p className="mt-1 font-semibold text-[var(--text-primary)]">
+                  {billing.currentPeriodEndUtc ? formatDateTime(billing.currentPeriodEndUtc, user.timezone) : '—'}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <p className="text-[var(--text-muted)]">Jours restants</p>
+                <p className="mt-1 font-semibold text-[var(--text-primary)]">{billing.active ? billing.daysRemaining : 0}</p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSubscribe}
+                disabled={billingBusy || !billing.billingConfigured || user.isDemo}
+                className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-50"
+              >
+                <CreditCard className="w-4 h-4" />
+                <span>{billingBusy ? 'Redirection…' : billing.active ? 'Renouveler / prolonger' : 'Payer l’abonnement'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => loadBilling()}
+                disabled={billingBusy}
+                className="min-h-[44px] px-4 rounded-[10px] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-2 disabled:opacity-50"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Actualiser</span>
+              </button>
+            </div>
+
+            {!billing.billingConfigured && (
+              <p className="text-xs text-[var(--status-pending)]">
+                Paiement indisponible : NOWPayments n’est pas encore configuré (NOWPAYMENTS_API_KEY et NOWPAYMENTS_IPN_SECRET).
+              </p>
+            )}
+            {user.isDemo && (
+              <p className="text-xs text-[var(--text-muted)]">Compte DEMO : l’abonnement est réservé aux comptes réels vérifiés.</p>
+            )}
+
+            {billing.payments.length > 0 && (
+              <div className="space-y-1 text-xs">
+                <p className="font-semibold text-[var(--text-primary)]">Paiements récents</p>
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  {billing.payments.map((p) => {
+                    const labels: Record<SubscriptionPaymentStatus, string> = {
+                      PENDING: 'En attente',
+                      FINISHED: 'Payé',
+                      PARTIALLY_PAID: 'Montant partiel',
+                      FAILED: 'Échoué',
+                      REFUNDED: 'Remboursé',
+                      EXPIRED: 'Expiré',
+                      INVOICE_FAILED: 'Facture échouée',
+                      MISMATCH: 'À vérifier',
+                    };
+                    return (
+                      <div key={p.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[var(--text-secondary)]">
+                          <span>{formatDateTime(p.createdAtUtc, user.timezone)}</span>
+                          <span> · {p.amountUsd} USD · {p.periodDays} j</span>
+                          {p.creditedUntilUtc && (
+                            <span className="text-[var(--text-muted)]"> · actif jusqu’au {p.creditedUntilUtc.slice(0, 10)}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[var(--text-muted)]">{labels[p.status] ?? p.status}</span>
+                          {p.status === 'PENDING' && p.invoiceUrl && (
+                            <a
+                              href={p.invoiceUrl}
+                              className="text-[var(--accent-secondary)] underline"
+                            >
+                              Ouvrir la facture
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          <p className="text-xs text-[var(--text-muted)]">{billingError ? '' : 'Chargement…'}</p>
+        )}
+      </div>
 
       {/* Profile, Language, Theme & Preferences Form */}
       <form

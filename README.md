@@ -51,6 +51,11 @@ Renseigner ensuite `.env` :
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | recommandé | rate limiting distribué ; sinon compteur mémoire local |
 | `DATABASE_POOL_MAX` | non | défaut `5` |
 | `PORT` | non | défaut `3000` |
+| `SUBSCRIPTION_PRICE_USD` / `SUBSCRIPTION_DAYS` | non | prix (défaut 19 USD) et durée (défaut 30 jours) de l'abonnement mensuel |
+| `NOWPAYMENTS_API_KEY` | pour les paiements | clé API NOWPayments (création des factures) |
+| `NOWPAYMENTS_IPN_SECRET` | pour les paiements | secret de signature des notifications IPN NOWPayments |
+| `NOWPAYMENTS_PAY_CURRENCY` | non | crypto imposée (ex. `usdttrc20`) ; vide = choix par le client |
+| `NOWPAYMENTS_API_URL` | non | défaut `https://api.nowpayments.io/v1` |
 
 Génération d'un secret (une valeur différente par variable) :
 

@@ -85,6 +85,63 @@ export interface SessionInfo {
   isCurrent: boolean;
 }
 
+export type SubscriptionStatus = 'NONE' | 'ACTIVE' | 'EXPIRED';
+
+/** Abonnement mensuel d'un compte (projeté depuis les paiements confirmés). */
+export interface SubscriptionRecord {
+  id: string;
+  userId: string;
+  plan: 'MONTHLY';
+  startedAtUtc: string;
+  currentPeriodStartUtc: string;
+  currentPeriodEndUtc: string;
+  lastPaymentId: string | null;
+  updatedAtUtc: string;
+}
+
+export type SubscriptionPaymentStatus =
+  | 'PENDING'
+  | 'FINISHED'
+  | 'PARTIALLY_PAID'
+  | 'FAILED'
+  | 'REFUNDED'
+  | 'EXPIRED'
+  | 'INVOICE_FAILED'
+  | 'MISMATCH';
+
+export interface SubscriptionPayment {
+  id: string;
+  userId: string;
+  provider: 'NOWPAYMENTS';
+  plan: 'MONTHLY';
+  amountUsd: number;
+  periodDays: number;
+  status: SubscriptionPaymentStatus;
+  providerStatus: string | null;
+  providerInvoiceId: string | null;
+  providerPaymentId: string | null;
+  invoiceUrl: string | null;
+  payCurrency: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  paidAtUtc: string | null;
+  activatedAtUtc: string | null;
+  creditedUntilUtc: string | null;
+}
+
+export interface SubscriptionView {
+  plan: 'MONTHLY';
+  priceUsd: number;
+  periodDays: number;
+  status: SubscriptionStatus;
+  active: boolean;
+  currentPeriodStartUtc: string | null;
+  currentPeriodEndUtc: string | null;
+  daysRemaining: number;
+  billingConfigured: boolean;
+  payments: SubscriptionPayment[];
+}
+
 export interface ExchangeConnection {
   id: string;
   userId: string;
@@ -781,6 +838,7 @@ export interface RealOrder {
 export interface RealTradingSnapshot {
   enabled: boolean;
   disabledReason: string | null;
+  subscriptionActive?: boolean;
   limits: {
     maxOrderUsdt: number;
     maxDailyUsdt: number;

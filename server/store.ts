@@ -31,6 +31,8 @@ import type {
   RewardRecord,
   SessionInfo,
   SimulatedPosition,
+  SubscriptionPayment,
+  SubscriptionRecord,
   TransferIntent,
   UserProfile,
   WalletConnection,
@@ -145,6 +147,8 @@ export interface StoreState {
   paperOrders: PaperOrder[];
   alerts: AlertItem[];
   reports: JobRunReport[];
+  subscriptions: SubscriptionRecord[];
+  payments: SubscriptionPayment[];
   auditEvents: AuditEvent[];
 }
 
@@ -418,6 +422,8 @@ const TABLE_NAMES = [
   'paperOrders',
   'alerts',
   'reports',
+  'subscriptions',
+  'payments',
 ] as const;
 
 type TableName = (typeof TABLE_NAMES)[number];
@@ -452,6 +458,8 @@ function createEmptyState(): StoreState {
     paperOrders: [],
     alerts: [],
     reports: [],
+    subscriptions: [],
+    payments: [],
     auditEvents: [],
   };
 }

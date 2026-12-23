@@ -32,6 +32,7 @@ function normalizeRealSnapshot(raw: unknown): RealTradingSnapshot | null {
   return {
     enabled: Boolean(data.enabled),
     disabledReason: typeof data.disabledReason === 'string' ? data.disabledReason : null,
+    subscriptionActive: Boolean(data.subscriptionActive),
     limits: data.limits,
     connections: data.connections,
     mandate: data.mandate ?? null,
