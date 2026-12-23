@@ -181,6 +181,13 @@ import {
   isSubscriptionActive,
   verifyNowpaymentsSignature,
 } from './server/billing.ts';
+import {
+  consumeDailyCounter,
+  getEffectivePlan,
+  getPlanLabel,
+  getPlanLimits,
+  getPlanRealTradingConfig,
+} from './server/plans.ts';
 import type {
   BotRealAutoInfo,
   BotRun,
@@ -208,8 +215,6 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 // Quotas par compte (phase 4.4). Ils bornent l'abus d'un compte authentifié.
 const JSON_BODY_LIMIT = '100kb';
-const MAX_EXCHANGES_PER_USER = 10;
-const MAX_SCANS_PER_DAY = 50;
 
 const app = express();
 const SESSION_COOKIE_NAME = 'uga_session';
@@ -244,19 +249,51 @@ function todayStartUtc(): Date {
   return d;
 }
 
-// Quota de scans par compte et par jour (UTC). Protège le LLM, Binance et le
-// journal d'audit d'un utilisateur qui boucle sur le bouton de scan.
-function checkDailyScanQuota(user: StoredUser): { allowed: boolean; used: number; retryAfterSec: number } {
+// Quota de scans par compte et par jour (UTC), selon le plan actif.
+function checkDailyScanQuota(user: StoredUser): {
+  allowed: boolean;
+  used: number;
+  limit: number;
+  retryAfterSec: number;
+} {
   const start = todayStartUtc();
+  const limit = getPlanLimits(getEffectivePlan(user.id)).scansPerDay;
   const used = store.reports.filter(
     (r) => r.userId === user.id && new Date(r.finishedAtUtc).getTime() >= start.getTime()
   ).length;
   const nextDay = new Date(start.getTime() + 24 * 60 * 60 * 1000);
   return {
-    allowed: used < MAX_SCANS_PER_DAY,
+    allowed: used < limit,
     used,
+    limit,
     retryAfterSec: Math.max(1, Math.ceil((nextDay.getTime() - Date.now()) / 1000)),
   };
+}
+
+// Quota de backtests par compte et par jour (UTC), selon le plan actif.
+function checkDailyBacktestQuota(user: StoredUser): {
+  allowed: boolean;
+  used: number;
+  limit: number;
+  retryAfterSec: number;
+} {
+  const start = todayStartUtc();
+  const limit = getPlanLimits(getEffectivePlan(user.id)).backtestsPerDay;
+  const used = store.botBacktests.filter(
+    (b) => b.userId === user.id && new Date(b.createdAtUtc).getTime() >= start.getTime()
+  ).length;
+  const nextDay = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return {
+    allowed: used < limit,
+    used,
+    limit,
+    retryAfterSec: Math.max(1, Math.ceil((nextDay.getTime() - Date.now()) / 1000)),
+  };
+}
+
+/** Configuration trading réel bornée par le plan du compte. */
+function realConfigFor(user: StoredUser) {
+  return getPlanRealTradingConfig(getEffectivePlan(user.id));
 }
 
 function setSessionCookie(req: Request, res: Response, token: string): void {
@@ -2085,19 +2122,23 @@ app.post('/api/v1/exchanges/:provider/connect', requireAuth, requireVerifiedEmai
     return;
   }
 
-  // Quota par compte : borne le nombre de jeux de clés stockés et chiffrés.
+  // Quota par compte, selon le plan : borne les jeux de clés stockés et chiffrés.
   const ownExchanges = store.exchanges.filter((e) => e.userId === req.user!.id);
-  if (ownExchanges.length >= MAX_EXCHANGES_PER_USER) {
+  const plan = getEffectivePlan(req.user!.id);
+  const exchangeLimit = getPlanLimits(plan).exchanges;
+  if (ownExchanges.length >= exchangeLimit) {
     appendAuditEvent(
       req.user!.id,
       maskEmail(req.user!.email),
       'EXCHANGE_CONNECT',
       'REJECTED',
-      `Quota atteint (${MAX_EXCHANGES_PER_USER} connexions)`
+      `Quota atteint (${ownExchanges.length}/${exchangeLimit} connexions, plan ${getPlanLabel(plan)})`
     );
     res.status(409).json({
       code: 'EXCHANGE_QUOTA_REACHED',
-      error: `Limite de ${MAX_EXCHANGES_PER_USER} connexions exchange atteinte. Supprimez une connexion avant d'en ajouter une autre.`,
+      plan,
+      limit: exchangeLimit,
+      error: `Limite de ${exchangeLimit} connexions exchange du plan ${getPlanLabel(plan)} atteinte. Supprimez une connexion ou passez à un plan supérieur.`,
     });
     return;
   }
@@ -2393,14 +2434,19 @@ app.get('/api/v1/billing', requireAuth, (req: AuthedRequest, res: Response) => {
 
 app.post('/api/v1/billing/checkout', requireAuth, async (req: AuthedRequest, res: Response) => {
   const user = req.user!;
+  const requestedPlan = typeof req.body?.plan === 'string' ? req.body.plan : undefined;
   try {
-    const result = await createNowpaymentsInvoice({ user, baseUrl: getAppBaseUrl(req) });
+    const result = await createNowpaymentsInvoice({
+      user,
+      baseUrl: getAppBaseUrl(req),
+      plan: requestedPlan as 'PRO' | 'VIP' | undefined,
+    });
     appendAuditEvent(
       user.id,
       maskEmail(user.email),
       'BILLING_INVOICE_CREATE',
       'SUCCESS',
-      `Facture NOWPayments ${result.payment.id} · ${result.payment.amountUsd} USD · ${result.payment.periodDays} jours${result.reused ? ' (réutilisée)' : ''}`
+      `Facture NOWPayments ${result.payment.id} · plan ${result.payment.plan} · ${result.payment.amountUsd} USD · ${result.payment.periodDays} jours${result.reused ? ' (réutilisée)' : ''}`
     );
     res.status(result.reused ? 200 : 201).json({
       payment: result.payment,
@@ -2486,7 +2532,7 @@ function pushRealAlert(
 }
 
 function buildRealSnapshot(user: StoredUser): RealTradingSnapshot {
-  const config = getRealTradingConfig();
+  const config = realConfigFor(user);
   const subscriptionActive = isSubscriptionActive(user.id);
   const disabledReason = user.isDemo
     ? 'Compte DEMO : le trading réel est interdit. Créez un compte réel vérifié.'
@@ -2528,7 +2574,7 @@ app.get('/api/v1/real', requireAuth, (req: AuthedRequest, res: Response) => {
 
 app.post('/api/v1/real/connections/:provider/connect', requireAuth, requireVerifiedEmail, requireActiveSubscription, async (req: AuthedRequest, res: Response) => {
   const user = req.user!;
-  const config = getRealTradingConfig();
+  const config = realConfigFor(user);
   if (user.isDemo) {
     res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
     return;
@@ -2544,8 +2590,15 @@ app.post('/api/v1/real/connections/:provider/connect', requireAuth, requireVerif
     return;
   }
   const own = store.realConnections.filter((c) => c.userId === user.id);
-  if (own.length >= 3) {
-    res.status(409).json({ error: 'Limite de 3 connexions réelles atteinte. Supprimez une connexion d’abord.' });
+  const plan = getEffectivePlan(user.id);
+  const realConnectionLimit = getPlanLimits(plan).realConnections;
+  if (own.length >= realConnectionLimit) {
+    res.status(409).json({
+      code: 'REAL_CONNECTION_QUOTA_REACHED',
+      plan,
+      limit: realConnectionLimit,
+      error: `Limite de ${realConnectionLimit} connexion(s) réelle(s) du plan ${getPlanLabel(plan)} atteinte. Supprimez une connexion ou passez à un plan supérieur.`,
+    });
     return;
   }
   const { label, apiKey, apiSecret, passphrase, ipWhitelist, requestedPermissions, acceptRisk, confirmText, password } = req.body ?? {};
@@ -2664,7 +2717,7 @@ app.delete('/api/v1/real/connections/:id', requireAuth, requireVerifiedEmail, (r
 
 function armRealMandate(req: AuthedRequest, res: Response, auto: boolean): void {
   const user = req.user!;
-  const config = getRealTradingConfig();
+  const config = realConfigFor(user);
   if (user.isDemo) {
     res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
     return;
@@ -2780,7 +2833,7 @@ app.post('/api/v1/real/halt', requireAuth, requireVerifiedEmail, (req: AuthedReq
 
 app.post('/api/v1/real/orders', requireAuth, requireVerifiedEmail, requireActiveSubscription, async (req: AuthedRequest, res: Response) => {
   const user = req.user!;
-  const config = getRealTradingConfig();
+  const config = realConfigFor(user);
   if (user.isDemo) {
     res.status(403).json({ error: 'Compte DEMO : le trading réel est interdit.' });
     return;
@@ -3222,8 +3275,13 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
     return;
   }
   const user = req.user!;
-  const existing = store.wallets.find((w) => w.userId === user.id && w.connectorType === 'CUSTODY');
-  if (existing) {
+  const plan = getEffectivePlan(user.id);
+  const planLimits = getPlanLimits(plan);
+  const custodyExisting = store.wallets.filter((w) => w.userId === user.id && w.connectorType === 'CUSTODY');
+  // Limite du plan atteinte : on renvoie le premier wallet existant (au lieu
+  // d'en créer un de plus). Sans wallet existant, on continue vers la création.
+  if (custodyExisting.length > 0 && custodyExisting.length >= Math.max(1, planLimits.custodyWallets)) {
+    const existing = custodyExisting[0];
     const mode = custodyModeOf(existing);
     res.json({
       wallet: existing,
@@ -3237,7 +3295,17 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
   if (!isSubscriptionActive(user.id)) {
     res.status(403).json({
       code: 'SUBSCRIPTION_REQUIRED',
-      error: 'Un abonnement mensuel actif est requis pour ouvrir un wallet en garde. Activez-le dans Paramètres → Abonnement.',
+      error: 'Un abonnement actif (Pro ou VIP) est requis pour ouvrir un wallet en garde. Activez-le dans Paramètres → Abonnement.',
+      subscription: getSubscriptionView(user),
+    });
+    return;
+  }
+  if (custodyExisting.length >= planLimits.custodyWallets) {
+    res.status(403).json({
+      code: 'CUSTODY_WALLET_QUOTA_REACHED',
+      plan,
+      limit: planLimits.custodyWallets,
+      error: `Limite de ${planLimits.custodyWallets} wallet(s) en garde du plan ${getPlanLabel(plan)} atteinte.`,
       subscription: getSubscriptionView(user),
     });
     return;
@@ -3248,6 +3316,15 @@ app.post('/api/v1/custody/wallet', requireAuth, requireVerifiedEmail, (req: Auth
       res.status(403).json({
         code: 'CUSTODY_EVM_REAL_ACCOUNT_REQUIRED',
         error: 'Le wallet en garde EVM est réservé aux comptes réels vérifiés (pas de mode DEMO).',
+      });
+      return;
+    }
+    if (!planLimits.evmWallet) {
+      res.status(403).json({
+        code: 'PLAN_UPGRADE_REQUIRED',
+        plan,
+        error: 'Le wallet en garde EVM est réservé au plan VIP. Le plan Pro ouvre un wallet en garde en registre interne.',
+        subscription: getSubscriptionView(user),
       });
       return;
     }
@@ -4521,7 +4598,7 @@ function botCandleLimit(timeframe: '1h' | '4h' | '1d', periodDays: number): numb
 }
 
 function botRealAutoInfo(user: StoredUser): BotRealAutoInfo {
-  const config = getRealTradingConfig();
+  const config = realConfigFor(user);
   const mandate = store.realMandates.find((m) => m.userId === user.id) ?? null;
   const activeAuto =
     mandate && mandate.active && mandate.autoAllowed === true && new Date(mandate.expiresAtUtc).getTime() > Date.now()
@@ -4648,7 +4725,7 @@ async function executeBotTickForRun(
   const model = botModelById(run.modelId);
   if (!model) throw new Error('Modèle du robot introuvable.');
   const user = store.users.find((u) => u.id === run.userId);
-  const config = getRealTradingConfig();
+  const config = user ? realConfigFor(user) : getRealTradingConfig();
   const isReal = (run.executionMode ?? 'PAPER') === 'REAL';
   let client: CcxtRealClient | null = null;
   let secrets: string[] = [];
@@ -4792,7 +4869,7 @@ async function closeRealBotRunForUser(params: {
   }
   try {
     const ctx: AutoRealContext = {
-      config: getRealTradingConfig(),
+      config: realConfigFor(user),
       mandate: null,
       dayOrdersCount: 0,
       dayNotionalUsdt: 0,
@@ -4831,6 +4908,26 @@ app.get('/api/v1/bots', requireAuth, (req: AuthedRequest, res: Response) => {
 });
 
 app.post('/api/v1/bots/backtests', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const backtestQuota = checkDailyBacktestQuota(req.user!);
+  if (!backtestQuota.allowed) {
+    appendAuditEvent(
+      req.user!.id,
+      maskEmail(req.user!.email),
+      'BOT_BACKTEST',
+      'REJECTED',
+      `Quota quotidien atteint (${backtestQuota.used}/${backtestQuota.limit})`
+    );
+    res.setHeader('Retry-After', String(backtestQuota.retryAfterSec));
+    res.status(429).json({
+      code: 'BACKTEST_QUOTA_REACHED',
+      error: `Limite de ${backtestQuota.limit} backtests par jour atteinte pour votre plan. Le compteur se réinitialise à minuit UTC.`,
+      retryAfterSec: backtestQuota.retryAfterSec,
+      used: backtestQuota.used,
+      limit: backtestQuota.limit,
+      plan: getEffectivePlan(req.user!.id),
+    });
+    return;
+  }
   const body = (req.body ?? {}) as Record<string, unknown>;
   const model = botModelById(body.modelId);
   if (!model) {
@@ -4917,7 +5014,7 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
       });
       return;
     }
-    const config = getRealTradingConfig();
+    const config = realConfigFor(user);
     if (!config.enabled) {
       res.status(403).json({ error: realTradingDisabledReason(config), code: 'REAL_TRADING_DISABLED' });
       return;
@@ -4966,6 +5063,35 @@ app.post('/api/v1/bots/runs', requireAuth, (req: AuthedRequest, res: Response) =
     }
     connectionId = conn.id;
     realConnLabel = conn.providerName;
+  }
+  // Limite du plan : robots simulation et robots réels en cours simultanément.
+  {
+    const plan = getEffectivePlan(user.id);
+    const limits = getPlanLimits(plan);
+    const maxRobots = executionMode === 'REAL' ? limits.realRobots : limits.simulationRobots;
+    const activeSameMode = store.botRuns.filter(
+      (r) => r.userId === user.id && r.status === 'RUNNING' && (r.executionMode ?? 'PAPER') === executionMode
+    ).length;
+    if (activeSameMode >= maxRobots) {
+      appendAuditEvent(
+        user.id,
+        maskEmail(user.email),
+        'BOT_RUN_START',
+        'REJECTED',
+        `Quota de robots ${executionMode === 'REAL' ? 'réels' : 'simulation'} atteint (${activeSameMode}/${maxRobots}, plan ${getPlanLabel(plan)})`
+      );
+      res.status(403).json({
+        code: 'ROBOT_QUOTA_REACHED',
+        plan,
+        limit: maxRobots,
+        used: activeSameMode,
+        error:
+          maxRobots === 0
+            ? `Les robots réels ne sont pas inclus dans le plan ${getPlanLabel(plan)}. Passez au plan Pro ou VIP.`
+            : `Limite de ${maxRobots} robot(s) ${executionMode === 'REAL' ? 'réel(s)' : 'de simulation'} en cours atteinte pour le plan ${getPlanLabel(plan)}. Arrêtez un robot ou passez à un plan supérieur.`,
+      });
+      return;
+    }
   }
   if (!passed) {
     res.status(409).json({
@@ -6172,15 +6298,16 @@ app.post('/api/v1/reports/run-scan', requireAuth, async (req: AuthedRequest, res
       maskEmail(req.user!.email),
       'SCAN_RUN',
       'REJECTED',
-      `Quota quotidien atteint (${quota.used}/${MAX_SCANS_PER_DAY})`
+      `Quota quotidien atteint (${quota.used}/${quota.limit})`
     );
     res.setHeader('Retry-After', String(quota.retryAfterSec));
     res.status(429).json({
       code: 'SCAN_QUOTA_REACHED',
-      error: `Limite de ${MAX_SCANS_PER_DAY} scans par jour atteinte. Le compteur se réinitialise à minuit UTC.`,
+      error: `Limite de ${quota.limit} scans par jour atteinte pour votre plan. Le compteur se réinitialise à minuit UTC.`,
       retryAfterSec: quota.retryAfterSec,
       used: quota.used,
-      limit: MAX_SCANS_PER_DAY,
+      limit: quota.limit,
+      plan: getEffectivePlan(req.user!.id),
     });
     return;
   }
@@ -6237,8 +6364,37 @@ app.post('/api/v1/risk/scan', requireAuth, (req: AuthedRequest, res: Response) =
 // fournisseurs de news est en secours automatique ; en cas d'échec total, la
 // route renvoie une liste vide au lieu d'une erreur 5xx.
 app.get('/api/v1/news', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const plan = getEffectivePlan(user.id);
+  const planLimits = getPlanLimits(plan);
   const raw = typeof req.query.q === 'string' ? req.query.q : 'crypto';
   const query = raw.trim().slice(0, 80) || 'crypto';
+  const isCryptoQuery = query.toLowerCase() === 'crypto';
+  // Plan Free : veille crypto mutualisée uniquement (0 recherche personnalisée).
+  if (planLimits.newsSearchesPerDay === 0 && !isCryptoQuery) {
+    res.status(403).json({
+      code: 'PLAN_UPGRADE_REQUIRED',
+      plan,
+      error: 'Le plan Free donne accès uniquement à la veille crypto (« crypto »). Passez au plan Pro pour une recherche personnalisée.',
+    });
+    return;
+  }
+  // Plans payants : compteur journalier de recherches news.
+  if (planLimits.newsSearchesPerDay > 0) {
+    const quota = consumeDailyCounter(user.id, 'NEWS', planLimits.newsSearchesPerDay);
+    if (!quota.allowed) {
+      res.setHeader('Retry-After', String(quota.retryAfterSec));
+      res.status(429).json({
+        code: 'NEWS_QUOTA_REACHED',
+        plan,
+        error: `Limite de ${quota.limit} recherches news par jour atteinte pour le plan ${getPlanLabel(plan)}. Le compteur se réinitialise à minuit UTC.`,
+        retryAfterSec: quota.retryAfterSec,
+        used: quota.used,
+        limit: quota.limit,
+      });
+      return;
+    }
+  }
   try {
     const report = await collectNews(query);
     res.json({
@@ -6261,26 +6417,46 @@ app.post('/api/v1/assistant/query', requireAuth, async (req: AuthedRequest, res:
     return;
   }
   try {
-    const portfolio = await computePortfolioSummary(req.user!);
-    const opportunities = enrichOpportunitiesForUser(req.user!);
+    const user = req.user!;
+    const plan = getEffectivePlan(user.id);
+    const planLimits = getPlanLimits(plan);
+    const portfolio = await computePortfolioSummary(user);
+    const opportunities = enrichOpportunitiesForUser(user);
 
-    // Mode dégradé : sans fournisseur IA configuré, on répond à partir des
-    // données persistées au lieu d'échouer avec une erreur 5xx.
-    if (!isAssistantConfigured()) {
+    // Mode dégradé : plan Free (réponse locale uniquement) ou aucun fournisseur
+    // IA configuré. On répond avec les données persistées, sans erreur 5xx.
+    if (planLimits.aiQuestionsPerDay === 0 || !isAssistantConfigured()) {
       const degraded = buildDegradedAnswer({
         question: question.trim(),
-        language: req.user!.language,
+        language: user.language,
         portfolio,
         opportunities,
       });
       appendAuditEvent(
-        req.user!.id,
-        maskEmail(req.user!.email),
+        user.id,
+        maskEmail(user.email),
         'AI_RESEARCH_QUERY',
         'SUCCESS',
-        'Réponse locale (aucun fournisseur IA configuré)'
+        planLimits.aiQuestionsPerDay === 0
+          ? `Réponse locale (plan ${getPlanLabel(plan)})`
+          : 'Réponse locale (aucun fournisseur IA configuré)'
       );
       res.json(degraded);
+      return;
+    }
+
+    // Plans payants : compteur journalier de questions IA.
+    const quota = consumeDailyCounter(user.id, 'AI', planLimits.aiQuestionsPerDay);
+    if (!quota.allowed) {
+      res.setHeader('Retry-After', String(quota.retryAfterSec));
+      res.status(429).json({
+        code: 'AI_QUOTA_REACHED',
+        plan,
+        error: `Limite de ${quota.limit} questions IA par jour atteinte pour le plan ${getPlanLabel(plan)}. Le compteur se réinitialise à minuit UTC.`,
+        retryAfterSec: quota.retryAfterSec,
+        used: quota.used,
+        limit: quota.limit,
+      });
       return;
     }
 
