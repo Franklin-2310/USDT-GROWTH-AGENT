@@ -41,10 +41,12 @@ Renseigner ensuite `.env` :
 | `TELEGRAM_BOT_TOKEN` | pour Telegram | alertes et message de test (sans lui : 503) |
 | `INGEST_SECRET` | import d'opportunités | en-tête `x-ingest-secret` (défaut : `SCAN_TRIGGER_SECRET`) |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | facultatif | assistant IA (fournisseur principal) |
+| `GROQ_API_KEY` / `GROQ_MODEL` | facultatif | secours IA (API OpenAI-compatible Groq) |
+| `NVIDIA_API_KEY` / `NVIDIA_MODEL` | facultatif | secours IA (API OpenAI-compatible NVIDIA) |
 | `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | facultatif | secours IA (compte gratuit : modèle `:free`) |
-| `MISTRAL_API_KEY` / `MISTRAL_MODEL` | facultatif | second secours IA (budget API requis) |
-| `COHERE_API_KEY` / `COHERE_MODEL` | facultatif | dernier secours IA (essai gratuit Cohere) |
-| `AI_PROVIDER_ORDER` | facultatif | ordre d'essai (défaut `gemini,openrouter,mistral,cohere`) |
+| `MISTRAL_API_KEY` / `MISTRAL_MODEL` | facultatif | secours IA (budget API requis) |
+| `COHERE_API_KEY` / `COHERE_MODEL` | facultatif | secours IA (essai gratuit Cohere) |
+| `AI_PROVIDER_ORDER` | facultatif | ordre d'essai (défaut `gemini,groq,nvidia,openrouter,mistral,cohere`) |
 | `NEWSDATA_API_KEY` / `APITUBE_API_KEY` / `CURRENTS_API_KEY` / `THENEWSAPI_API_KEY` / `NEWSAPI_KEY` / `FINNHUB_API_KEY` | facultatif | veille crypto (`GET /api/v1/news` et contexte de l'assistant), chaîne de secours |
 | `NEWS_PROVIDER_ORDER` | facultatif | ordre d'essai des fournisseurs de news (défaut `newsdata,apitube,currents,thenews,newsapi,finnhub`) |
 | `MARKET_DATA_DISABLED` | facultatif | `true` force le repli synthétique des bougies |
@@ -244,7 +246,8 @@ met à jour l'adresse, révoque les autres sessions et journalise l'opération.
 ## Assistant IA
 
 `/api/v1/assistant/query` interroge les fournisseurs IA dans l'ordre défini par
-`AI_PROVIDER_ORDER` (défaut : Gemini, puis OpenRouter, puis Mistral) en leur
+`AI_PROVIDER_ORDER` (défaut : Gemini, puis Groq, puis NVIDIA, puis OpenRouter, puis
+Mistral, puis Cohere) en leur
 fournissant uniquement les données persistées. Si un fournisseur échoue (délai
 maximal `AI_PROVIDER_TIMEOUT_MS`, HTTP 429/5xx, clé refusée), le suivant est
 essayé et le fournisseur en échec est mis en veille `AI_PROVIDER_COOLDOWN_SEC`

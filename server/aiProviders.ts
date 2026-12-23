@@ -1,8 +1,8 @@
 /**
- * Fournisseurs IA de l'assistant (phases 19 et 20).
+ * Fournisseurs IA de l'assistant (phases 19, 20 et 21).
  *
- * Chaîne ordonnée : Gemini, puis OpenRouter, puis Mistral, puis Cohere
- * (réglable via
+ * Chaîne ordonnée : Gemini, puis Groq, puis NVIDIA, puis OpenRouter, puis
+ * Mistral, puis Cohere (réglable via
  * `AI_PROVIDER_ORDER`). Si un fournisseur échoue (délai dépassé, HTTP 429/5xx,
  * clé refusée), le suivant est essayé. Un fournisseur en échec est mis en
  * veille (`AI_PROVIDER_COOLDOWN_SEC`, 60 s par défaut ; 5 min pour une erreur
@@ -16,7 +16,7 @@ import { GoogleGenAI } from '@google/genai';
 import { outboundFetch, withOutboundSlot } from './outbound.ts';
 import { logError } from './logSafety.ts';
 
-export type AiProviderName = 'gemini' | 'openrouter' | 'mistral' | 'cohere';
+export type AiProviderName = 'gemini' | 'groq' | 'nvidia' | 'openrouter' | 'mistral' | 'cohere';
 
 export interface AiCompletionRequest {
   systemInstruction: string;
@@ -60,10 +60,17 @@ class AiProviderError extends Error {
   }
 }
 
-const DEFAULT_ORDER: AiProviderName[] = ['gemini', 'openrouter', 'mistral', 'cohere'];
+const DEFAULT_ORDER: AiProviderName[] = ['gemini', 'groq', 'nvidia', 'openrouter', 'mistral', 'cohere'];
 
 function isProviderName(value: string): value is AiProviderName {
-  return value === 'gemini' || value === 'openrouter' || value === 'mistral' || value === 'cohere';
+  return (
+    value === 'gemini' ||
+    value === 'groq' ||
+    value === 'nvidia' ||
+    value === 'openrouter' ||
+    value === 'mistral' ||
+    value === 'cohere'
+  );
 }
 
 export function getAiProviderOrder(env: NodeJS.ProcessEnv = process.env): AiProviderName[] {
@@ -99,6 +106,26 @@ export function getProviderConfig(provider: AiProviderName, env: NodeJS.ProcessE
         model: env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen',
         apiKey,
         apiUrl: 'https://generativelanguage.googleapis.com',
+      };
+    }
+    case 'groq': {
+      const apiKey = env.GROQ_API_KEY?.trim() || '';
+      return {
+        provider,
+        configured: apiKey.length > 0,
+        model: env.GROQ_MODEL?.trim() || 'openai/gpt-oss-20b',
+        apiKey,
+        apiUrl: (env.GROQ_API_URL?.trim() || 'https://api.groq.com/openai/v1').replace(/\/$/, ''),
+      };
+    }
+    case 'nvidia': {
+      const apiKey = env.NVIDIA_API_KEY?.trim() || '';
+      return {
+        provider,
+        configured: apiKey.length > 0,
+        model: env.NVIDIA_MODEL?.trim() || 'nvidia/nemotron-3.5-lightning-30b-a3b',
+        apiKey,
+        apiUrl: (env.NVIDIA_API_URL?.trim() || 'https://integrate.api.nvidia.com/v1').replace(/\/$/, ''),
       };
     }
     case 'openrouter': {

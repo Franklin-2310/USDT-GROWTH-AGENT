@@ -73,6 +73,12 @@ const ENV_KEYS = [
   'AI_PROVIDER_TIMEOUT_MS',
   'GEMINI_API_KEY',
   'GEMINI_MODEL',
+  'GROQ_API_KEY',
+  'GROQ_MODEL',
+  'GROQ_API_URL',
+  'NVIDIA_API_KEY',
+  'NVIDIA_MODEL',
+  'NVIDIA_API_URL',
   'OPENROUTER_API_KEY',
   'OPENROUTER_MODEL',
   'OPENROUTER_API_URL',
@@ -103,13 +109,13 @@ async function main(): Promise<void> {
   console.log('== Configuration de la chaîne ==');
 
   for (const key of ENV_KEYS) delete process.env[key];
-  check('ordre par défaut', getAiProviderOrder().join(',') === 'gemini,openrouter,mistral,cohere');
+  check('ordre par défaut', getAiProviderOrder().join(',') === 'gemini,groq,nvidia,openrouter,mistral,cohere');
   check('aucun fournisseur configuré', !isAssistantConfigured());
 
   process.env.AI_PROVIDER_ORDER = 'mistral, inconnu, openrouter,mistral';
   check('ordre personnalisé filtré et dédoublonné', getAiProviderOrder().join(',') === 'mistral,openrouter');
   process.env.AI_PROVIDER_ORDER = 'inexistant';
-  check('ordre invalide → ordre par défaut', getAiProviderOrder().join(',') === 'gemini,openrouter,mistral,cohere');
+  check('ordre invalide → ordre par défaut', getAiProviderOrder().join(',') === 'gemini,groq,nvidia,openrouter,mistral,cohere');
   delete process.env.AI_PROVIDER_ORDER;
 
   console.log('\n== Bascule vers le fournisseur de secours ==');
@@ -206,12 +212,54 @@ async function main(): Promise<void> {
   );
   check('clé Cohere envoyée en Bearer', cohereUp.authorizations()[0] === 'Bearer test-cohere-key');
 
+  console.log('\n== Groq et NVIDIA comme secours ==');
+
+  const groqDown = await startMock(503, '');
+  const nvidiaUp = await startMock(200, 'Réponse de secours NVIDIA');
+  const groqUp = await startMock(200, 'Réponse de secours Groq');
+  process.env.AI_PROVIDER_ORDER = 'groq,nvidia';
+  process.env.GROQ_API_KEY = 'test-groq-key';
+  process.env.GROQ_API_URL = groqDown.url;
+  process.env.NVIDIA_API_KEY = 'test-nvidia-key';
+  process.env.NVIDIA_API_URL = nvidiaUp.url;
+  resetAiProviderState();
+  const viaNvidia = await runAssistantCompletion(request);
+  check(
+    'Groq en échec → NVIDIA répond',
+    viaNvidia.result.provider === 'nvidia' && viaNvidia.result.answer === 'Réponse de secours NVIDIA'
+  );
+  check('clé NVIDIA envoyée en Bearer', nvidiaUp.authorizations()[0] === 'Bearer test-nvidia-key');
+  check('clé Groq envoyée en Bearer', groqDown.authorizations()[0] === 'Bearer test-groq-key');
+  check('NVIDIA appelé une fois', nvidiaUp.calls() === 1);
+
+  process.env.AI_PROVIDER_ORDER = 'gemini,groq,nvidia';
+  process.env.GROQ_API_KEY = 'test-groq-key';
+  process.env.GROQ_API_URL = groqUp.url;
+  resetAiProviderState();
+  const viaGroq = await runAssistantCompletion(request);
+  check(
+    'Gemini sans clé puis Groq répond',
+    viaGroq.result.provider === 'groq' && viaGroq.attempts[0].outcome === 'NOT_CONFIGURED'
+  );
+  check('modèle Groq par défaut', viaGroq.result.model === 'openai/gpt-oss-20b');
+  check('modèle NVIDIA par défaut', viaNvidia.result.model === 'nvidia/nemotron-3.5-lightning-30b-a3b');
+  delete process.env.GROQ_API_URL;
+  delete process.env.NVIDIA_API_URL;
+
   console.log('\n== Rédaction des journaux ==');
 
   delete process.env.OPENROUTER_API_KEY;
   delete process.env.MISTRAL_API_KEY;
   check('clé OpenRouter masquée', redactForLog('sk-or-v1-abcdefgh12345678').includes('[_cle]'));
   check('clé Mistral masquée', redactForLog('mstrl_abcdefgh12345678').includes('[_cle]'));
+  check('clé Groq masquée', redactForLog('gsk_abcdefgh12345678').includes('[_cle]'));
+  check('clé NVIDIA masquée', redactForLog('nvapi-abcdefgh12345678').includes('[_cle]'));
+  process.env.GROQ_API_KEY = 'groq-test-secret-value-1234';
+  check('clé Groq masquée par nom', redactForLog('groq-test-secret-value-1234').includes('[GROQ_API_KEY]'));
+  process.env.NVIDIA_API_KEY = 'nvidia-test-secret-value-1234';
+  check('clé NVIDIA masquée par nom', redactForLog('nvidia-test-secret-value-1234').includes('[NVIDIA_API_KEY]'));
+  delete process.env.GROQ_API_KEY;
+  delete process.env.NVIDIA_API_KEY;
   process.env.COHERE_API_KEY = 'cohere-test-secret-value-1234';
   check('clé Cohere masquée', redactForLog('cohere-test-secret-value-1234').includes('[COHERE_API_KEY]'));
   check('diagnostic Cohere sans clé', !JSON.stringify(getAiProviderStatus()).includes('test-cohere-key'));
@@ -224,6 +272,9 @@ async function main(): Promise<void> {
     mistralFail.close(),
     mistralStillDown.close(),
     cohereUp.close(),
+    groqDown.close(),
+    nvidiaUp.close(),
+    groqUp.close(),
   ]);
 
   for (const key of ENV_KEYS) {

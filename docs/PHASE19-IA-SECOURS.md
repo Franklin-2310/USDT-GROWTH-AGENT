@@ -1,11 +1,12 @@
-# Phase 19 — Secours IA (Gemini → OpenRouter → Mistral → Cohere)
+# Phase 19 — Secours IA (Gemini → Groq → NVIDIA → OpenRouter → Mistral → Cohere)
 
 L'assistant `/api/v1/assistant/query` ne dépend plus d'un seul fournisseur.
 
 ## Chaîne
 
 1. Les fournisseurs sont essayés dans l'ordre de `AI_PROVIDER_ORDER`
-   (défaut : `gemini,openrouter,mistral,cohere`). Cohere a été ajouté en phase 20.
+   (défaut : `gemini,groq,nvidia,openrouter,mistral,cohere`). Cohere a été ajouté en
+   phase 20 ; Groq et NVIDIA en phase 21.
 2. Un fournisseur sans clé est ignoré.
 3. Chaque appel a un délai maximal (`AI_PROVIDER_TIMEOUT_MS`, défaut 25 s).
 4. Si un fournisseur échoue (délai, HTTP 429/5xx, clé refusée), le suivant est essayé.
@@ -20,10 +21,12 @@ L'assistant `/api/v1/assistant/query` ne dépend plus d'un seul fournisseur.
 | Variable | Défaut | Rôle |
 | --- | --- | --- |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | clé vide / `gemini-4-hydrogen` | fournisseur principal |
-| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | vide / `z-ai/glm-5.3:free` | secours 1 ; le compte gratuit n'a accès qu'aux modèles `:free` |
-| `MISTRAL_API_KEY` / `MISTRAL_MODEL` | vide / `mistral-small-latest` | secours 2 ; le compte Mistral doit avoir un budget API actif |
-| `COHERE_API_KEY` / `COHERE_MODEL` | vide / `command-a-03-2025` | secours 3 (API v2/chat) |
-| `AI_PROVIDER_ORDER` | `gemini,openrouter,mistral,cohere` | ordre d'essai |
+| `GROQ_API_KEY` / `GROQ_MODEL` | vide / `openai/gpt-oss-20b` | secours 1 (API OpenAI-compatible Groq) |
+| `NVIDIA_API_KEY` / `NVIDIA_MODEL` | vide / `nvidia/nemotron-3.5-lightning-30b-a3b` | secours 2 (API OpenAI-compatible NVIDIA) |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | vide / `z-ai/glm-5.3:free` | secours 3 ; le compte gratuit n'a accès qu'aux modèles `:free` |
+| `MISTRAL_API_KEY` / `MISTRAL_MODEL` | vide / `mistral-small-latest` | secours 4 ; le compte Mistral doit avoir un budget API actif |
+| `COHERE_API_KEY` / `COHERE_MODEL` | vide / `command-a-03-2025` | secours 5 (API v2/chat) |
+| `AI_PROVIDER_ORDER` | `gemini,groq,nvidia,openrouter,mistral,cohere` | ordre d'essai |
 | `AI_PROVIDER_TIMEOUT_MS` | `25000` | délai maximal par fournisseur (1 000 à 60 000) |
 | `AI_PROVIDER_COOLDOWN_SEC` | `60` | veille après échec (5 à 3 600) |
 
