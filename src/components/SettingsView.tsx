@@ -5,6 +5,7 @@ import { getTranslations, SUPPORTED_LANGUAGES, type ThemeMode } from '../lib/i18
 import type {
   AuditEvent,
   LanguageCode,
+  PaidPlanId,
   ReferenceCurrency,
   ScanFrequency,
   SessionInfo,
@@ -106,11 +107,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSubscribe = async () => {
+  const handleSubscribe = async (plan: PaidPlanId) => {
     setBillingBusy(true);
     setBillingError(null);
     try {
-      const res = await apiFetch<{ invoiceUrl?: string }>('/api/v1/billing/checkout', { method: 'POST' });
+      const res = await apiFetch<{ invoiceUrl?: string }>('/api/v1/billing/checkout', {
+        method: 'POST',
+        body: JSON.stringify({ plan }),
+      });
       if (res.invoiceUrl) {
         window.location.assign(res.invoiceUrl);
         return;
@@ -381,10 +385,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <h2 className="font-display text-base font-semibold text-[var(--text-primary)] flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-[var(--accent-secondary)]" />
-              <span>Abonnement mensuel</span>
+              <span>Abonnement Free / Pro / VIP</span>
             </h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
-              Accès au trading réel, aux robots réels et à l’ouverture d’un wallet en garde. La consultation, la simulation et la sortie des fonds restent gratuites.
+              Free : simulation, 2 exchanges, 5 scans et 10 backtests par jour. Pro et VIP ouvrent le trading réel, les robots réels, les wallets en garde, l’IA et les news personnalisées. La consultation, la simulation et la sortie des fonds restent accessibles.
             </p>
           </div>
           {billing && (
@@ -397,7 +401,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : 'text-[var(--text-muted)] border-[var(--border-subtle)]'
               }`}
             >
-              {billing.status === 'ACTIVE' ? 'ACTIF' : billing.status === 'EXPIRED' ? 'EXPIRÉ' : 'AUCUN'}
+                            {billing.plan} · {billing.status === 'ACTIVE' ? 'ACTIF' : billing.status === 'EXPIRED' ? 'EXPIRÉ' : 'FREE'} 
             </span>
           )}
         </div>
@@ -417,9 +421,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-                <p className="text-[var(--text-muted)]">Tarif</p>
+                <p className="text-[var(--text-muted)]">Plan actuel</p>
                 <p className="mt-1 font-semibold text-[var(--text-primary)]">
-                  {billing.priceUsd} USD · {billing.periodDays} jours
+                  {billing.plan === 'FREE' ? 'Free (0 USD)' : `${billing.plan} · ${billing.priceUsd} USD / ${billing.periodDays} jours`}
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
@@ -434,16 +438,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <p className="font-semibold text-[var(--text-primary)]">Free · 0 USD</p>
+                <p className="mt-1 text-[var(--text-muted)]">2 exchanges · 2 robots simulation · 5 scans/j · 10 backtests/j · news crypto · IA locale</p>
+              </div>
+              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <p className="font-semibold text-[var(--text-primary)]">Pro · {billing.plans.find((p) => p.plan === 'PRO')?.priceUsd ?? 19} USD / {billing.periodDays} j</p>
+                <p className="mt-1 text-[var(--text-muted)]">5 exchanges · 3 robots sim + 1 réel · 1 wallet en garde · 20 scans/j · 20 backtests/j · 4 IA/j · 3 news/j</p>
+              </div>
+              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <p className="font-semibold text-[var(--text-primary)]">VIP · {billing.plans.find((p) => p.plan === 'VIP')?.priceUsd ?? 59} USD / {billing.periodDays} j</p>
+                <p className="mt-1 text-[var(--text-muted)]">10 exchanges · 10 robots sim + 5 réels · 3 wallets dont EVM · 50 scans/j · 100 backtests/j · 12 IA/j · 12 news/j</p>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleSubscribe}
-                disabled={billingBusy || !billing.billingConfigured || user.isDemo}
-                className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-50"
-              >
-                <CreditCard className="w-4 h-4" />
-                <span>{billingBusy ? 'Redirection…' : billing.active ? 'Renouveler / prolonger' : 'Payer l’abonnement'}</span>
-              </button>
+              {billing.plans.map((offer) => (
+                <button
+                  key={offer.plan}
+                  type="button"
+                  onClick={() => handleSubscribe(offer.plan)}
+                  disabled={billingBusy || !billing.billingConfigured || user.isDemo}
+                  className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-50"
+                >
+                  <CreditCard className="w-4 h-4" />
+                  <span>
+                    {billingBusy
+                      ? 'Redirection…'
+                      : billing.plan === offer.plan && billing.active
+                        ? `Renouveler ${offer.label} · ${offer.priceUsd} USD`
+                        : `Payer ${offer.label} · ${offer.priceUsd} USD`}
+                  </span>
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={() => loadBilling()}
@@ -453,6 +481,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <RefreshCw className="w-4 h-4" />
                 <span>Actualiser</span>
               </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[var(--text-secondary)]">
+              <p>Scans aujourd’hui : {billing.usage.scansUsed}/{billing.limits.scansPerDay}</p>
+              <p>Backtests aujourd’hui : {billing.usage.backtestsUsed}/{billing.limits.backtestsPerDay}</p>
+              <p>News aujourd’hui : {billing.usage.newsUsed}/{billing.limits.newsSearchesPerDay}</p>
+              <p>IA aujourd’hui : {billing.usage.aiUsed}/{billing.limits.aiQuestionsPerDay}</p>
             </div>
 
             {!billing.billingConfigured && (
