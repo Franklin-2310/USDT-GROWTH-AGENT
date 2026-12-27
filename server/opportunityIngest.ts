@@ -1,4 +1,9 @@
-import type { Opportunity, OpportunitySimulationProfile, OpportunityTrustInputs } from '../src/types/domain.ts';
+import type {
+  Opportunity,
+  OpportunityRealExecution,
+  OpportunitySimulationProfile,
+  OpportunityTrustInputs,
+} from '../src/types/domain.ts';
 
 /**
  * Ingestion d'opportunités vérifiées (import manuel, flux partenaire, scraping
@@ -96,6 +101,23 @@ export function validateSimulationProfile(
       capitalProtected,
     },
   };
+}
+
+/** Valide la route d'exécution réelle (phase 23). Absente = opportunité simulée seulement. */
+export function validateRealExecution(
+  raw: unknown
+): { ok: true; value: OpportunityRealExecution | undefined } | { ok: false; reason: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'realExecution doit être un objet' };
+  const input = raw as Record<string, unknown>;
+  if (input.venue !== 'EXCHANGE_SPOT') {
+    return { ok: false, reason: 'realExecution.venue doit valoir EXCHANGE_SPOT' };
+  }
+  const symbol = typeof input.symbol === 'string' ? input.symbol.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9]{2,12}\/[A-Z0-9]{2,12}$/.test(symbol)) {
+    return { ok: false, reason: 'realExecution.symbol invalide (format BASE/QUOTE attendu)' };
+  }
+  return { ok: true, value: { venue: 'EXCHANGE_SPOT', symbol } };
 }
 
 export function validateTrustInputs(
@@ -229,6 +251,8 @@ export function validateOpportunityInput(raw: unknown): { ok: true; value: Oppor
   if (!trust.ok) return { ok: false, reason: trust.reason };
   const simulation = validateSimulationProfile(input.simulation);
   if (!simulation.ok) return { ok: false, reason: simulation.reason };
+  const realExecution = validateRealExecution(input.realExecution);
+  if (!realExecution.ok) return { ok: false, reason: realExecution.reason };
 
   const steps = Array.isArray(input.steps)
     ? input.steps.map((step) => str(step, 200)).filter((step): step is string => Boolean(step)).slice(0, 12)
@@ -281,6 +305,7 @@ export function validateOpportunityInput(raw: unknown): { ok: true; value: Oppor
       isDemo: false,
       ...(trust.value ? { trustInputs: trust.value } : {}),
       ...(simulation.value ? { simulation: simulation.value } : {}),
+      ...(realExecution.value ? { realExecution: realExecution.value } : {}),
     },
   };
 }

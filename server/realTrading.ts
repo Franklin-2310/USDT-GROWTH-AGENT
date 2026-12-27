@@ -294,7 +294,15 @@ function priceFromTicker(ticker: { last?: unknown; close?: unknown; ask?: unknow
  */
 export async function executeRealOrder(
   client: CcxtRealClient,
-  order: { symbol: string; side: 'BUY' | 'SELL'; type: 'MARKET' | 'LIMIT'; amountUsdt: number; limitPrice: number | null }
+  order: {
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    type: 'MARKET' | 'LIMIT';
+    amountUsdt: number;
+    limitPrice: number | null;
+    /** Quantité de base imposée (vente d'une position existante). */
+    baseQuantity?: number;
+  }
 ): Promise<OrderExecutionResult> {
   const [baseAsset, quoteAsset] = order.symbol.split('/');
   if (!baseAsset || !quoteAsset) {
@@ -332,7 +340,12 @@ export async function executeRealOrder(
       return { ok: false, baseQuantity: 0, referencePrice: null, error: 'Prix de référence invalide.' };
     }
 
-    let baseQuantity = computeBaseQuantity(order.amountUsdt, referencePrice);
+    let baseQuantity: number | null;
+    if (typeof order.baseQuantity === 'number' && Number.isFinite(order.baseQuantity) && order.baseQuantity > 0) {
+      baseQuantity = order.baseQuantity;
+    } else {
+      baseQuantity = computeBaseQuantity(order.amountUsdt, referencePrice);
+    }
     if (baseQuantity === null) {
       return { ok: false, baseQuantity: 0, referencePrice, error: 'Quantité calculée invalide.' };
     }

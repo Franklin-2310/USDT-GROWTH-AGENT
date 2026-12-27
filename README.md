@@ -109,6 +109,7 @@ rappelé au démarrage.
 | `npm run test:phase16:e2e` | recette HTTP du wallet en garde interne (étape 1 sans blockchain) — **exige un serveur local lancé** avec `CUSTODY_WALLET_ENABLED=true` et `SCAN_TRIGGER_SECRET` (voir `docs/PHASE16-CUSTODY.md`) |
 | `npm run test:phase17` | wallet en garde EVM : clé chiffrée, adresse, RLP, calldata ERC-20, signature EIP-1559, envoi et dépôts via RPC simulé (aucun serveur requis) |
 | `npm run test:phase17:e2e` | recette HTTP du wallet en garde EVM (étape 2, clés privées + on-chain) — **exige un serveur local lancé** avec `CUSTODY_WALLET_ENABLED=true`, `CUSTODY_EVM_ENABLED=true` et `SCAN_TRIGGER_SECRET` (voir `docs/PHASE17-CUSTODY-EVM.md`) |
+| `npm run test:phase23` | capital réel délégué : drapeaux, préférences, validité dynamique, répartition, sorties, valorisation, ingestion de route réelle (aucun serveur requis, aucun ordre réel) |
 | `npm run secrets:scan` | scan gitleaks du dépôt (`.gitleaks.toml`) ; `npm run secrets:staged` pour les fichiers indexés |
 
 ```bash

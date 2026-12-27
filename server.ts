@@ -104,6 +104,21 @@ import {
   validateCapitalPlanInput,
 } from './server/capitalSim.ts';
 import {
+  computeRealAllocations,
+  DEFAULT_CAPITAL_PREFERENCES,
+  evaluateRealPositionExit,
+  markRealPosition,
+  REAL_CAPITAL_DISCLAIMER,
+  REAL_CAPITAL_PHRASES,
+  realCapitalDisabledReason,
+  realCapitalFlagEnabled,
+  realPositionMarketValueUsdt,
+  realPositionStopLossTriggered,
+  realPositionUnrealizedPnlUsdt,
+  selectRealCapitalCandidates,
+  validateCapitalPreferences,
+} from './server/capitalAgent.ts';
+import {
   isValidTelegramChatId,
   sendTelegramMessage,
   telegramConfigured,
@@ -201,6 +216,9 @@ import type {
   MissionTask,
   Opportunity,
   PaperOrder,
+  RealCapitalAgent,
+  RealCapitalPosition,
+  RealCapitalSnapshot,
   RealOrder,
   RealTradingMandate,
   RealTradingSnapshot,
@@ -1580,6 +1598,8 @@ app.post('/api/v1/auth/delete-account', requireAuth, (req: AuthedRequest, res: R
   store.opportunityActions = store.opportunityActions.filter((x) => x.userId !== uid);
   store.capitalPlans = store.capitalPlans.filter((x) => x.userId !== uid);
   store.simPositions = store.simPositions.filter((x) => x.userId !== uid);
+  store.capitalAgents = store.capitalAgents.filter((x) => x.userId !== uid);
+  store.realCapitalPositions = store.realCapitalPositions.filter((x) => x.userId !== uid);
   store.botBacktests = store.botBacktests.filter((x) => x.userId !== uid);
   store.botRuns = store.botRuns.filter((x) => x.userId !== uid);
   store.botTrades = store.botTrades.filter((x) => x.userId !== uid);
@@ -4454,6 +4474,774 @@ app.post('/api/v1/capital/positions/:id/exit', requireAuth, (req: AuthedRequest,
   res.json(buildCapitalSnapshot(user.id));
 });
 
+// ==========================================
+// PHASE 23 — CAPITAL RÉEL DÉLÉGUÉ (agent)
+// Désactivé par défaut : exige REAL_CAPITAL_ENABLED=true et
+// REAL_TRADING_ENABLED=true, un plan Pro/VIP, un mandat auto armé et une
+// connexion exchange réelle. Les sorties de risque restent prioritaires.
+// ==========================================
+function roundUsd(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function findCapitalAgent(userId: string): RealCapitalAgent | null {
+  return store.capitalAgents.find((a) => a.userId === userId) ?? null;
+}
+
+function ensureCapitalAgentDraft(user: StoredUser): RealCapitalAgent {
+  const existing = findCapitalAgent(user.id);
+  if (existing) return existing;
+  const nowIso = new Date().toISOString();
+  const agent: RealCapitalAgent = {
+    id: `rcap-${crypto.randomUUID()}`,
+    userId: user.id,
+    status: 'DRAFT',
+    connectionId: '',
+    providerName: '',
+    capitalUsdt: 0,
+    preferences: { ...DEFAULT_CAPITAL_PREFERENCES },
+    startedAtUtc: null,
+    stoppedAtUtc: null,
+    lastTickAtUtc: null,
+    lastTickSummary: null,
+    createdAtUtc: nowIso,
+    updatedAtUtc: nowIso,
+  };
+  store.capitalAgents.push(agent);
+  return agent;
+}
+
+function validAutoMandate(userId: string, now = new Date()): RealTradingMandate | null {
+  const mandate = store.realMandates.find((m) => m.userId === userId);
+  if (!mandate || !mandate.active || mandate.autoAllowed !== true) return null;
+  if (Date.parse(mandate.expiresAtUtc) <= now.getTime()) return null;
+  return mandate;
+}
+
+function realCapitalBlockReason(user: StoredUser, now = new Date()): string | null {
+  if (user.isDemo) return 'Compte DEMO : le capital réel est interdit. Créez un compte réel vérifié.';
+  if (!realCapitalFlagEnabled()) return realCapitalDisabledReason();
+  const plan = getEffectivePlan(user.id, now);
+  const limits = getPlanLimits(plan);
+  if (limits.realCapitalMaxUsdt <= 0) {
+    return `Plan ${getPlanLabel(plan)} : capital réel indisponible (simulation uniquement). Passez en Pro ou VIP.`;
+  }
+  if (!user.emailVerified) return 'Confirmez votre adresse e-mail avant de déléguer du capital réel.';
+  if (!isSubscriptionActive(user.id, now)) {
+    return 'Abonnement mensuel inactif : activez l’abonnement dans Paramètres → Abonnement pour déléguer du capital réel.';
+  }
+  const config = realConfigFor(user);
+  if (!config.enabled) return realTradingDisabledReason(config);
+  return null;
+}
+
+function buildRealCapitalSnapshot(user: StoredUser): RealCapitalSnapshot {
+  const now = new Date();
+  const plan = getEffectivePlan(user.id, now);
+  const limits = getPlanLimits(plan);
+  const agent = findCapitalAgent(user.id);
+  const preferences = agent?.preferences ?? { ...DEFAULT_CAPITAL_PREFERENCES };
+  const positions = store.realCapitalPositions.filter((p) => p.userId === user.id).slice(0, 200);
+  const open = positions.filter((p) => p.status === 'OPEN' || p.status === 'EXITING');
+  const totalInvestedUsdt = roundUsd(open.reduce((acc, p) => acc + p.allocatedUsdt, 0));
+  const totalValueUsdt = roundUsd(open.reduce((acc, p) => acc + realPositionMarketValueUsdt(p), 0));
+  const unrealizedPnlUsdt = roundUsd(open.reduce((acc, p) => acc + realPositionUnrealizedPnlUsdt(p), 0));
+  const realizedPnlUsdt = roundUsd(
+    positions.reduce((acc, p) => acc + (p.realizedPnlUsdt ?? 0), 0)
+  );
+  const monthlyIncomeProjectionUsdt = roundUsd(
+    open.reduce((acc, p) => acc + (p.allocatedUsdt * (p.aprPct / 100)) / 12, 0)
+  );
+  const eligibleCount = selectRealCapitalCandidates({
+    opportunities: opportunitiesWithVerification(),
+    preferences,
+    now,
+  }).length;
+  const disabledReason = realCapitalBlockReason(user, now);
+  const mandate = store.realMandates.find((m) => m.userId === user.id) ?? null;
+  const autoMandateValid = Boolean(validAutoMandate(user.id, now));
+  const connections = store.realConnections
+    .filter((c) => c.userId === user.id)
+    .map((c) => ({
+      id: c.id,
+      providerName: c.providerName,
+      maskedAccount: c.maskedAccount,
+      status: c.status,
+      lastBalanceUsdt: c.lastBalanceUsdt,
+    }));
+  return {
+    enabled: disabledReason === null,
+    disabledReason,
+    plan,
+    limits: {
+      realCapitalMaxUsdt: limits.realCapitalMaxUsdt,
+      maxPositions: limits.realCapitalMaxPositions,
+    },
+    agent,
+    positions,
+    eligibleCount,
+    preferences,
+    monthlyIncomeProjectionUsdt,
+    totalInvestedUsdt,
+    totalValueUsdt,
+    unrealizedPnlUsdt,
+    realizedPnlUsdt,
+    connections,
+    mandate,
+    autoMandateValid,
+    phrases: { start: REAL_CAPITAL_PHRASES.start },
+    disclaimer: REAL_CAPITAL_DISCLAIMER,
+  };
+}
+
+interface RealCapitalTickResult {
+  ok: boolean;
+  opened: number;
+  closed: number;
+  failed: number;
+  exitsPending: number;
+  messages: string[];
+  skipped?: string;
+}
+
+const realCapitalTickLocks = new Set<string>();
+
+async function realClientPrice(client: CcxtRealClient, symbol: string): Promise<number | null> {
+  if (typeof client.fetchTicker !== 'function') return null;
+  try {
+    const ticker = await client.fetchTicker(symbol);
+    for (const candidate of [ticker.last, ticker.close, ticker.ask, ticker.bid]) {
+      const value = Number(candidate);
+      if (Number.isFinite(value) && value > 0) return value;
+    }
+  } catch {
+    // prix indisponible : le dernier prix connu est conservé
+  }
+  return null;
+}
+
+/**
+ * Cycle de l'agent de capital réel : contrôle de validité des opportunités,
+ * sorties automatiques, puis réallocation dynamique dans l'enveloppe déléguée.
+ */
+async function runRealCapitalAgent(
+  user: StoredUser,
+  opts: { now?: Date; trigger: string; forceOpen?: boolean; closeAll?: boolean }
+): Promise<RealCapitalTickResult> {
+  const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
+  const result: RealCapitalTickResult = {
+    ok: true,
+    opened: 0,
+    closed: 0,
+    failed: 0,
+    exitsPending: 0,
+    messages: [],
+  };
+  const agent = findCapitalAgent(user.id);
+  if (!agent || agent.status !== 'ACTIVE') return { ...result, ok: false, skipped: 'Agent inactif.' };
+  if (realCapitalTickLocks.has(user.id)) return { ...result, ok: false, skipped: 'Cycle déjà en cours.' };
+  realCapitalTickLocks.add(user.id);
+  try {
+    const blockReason = opts.closeAll
+      ? user.isDemo
+        ? 'Compte DEMO : le capital réel est interdit.'
+        : !realCapitalFlagEnabled()
+          ? realCapitalDisabledReason()
+          : null
+      : realCapitalBlockReason(user, now);
+    if (blockReason) {
+      agent.lastTickAtUtc = nowIso;
+      agent.lastTickSummary = `Cycle ignoré : ${blockReason}`;
+      agent.updatedAtUtc = nowIso;
+      return { ...result, ok: false, skipped: blockReason };
+    }
+    const conn = store.realConnections.find((c) => c.id === agent.connectionId && c.userId === user.id);
+    if (!conn || conn.status !== 'CONNECTED') {
+      agent.lastTickAtUtc = nowIso;
+      agent.lastTickSummary = 'Cycle ignoré : connexion réelle indisponible. Reconnectez une clé valide dans Trading réel.';
+      agent.updatedAtUtc = nowIso;
+      return { ...result, ok: false, skipped: agent.lastTickSummary };
+    }
+    const mandate = validAutoMandate(user.id, now);
+    if (!mandate) {
+      const summary = `Mandat auto requis ou expiré : réarmez-le dans Trading réel (mot de passe + phrase « ${REAL_PHRASES.auto} »).`;
+      if (!String(agent.lastTickSummary ?? '').startsWith('Mandat auto requis')) {
+        pushCapitalAlert(
+          user,
+          'Capital réel : mandat requis',
+          `${summary} Les positions ouvertes restent surveillées sans nouvel ordre.`,
+          'WARNING'
+        );
+      }
+      agent.lastTickAtUtc = nowIso;
+      agent.lastTickSummary = summary;
+      agent.updatedAtUtc = nowIso;
+      return { ...result, ok: false, skipped: summary };
+    }
+    const config = realConfigFor(user);
+    let client: CcxtRealClient;
+    let secrets: string[] = [];
+    try {
+      const credentials = realCredentialsOf(user, conn);
+      secrets = [credentials.apiKey, credentials.apiSecret, credentials.passphrase ?? ''];
+      client = await createRealExchangeClient(conn.provider, credentials);
+    } catch (error) {
+      const message = sanitizeRealError(error instanceof Error ? error.message : String(error), secrets) || 'Identifiants réels illisibles.';
+      agent.lastTickAtUtc = nowIso;
+      agent.lastTickSummary = `Cycle ignoré : ${message}`;
+      agent.updatedAtUtc = nowIso;
+      return { ...result, ok: false, skipped: agent.lastTickSummary };
+    }
+
+    let credentialsRejected = false;
+    const dayKey = nowIso.slice(0, 10);
+    const countTodayOrders = () =>
+      store.realOrders.filter(
+        (o) =>
+          o.userId === user.id &&
+          o.createdAtUtc.slice(0, 10) === dayKey &&
+          !['FAILED', 'REJECTED', 'CANCELED'].includes(o.status)
+      );
+    let dayCount = countTodayOrders().length;
+    let dayNotional = countTodayOrders().reduce((acc, o) => acc + o.amountUsdt, 0);
+
+    const recordOrder = (
+      side: 'BUY' | 'SELL',
+      symbol: string,
+      amountUsdt: number,
+      outcome: {
+        ok: boolean;
+        baseQuantity: number;
+        referencePrice: number | null;
+        exchangeOrderId?: string | null;
+        status?: string;
+        filledQuantity?: number;
+        averagePrice?: number | null;
+        feeUsdt?: number | null;
+        error?: string;
+        credentialsRejected?: boolean;
+      },
+      positionId: string | null
+    ): RealOrder => {
+      const order: RealOrder = {
+        id: `rord-${crypto.randomUUID()}`,
+        userId: user.id,
+        connectionId: conn.id,
+        provider: conn.provider,
+        symbol,
+        side,
+        type: 'MARKET',
+        amountUsdt: roundUsd(amountUsdt),
+        baseQuantity: outcome.baseQuantity,
+        limitPrice: null,
+        status: outcome.ok ? ((outcome.status as RealOrder['status']) ?? 'SUBMITTED') : outcome.credentialsRejected ? 'REJECTED' : 'FAILED',
+        exchangeOrderId: outcome.exchangeOrderId ?? null,
+        filledQuantity: outcome.filledQuantity ?? 0,
+        averagePrice: outcome.averagePrice ?? null,
+        feeUsdt: outcome.feeUsdt ?? null,
+        idempotencyKey: `capital-${side.toLowerCase()}-${crypto.randomUUID()}`,
+        errorMessage: outcome.ok ? null : sanitizeRealError(outcome.error ?? 'Erreur exchange.', secrets) || 'Erreur exchange.',
+        createdAtUtc: nowIso,
+        updatedAtUtc: nowIso,
+        source: 'CAPITAL_AGENT',
+        capitalPositionId: positionId,
+        isReal: true,
+      };
+      store.realOrders.unshift(order);
+      return order;
+    };
+
+    const applyCredentialsRejected = (): void => {
+      credentialsRejected = true;
+      conn.status = 'REVOKED';
+      conn.errorMessage = 'Clés refusées par l’exchange lors d’un ordre réel.';
+      revokeRealMandate(user.id, 'Clés réelles refusées');
+      pushRealAlert(user, 'Clés réelles refusées', `Connexion ${conn.providerName} révoquée : l’exchange a refusé la clé.`, 'ERROR');
+    };
+
+    const openBuy = async (
+      allocation: {
+        opportunityId: string;
+        title: string;
+        platform: string;
+        category: Opportunity['category'];
+        network: string;
+        symbol: string;
+        aprPct: number;
+        amountUsdt: number;
+        trustScore: number;
+      }
+    ): Promise<boolean> => {
+      if (credentialsRejected) return false;
+      const guard = evaluateRealOrderGuardrails({
+        config,
+        mandate: {
+          active: mandate.active,
+          expiresAtUtc: mandate.expiresAtUtc,
+          maxOrderUsdt: mandate.maxOrderUsdt,
+          maxDailyUsdt: mandate.maxDailyUsdt,
+          maxOrdersPerDay: mandate.maxOrdersPerDay,
+          autoAllowed: mandate.autoAllowed === true,
+        },
+        amountUsdt: allocation.amountUsdt,
+        dayOrdersCount: dayCount,
+        dayNotionalUsdt: dayNotional,
+        now,
+        requireAuto: true,
+      });
+      if (!guard.ok) {
+        result.messages.push(`Ordre d’achat ignoré (${allocation.symbol}) : ${guard.error}`);
+        return false;
+      }
+      let outcome;
+      try {
+        outcome = await executeRealOrder(client, {
+          symbol: allocation.symbol,
+          side: 'BUY',
+          type: 'MARKET',
+          amountUsdt: allocation.amountUsdt,
+          limitPrice: null,
+        });
+      } catch (error) {
+        outcome = {
+          ok: false,
+          baseQuantity: 0,
+          referencePrice: null,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      const order = recordOrder('BUY', allocation.symbol, allocation.amountUsdt, outcome, null);
+      if (!outcome.ok) {
+        result.failed += 1;
+        result.messages.push(`Achat ${allocation.symbol} non exécuté : ${order.errorMessage}`);
+        appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_REAL_ORDER', 'ERROR', `BUY ${allocation.symbol} ${allocation.amountUsdt} USDT : ${order.errorMessage}`);
+        if (outcome.credentialsRejected) applyCredentialsRejected();
+        return false;
+      }
+      dayCount += 1;
+      dayNotional += allocation.amountUsdt;
+      const quantity = outcome.filledQuantity && outcome.filledQuantity > 0 ? outcome.filledQuantity : outcome.baseQuantity;
+      const entryPrice = outcome.averagePrice && outcome.averagePrice > 0 ? outcome.averagePrice : outcome.referencePrice ?? 0;
+      const position: RealCapitalPosition = {
+        id: `rcpos-${crypto.randomUUID()}`,
+        userId: user.id,
+        agentId: agent.id,
+        opportunityId: allocation.opportunityId,
+        title: allocation.title,
+        platform: allocation.platform,
+        category: allocation.category,
+        network: allocation.network,
+        symbol: allocation.symbol,
+        connectionId: conn.id,
+        provider: conn.provider,
+        allocatedUsdt: allocation.amountUsdt,
+        quantity,
+        entryPrice,
+        lastPrice: entryPrice,
+        lastPriceAtUtc: nowIso,
+        status: 'OPEN',
+        openedAtUtc: nowIso,
+        closedAtUtc: null,
+        exitReason: null,
+        exitProceedsUsdt: null,
+        realizedPnlUsdt: null,
+        openOrderId: order.id,
+        closeOrderId: null,
+        trustScoreAtEntry: allocation.trustScore,
+        aprPct: allocation.aprPct,
+        lastError: null,
+        isSimulationOnly: false,
+      };
+      order.capitalPositionId = position.id;
+      store.realCapitalPositions.unshift(position);
+      result.opened += 1;
+      result.messages.push(`Position ouverte : ${allocation.title} (${allocation.symbol}, ${allocation.amountUsdt} USDT).`);
+      appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_REAL_ORDER', 'SUCCESS', `BUY ${allocation.symbol} ${allocation.amountUsdt} USDT (${order.status})`);
+      pushCapitalAlert(user, 'Capital réel : position ouverte', `${allocation.title} · ${allocation.symbol} · ${allocation.amountUsdt} USDT investis.`, 'CONFIRMED');
+      return true;
+    };
+
+    try {
+      // 1) Contrôle de validité et sorties de risque (prioritaires).
+      const preferences = agent.preferences;
+      const plan = store.capitalPlans.find((p) => p.userId === user.id);
+      const stopLossPct = plan?.stopLossPct ?? 10;
+      const posIds = store.realCapitalPositions
+        .filter((p) => p.userId === user.id && (p.status === 'OPEN' || p.status === 'EXITING'))
+        .map((p) => p.id);
+      for (const posId of posIds) {
+        if (credentialsRejected) break;
+        const index = store.realCapitalPositions.findIndex((p) => p.id === posId);
+        if (index < 0) continue;
+        let position = store.realCapitalPositions[index];
+        if (position.status !== 'OPEN' && position.status !== 'EXITING') continue;
+        const price = await realClientPrice(client, position.symbol);
+        position = markRealPosition(position, price, now);
+        const opportunity = store.opportunities.find((o) => o.id === position.opportunityId);
+        let shouldExit = false;
+        let reason: string | null = null;
+        if (opts.closeAll) {
+          shouldExit = true;
+          reason = 'Arrêt de l’agent de capital réel';
+        } else if (position.status === 'EXITING') {
+          shouldExit = true;
+          reason = position.exitReason ?? 'Sortie en attente';
+        } else {
+          const evaluation = evaluateRealPositionExit({ position, opportunity, preferences, now });
+          if (evaluation.shouldExit) {
+            shouldExit = true;
+            reason = evaluation.reason;
+          } else if (price !== null && realPositionStopLossTriggered(position, stopLossPct, price)) {
+            shouldExit = true;
+            reason = `Seuil de perte atteint (${stopLossPct} %) : sortie automatique.`;
+          }
+        }
+        if (!shouldExit) {
+          store.realCapitalPositions[index] = position;
+          continue;
+        }
+        const markPrice = position.lastPrice > 0 ? position.lastPrice : position.entryPrice;
+        const amountUsdt = Math.max(0.01, roundUsd(position.quantity * markPrice));
+        let outcome;
+        try {
+          outcome = await executeRealOrder(client, {
+            symbol: position.symbol,
+            side: 'SELL',
+            type: 'MARKET',
+            amountUsdt,
+            limitPrice: null,
+            baseQuantity: position.quantity,
+          });
+        } catch (error) {
+          outcome = {
+            ok: false,
+            baseQuantity: 0,
+            referencePrice: null,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+        const order = recordOrder('SELL', position.symbol, amountUsdt, outcome, position.id);
+        if (!outcome.ok) {
+          result.failed += 1;
+          result.exitsPending += 1;
+          store.realCapitalPositions[index] = {
+            ...position,
+            status: 'EXITING',
+            exitReason: reason,
+            lastError: order.errorMessage,
+          };
+          result.messages.push(`Vente ${position.symbol} non exécutée : ${order.errorMessage}. Nouvel essai au prochain cycle.`);
+          appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_REAL_ORDER', 'ERROR', `SELL ${position.symbol} : ${order.errorMessage}`);
+          pushCapitalAlert(user, 'Capital réel : sortie en attente', `${position.title} : ${order.errorMessage}`, 'ERROR');
+          if (outcome.credentialsRejected) applyCredentialsRejected();
+          continue;
+        }
+        const sellPrice = outcome.averagePrice && outcome.averagePrice > 0 ? outcome.averagePrice : markPrice;
+        const proceeds = roundUsd(position.quantity * sellPrice);
+        const realized = roundUsd(proceeds - position.allocatedUsdt);
+        store.realCapitalPositions[index] = {
+          ...position,
+          lastPrice: sellPrice,
+          lastPriceAtUtc: nowIso,
+          status: 'CLOSED',
+          closedAtUtc: nowIso,
+          exitReason: reason,
+          exitProceedsUsdt: proceeds,
+          realizedPnlUsdt: realized,
+          closeOrderId: order.id,
+          lastError: null,
+        };
+        result.closed += 1;
+        result.messages.push(`Position fermée : ${position.title} (${position.symbol}) · ${reason} · PnL réalisé ${realized} USDT.`);
+        appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_REAL_ORDER', 'SUCCESS', `SELL ${position.symbol} ${position.quantity} (${order.status}) : ${reason} · PnL ${realized} USDT`);
+        pushCapitalAlert(user, 'Capital réel : position fermée', `${position.title} · ${position.symbol} · ${reason} · PnL réalisé ${realized} USDT.`, 'INFO');
+        if (Number.isFinite(realized) && realized < 0) {
+          // Perte réalisée : signalée dans l'alerte de clôture, sans masquer le montant.
+        }
+      }
+
+      // 2) Réallocation dynamique dans l'enveloppe déléguée.
+      const canOpen = !opts.closeAll && !credentialsRejected && (opts.forceOpen === true || preferences.autoRebalance);
+      if (canOpen) {
+        const openPositions = store.realCapitalPositions.filter(
+          (p) => p.userId === user.id && (p.status === 'OPEN' || p.status === 'EXITING')
+        );
+        const limits = getPlanLimits(getEffectivePlan(user.id, now));
+        const dailyCap = Math.min(config.maxDailyUsdt, mandate.maxDailyUsdt);
+        const ordersCap = Math.min(config.maxOrdersPerDay, mandate.maxOrdersPerDay);
+        const remainingDaily = Math.max(0, roundUsd(dailyCap - dayNotional));
+        const remainingOrders = Math.max(0, ordersCap - dayCount);
+        const maxPositions = Math.max(0, Math.min(limits.realCapitalMaxPositions, remainingOrders));
+        const maxPerOrder = Math.max(0, Math.min(config.maxOrderUsdt, mandate.maxOrderUsdt, remainingDaily));
+        if (maxPositions > 0 && remainingDaily >= 1 && maxPerOrder >= 1) {
+          const planned = computeRealAllocations({
+            capitalUsdt: agent.capitalUsdt,
+            reservePct: plan?.reservePct ?? 15,
+            maxPerOpportunityPct: plan?.maxPerOpportunityPct ?? 30,
+            maxPositions,
+            maxPerOrderUsdt: maxPerOrder,
+            opportunities: opportunitiesWithVerification(),
+            preferences,
+            existingExposure: openPositions.map((p) => ({ opportunityId: p.opportunityId, allocatedUsdt: p.allocatedUsdt })),
+            now,
+          });
+          for (const allocation of planned.allocations) {
+            if (credentialsRejected) break;
+            const opened = await openBuy(allocation);
+            if (!opened) continue;
+          }
+          if (planned.allocations.length === 0 && result.opened === 0 && result.closed === 0) {
+            result.messages.push(...planned.notes);
+          }
+        } else if (result.opened === 0 && result.closed === 0) {
+          result.messages.push('Aucun nouvel achat : plafond journalier ou nombre d’ordres du jour atteint.');
+        }
+      }
+    } finally {
+      try {
+        client.close?.();
+      } catch {
+        // fermeture best-effort
+      }
+    }
+
+    agent.lastTickAtUtc = nowIso;
+    agent.lastTickSummary =
+      result.messages.length > 0
+        ? result.messages.slice(0, 4).join(' ')
+        : 'Cycle terminé : aucune action requise.';
+    agent.updatedAtUtc = nowIso;
+    saveStore();
+    if (opts.trigger !== 'CRON' || result.opened + result.closed + result.failed > 0) {
+      appendAuditEvent(
+        user.id,
+        maskEmail(user.email),
+        'CAPITAL_REAL_TICK',
+        'SUCCESS',
+        `${opts.trigger} : ${result.opened} ouverture(s), ${result.closed} clôture(s), ${result.failed} échec(s), ${result.exitsPending} sortie(s) en attente`
+      );
+    }
+    return result;
+  } finally {
+    realCapitalTickLocks.delete(user.id);
+  }
+}
+
+app.get('/api/v1/capital/real', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(buildRealCapitalSnapshot(req.user!));
+});
+
+app.put('/api/v1/capital/real/preferences', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const parsed = validateCapitalPreferences(req.body?.preferences ?? req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const agent = ensureCapitalAgentDraft(user);
+  agent.preferences = parsed.value;
+  agent.updatedAtUtc = new Date().toISOString();
+  saveStore();
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'CAPITAL_REAL_PREFERENCES',
+    'SUCCESS',
+    `Préférences : ${parsed.value.categories.join(',') || 'toutes catégories'}, confiance ≥ ${parsed.value.minTrustScore}, APR ≥ ${parsed.value.minAprPct} %, verrou ≤ ${parsed.value.maxLockDays} j, rééquilibrage ${parsed.value.autoRebalance ? 'oui' : 'non'}`
+  );
+  // Application dynamique immédiate si l'agent est actif.
+  let tick: RealCapitalTickResult | null = null;
+  if (agent.status === 'ACTIVE' && realCapitalFlagEnabled()) {
+    try {
+      tick = await runRealCapitalAgent(user, { trigger: 'PREFERENCES' });
+    } catch (error) {
+      logError('capital-real-preferences', error);
+    }
+  }
+  res.json({ ...buildRealCapitalSnapshot(user), tick });
+});
+
+app.post('/api/v1/capital/real/start', requireAuth, requireVerifiedEmail, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const blockReason = realCapitalBlockReason(user, now);
+  if (blockReason) {
+    res.status(403).json({ code: blockReason.includes('Plan ') ? 'PLAN_UPGRADE_REQUIRED' : 'REAL_CAPITAL_DISABLED', error: blockReason });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const plan = getEffectivePlan(user.id, now);
+  const limits = getPlanLimits(plan);
+  const capitalUsdt = Number(body.capitalUsdt);
+  if (!Number.isFinite(capitalUsdt) || capitalUsdt < 1) {
+    res.status(400).json({ error: 'Montant de capital réel invalide (1 USDT minimum).' });
+    return;
+  }
+  if (capitalUsdt > limits.realCapitalMaxUsdt) {
+    res.status(403).json({
+      code: 'REAL_CAPITAL_QUOTA_REACHED',
+      plan,
+      limit: limits.realCapitalMaxUsdt,
+      error: `Le plan ${getPlanLabel(plan)} autorise au maximum ${limits.realCapitalMaxUsdt} USDT de capital réel délégué.`,
+    });
+    return;
+  }
+  if (typeof body.password !== 'string' || !verifyPassword(body.password, user.passwordHash)) {
+    res.status(403).json({ error: 'Mot de passe incorrect.' });
+    return;
+  }
+  if (typeof body.confirmText !== 'string' || body.confirmText.trim() !== REAL_CAPITAL_PHRASES.start) {
+    res.status(400).json({
+      code: 'CONFIRM_PHRASE_REQUIRED',
+      error: `Saisissez la phrase « ${REAL_CAPITAL_PHRASES.start} » pour déléguer du capital réel.`,
+    });
+    return;
+  }
+  const mandate = validAutoMandate(user.id, now);
+  if (!mandate) {
+    res.status(409).json({
+      code: 'AUTO_MANDATE_REQUIRED',
+      error: `Capital réel non autorisé. Armez d’abord le mandat auto dans l’onglet Trading réel (mot de passe + phrase « ${REAL_PHRASES.auto} »).`,
+    });
+    return;
+  }
+  const existingAgent = findCapitalAgent(user.id);
+  const openPositions = store.realCapitalPositions.filter(
+    (p) => p.userId === user.id && (p.status === 'OPEN' || p.status === 'EXITING')
+  );
+  if (existingAgent?.status === 'ACTIVE' && openPositions.length > 0) {
+    res.status(409).json({
+      error: 'Un agent de capital réel est déjà actif avec des positions ouvertes. Arrêtez-le avant de redémarrer.',
+    });
+    return;
+  }
+  const conn = store.realConnections.find((c) => c.id === body.connectionId && c.userId === user.id);
+  if (!conn) {
+    res.status(404).json({ error: 'Connexion réelle introuvable.' });
+    return;
+  }
+  if (conn.status !== 'CONNECTED') {
+    res.status(409).json({ error: `Connexion réelle indisponible (${conn.status}). Reconnectez une clé valide.` });
+    return;
+  }
+  const prefsParsed = body.preferences !== undefined ? validateCapitalPreferences(body.preferences) : null;
+  if (prefsParsed && !prefsParsed.ok) {
+    res.status(400).json({ error: prefsParsed.error });
+    return;
+  }
+  const preferences = prefsParsed?.ok
+    ? prefsParsed.value
+    : existingAgent?.preferences ?? { ...DEFAULT_CAPITAL_PREFERENCES };
+
+  const config = realConfigFor(user);
+  const dayKey = nowIso.slice(0, 10);
+  const today = store.realOrders.filter(
+    (o) =>
+      o.userId === user.id &&
+      o.createdAtUtc.slice(0, 10) === dayKey &&
+      !['FAILED', 'REJECTED', 'CANCELED'].includes(o.status)
+  );
+  const dayNotional = today.reduce((acc, o) => acc + o.amountUsdt, 0);
+  const dayCount = today.length;
+  const dailyCap = Math.min(config.maxDailyUsdt, mandate.maxDailyUsdt);
+  const remainingDaily = roundUsd(dailyCap - dayNotional);
+  if (capitalUsdt > remainingDaily) {
+    res.status(409).json({
+      code: 'REAL_DAILY_BUDGET_EXCEEDED',
+      error: `Budget réel journalier insuffisant : ${Math.max(0, remainingDaily)} USDT disponibles aujourd’hui sur le plafond du plan et du mandat.`,
+    });
+    return;
+  }
+  const ordersCap = Math.min(config.maxOrdersPerDay, mandate.maxOrdersPerDay);
+  const remainingOrders = Math.max(0, ordersCap - dayCount);
+  const orderCap = Math.min(config.maxOrderUsdt, mandate.maxOrderUsdt);
+  const planSim = store.capitalPlans.find((p) => p.userId === user.id);
+  const preview = computeRealAllocations({
+    capitalUsdt,
+    reservePct: planSim?.reservePct ?? 15,
+    maxPerOpportunityPct: planSim?.maxPerOpportunityPct ?? 30,
+    maxPositions: Math.min(limits.realCapitalMaxPositions, remainingOrders),
+    maxPerOrderUsdt: orderCap,
+    opportunities: opportunitiesWithVerification(),
+    preferences,
+    existingExposure: openPositions.map((p) => ({ opportunityId: p.opportunityId, allocatedUsdt: p.allocatedUsdt })),
+    now,
+  });
+  if (preview.allocations.length === 0) {
+    res.status(409).json({
+      code: 'NO_REAL_OPPORTUNITY',
+      error:
+        'Aucune opportunité vérifiée avec une route d’exécution réelle ne correspond à vos préférences et à vos plafonds. Ajustez vos préférences ou attendez un nouveau scan.',
+      notes: preview.notes,
+    });
+    return;
+  }
+  const agent = ensureCapitalAgentDraft(user);
+  agent.status = 'ACTIVE';
+  agent.connectionId = conn.id;
+  agent.providerName = conn.providerName;
+  agent.capitalUsdt = roundUsd(capitalUsdt);
+  agent.preferences = preferences;
+  agent.startedAtUtc = nowIso;
+  agent.stoppedAtUtc = null;
+  agent.updatedAtUtc = nowIso;
+  saveStore();
+  appendAuditEvent(
+    user.id,
+    maskEmail(user.email),
+    'CAPITAL_REAL_START',
+    'SUCCESS',
+    `Capital réel délégué ${roundUsd(capitalUsdt)} USDT sur ${conn.providerName} (${preview.allocations.length} allocation(s) prévue(s))`
+  );
+  const tick = await runRealCapitalAgent(user, { now, trigger: 'START', forceOpen: true });
+  const snapshot = buildRealCapitalSnapshot(user);
+  if (tick.opened === 0 && tick.failed > 0) {
+    res.status(502).json({ error: tick.messages[0] ?? 'Aucun ordre réel exécuté.', tick, snapshot });
+    return;
+  }
+  res.status(201).json({ tick, snapshot });
+});
+
+app.post('/api/v1/capital/real/tick', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const agent = findCapitalAgent(user.id);
+  if (!agent || agent.status !== 'ACTIVE') {
+    res.status(409).json({ error: 'Aucun agent de capital réel actif.' });
+    return;
+  }
+  const tick = await runRealCapitalAgent(user, { trigger: 'USER' });
+  res.json({ tick, snapshot: buildRealCapitalSnapshot(user) });
+});
+
+app.post('/api/v1/capital/real/stop', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const agent = findCapitalAgent(user.id);
+  if (!agent || agent.status === 'DRAFT') {
+    res.status(409).json({ error: 'Aucun agent de capital réel à arrêter.' });
+    return;
+  }
+  let tick: RealCapitalTickResult | null = null;
+  if (agent.status === 'ACTIVE') {
+    tick = await runRealCapitalAgent(user, { trigger: 'STOP', closeAll: true });
+  }
+  agent.status = 'STOPPED';
+  agent.stoppedAtUtc = new Date().toISOString();
+  agent.updatedAtUtc = new Date().toISOString();
+  agent.lastTickSummary = tick
+    ? tick.skipped
+      ? `Agent arrêté, mais sorties non exécutées : ${tick.skipped}`
+      : tick.messages.length > 0
+        ? tick.messages.slice(0, 3).join(' ')
+        : 'Agent arrêté : aucune position ouverte.'
+    : 'Agent arrêté.';
+  saveStore();
+  appendAuditEvent(user.id, maskEmail(user.email), 'CAPITAL_REAL_STOP', 'SUCCESS', 'Agent de capital réel arrêté');
+  pushCapitalAlert(user, 'Capital réel : agent arrêté', 'Aucun nouvel ordre réel ne sera envoyé.', 'INFO');
+  res.json({ tick, snapshot: buildRealCapitalSnapshot(user) });
+});
+
 app.get('/api/v1/missions', requireAuth, (req: AuthedRequest, res: Response) => {
   const now = Date.now();
   const missions = store.missions
@@ -5647,7 +6435,7 @@ app.post('/api/v1/internal/bots/tick', async (req: Request, res: Response) => {
 // SURVEILLANCE DU CAPITAL SIMULÉ (phase 10) — appelée par le cron (secret partagé).
 // Applique les intérêts courus, les sorties automatiques sur confiance dégradée
 // et, si `shockPct` est fourni (test de résistance), le seuil de perte du plan.
-app.post('/api/v1/internal/capital/monitor', (req: Request, res: Response) => {
+app.post('/api/v1/internal/capital/monitor', async (req: Request, res: Response) => {
   // Même secret que le cron des scans : le Worker Cloudflare appelle cette
   // route chaque heure avec l'en-tête x-scan-secret.
   const secret = process.env.SCAN_TRIGGER_SECRET?.trim();
@@ -5725,17 +6513,41 @@ app.post('/api/v1/internal/capital/monitor', (req: Request, res: Response) => {
     return next;
   });
 
-  if (processed > 0) {
+  // Agent de capital réel (phase 23) : uniquement si les drapeaux réels sont actifs.
+  let realAgents = 0;
+  let realOpened = 0;
+  let realClosed = 0;
+  let realFailed = 0;
+  if (realCapitalFlagEnabled()) {
+    const realNow = new Date();
+    const activeAgents = store.capitalAgents.filter((a) => a.status === 'ACTIVE').slice(0, 25);
+    for (const agent of activeAgents) {
+      const agentUser = store.users.find((u) => u.id === agent.userId);
+      if (!agentUser) continue;
+      realAgents += 1;
+      try {
+        const outcome = await runRealCapitalAgent(agentUser, { now: realNow, trigger: 'CRON' });
+        realOpened += outcome.opened;
+        realClosed += outcome.closed;
+        realFailed += outcome.failed;
+      } catch (error) {
+        realFailed += 1;
+        logError('capital-real-monitor', error);
+      }
+    }
+  }
+
+  if (processed > 0 || realAgents > 0) {
     saveStore();
     appendAuditEvent(
       'system',
       'internal:capital-monitor',
       'CAPITAL_SIMULATION_MONITOR',
       'SUCCESS',
-      `${processed} position(s), ${exitedTrust} sortie(s) confiance, ${exitedShock} sortie(s) seuil de perte, ${matured} échéance(s)`
+      `${processed} position(s), ${exitedTrust} sortie(s) confiance, ${exitedShock} sortie(s) seuil de perte, ${matured} échéance(s) · capital réel : ${realAgents} agent(s), ${realOpened} ouverture(s), ${realClosed} clôture(s), ${realFailed} échec(s)`
     );
   }
-  res.json({ processed, accrued: accruedCount, exitedTrust, exitedShock, matured });
+  res.json({ processed, accrued: accruedCount, exitedTrust, exitedShock, matured, realAgents, realOpened, realClosed, realFailed });
 });
 
 // WALLET EN GARDE INTERNE (étape 1, sans blockchain) — liste et confirmation

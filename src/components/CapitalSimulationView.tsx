@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Calculator, Play, RefreshCw, Square, TrendingUp } from 'lucide-react';
+import { AlertTriangle, Calculator, Play, RefreshCw, ShieldAlert, Square, TrendingUp } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { getTranslations } from '../lib/i18n';
-import type { CapitalSimulationSummary, UserProfile } from '../types/domain';
+import type {
+  CapitalPreferences,
+  CapitalSimulationSummary,
+  Opportunity,
+  RealCapitalSnapshot,
+  UserProfile,
+} from '../types/domain';
 
 interface CapitalSimulationViewProps {
   user: UserProfile;
@@ -22,6 +28,33 @@ const POSITION_LABEL: Record<string, string> = {
   ACTIVE: 'Active',
   MATURED: 'Échéance atteinte',
   STOPPED: 'Clôturée',
+};
+
+const REAL_POSITION_LABEL: Record<string, string> = {
+  OPEN: 'Ouverte',
+  EXITING: 'Sortie en attente',
+  CLOSED: 'Fermée',
+  FAILED: 'Échouée',
+};
+
+const CATEGORY_OPTIONS: Array<{ id: Opportunity['category']; label: string }> = [
+  { id: 'LEARN_EARN', label: 'Learn & Earn' },
+  { id: 'AIRDROP', label: 'Airdrop' },
+  { id: 'BOUNTY', label: 'Prime' },
+  { id: 'QUEST', label: 'Quête' },
+  { id: 'STAKING_PROMO', label: 'Staking' },
+  { id: 'EXCHANGE_EVENT', label: 'Événement exchange' },
+];
+
+const DEFAULT_PREFS: CapitalPreferences = {
+  categories: [],
+  networks: [],
+  excludedPlatforms: [],
+  minTrustScore: 70,
+  minAprPct: 0,
+  maxLockDays: 3650,
+  flexibleOnly: false,
+  autoRebalance: true,
 };
 
 export const CapitalSimulationView: React.FC<CapitalSimulationViewProps> = ({ user }) => {
@@ -120,17 +153,150 @@ export const CapitalSimulationView: React.FC<CapitalSimulationViewProps> = ({ us
       'Position simulée clôturée.'
     );
 
+  // ----- Capital réel délégué (phase 23) -----
+  const [realSnapshot, setRealSnapshot] = useState<RealCapitalSnapshot | null>(null);
+  const [realBusy, setRealBusy] = useState(false);
+  const [realError, setRealError] = useState<string | null>(null);
+  const [realMessage, setRealMessage] = useState<string | null>(null);
+  const [prefCategories, setPrefCategories] = useState<Opportunity['category'][]>([]);
+  const [prefNetworks, setPrefNetworks] = useState('');
+  const [prefExcluded, setPrefExcluded] = useState('');
+  const [prefMinTrust, setPrefMinTrust] = useState('70');
+  const [prefMinApr, setPrefMinApr] = useState('0');
+  const [prefMaxLock, setPrefMaxLock] = useState('3650');
+  const [prefFlexibleOnly, setPrefFlexibleOnly] = useState(false);
+  const [prefAutoRebalance, setPrefAutoRebalance] = useState(true);
+  const [realCapital, setRealCapital] = useState('100');
+  const [realConnectionId, setRealConnectionId] = useState('');
+  const [realPassword, setRealPassword] = useState('');
+  const [realPhrase, setRealPhrase] = useState('');
+
+  const applyRealPreferences = useCallback((prefs: CapitalPreferences) => {
+    setPrefCategories(prefs.categories);
+    setPrefNetworks(prefs.networks.join(', '));
+    setPrefExcluded(prefs.excludedPlatforms.join(', '));
+    setPrefMinTrust(String(prefs.minTrustScore));
+    setPrefMinApr(String(prefs.minAprPct));
+    setPrefMaxLock(String(prefs.maxLockDays));
+    setPrefFlexibleOnly(prefs.flexibleOnly);
+    setPrefAutoRebalance(prefs.autoRebalance);
+  }, []);
+
+  const loadReal = useCallback(async () => {
+    setRealError(null);
+    try {
+      const data = await apiFetch<RealCapitalSnapshot>('/api/v1/capital/real');
+      setRealSnapshot(data);
+      applyRealPreferences(data.preferences ?? DEFAULT_PREFS);
+      if (data.connections.length > 0) {
+        setRealConnectionId((prev) => prev || data.connections.find((c) => c.status === 'CONNECTED')?.id || data.connections[0].id);
+      }
+      if (!data.agent?.capitalUsdt) setRealCapital(String(Math.min(100, data.limits.realCapitalMaxUsdt || 100)));
+    } catch (err) {
+      setRealError(err instanceof Error ? err.message : 'Chargement du capital réel impossible.');
+    }
+  }, [applyRealPreferences]);
+
+  useEffect(() => {
+    void loadReal();
+  }, [loadReal]);
+
+  const buildPreferences = (): CapitalPreferences => ({
+    categories: prefCategories,
+    networks: prefNetworks.split(',').map((s) => s.trim()).filter(Boolean),
+    excludedPlatforms: prefExcluded.split(',').map((s) => s.trim()).filter(Boolean),
+    minTrustScore: Number(prefMinTrust),
+    minAprPct: Number(prefMinApr),
+    maxLockDays: Math.round(Number(prefMaxLock)),
+    flexibleOnly: prefFlexibleOnly,
+    autoRebalance: prefAutoRebalance,
+  });
+
+  const runReal = async (action: () => Promise<RealCapitalSnapshot>, successMessage: string) => {
+    setRealBusy(true);
+    setRealError(null);
+    setRealMessage(null);
+    try {
+      const data = await action();
+      setRealSnapshot(data);
+      if (data.preferences) applyRealPreferences(data.preferences);
+      setRealMessage(successMessage);
+      void load();
+    } catch (err) {
+      setRealError(err instanceof Error ? err.message : 'Action impossible.');
+    } finally {
+      setRealBusy(false);
+    }
+  };
+
+  const saveRealPreferences = () =>
+    runReal(
+      () => apiFetch<RealCapitalSnapshot>('/api/v1/capital/real/preferences', {
+        method: 'PUT',
+        body: JSON.stringify({ preferences: buildPreferences() }),
+      }),
+      'Préférences enregistrées et appliquées.'
+    );
+
+  const startRealAgent = () =>
+    runReal(
+      async () => {
+        const res = await apiFetch<{ snapshot: RealCapitalSnapshot }>('/api/v1/capital/real/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            capitalUsdt: Number(realCapital),
+            connectionId: realConnectionId,
+            password: realPassword,
+            confirmText: realPhrase,
+            preferences: buildPreferences(),
+          }),
+        });
+        setRealPassword('');
+        setRealPhrase('');
+        return res.snapshot;
+      },
+      'Agent de capital réel démarré. Les ordres sont réels.'
+    );
+
+  const tickRealAgent = () =>
+    runReal(
+      async () => {
+        const res = await apiFetch<{ snapshot: RealCapitalSnapshot }>('/api/v1/capital/real/tick', {
+          method: 'POST',
+          body: '{}',
+        });
+        return res.snapshot;
+      },
+      'Cycle de surveillance terminé.'
+    );
+
+  const stopRealAgent = () =>
+    runReal(
+      async () => {
+        const res = await apiFetch<{ snapshot: RealCapitalSnapshot }>('/api/v1/capital/real/stop', {
+          method: 'POST',
+          body: '{}',
+        });
+        return res.snapshot;
+      },
+      'Agent arrêté.'
+    );
+
   const projection = snapshot?.projection ?? null;
   const positions = snapshot?.positions ?? [];
+  const realPositions = realSnapshot?.positions ?? [];
+  const realAgent = realSnapshot?.agent ?? null;
+  const realOpenCount = realPositions.filter((p) => p.status === 'OPEN' || p.status === 'EXITING').length;
+  const realActive = realAgent?.status === 'ACTIVE';
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="font-display text-2xl sm:text-3xl font-bold text-[var(--text-primary)]">
-          {t.nav.capital} — objectif de revenu
+          {t.nav.capital} — simulation et capital réel délégué
         </h1>
         <p className="mt-1 text-sm text-[var(--text-muted)]">
-          Place un capital fictif sur les opportunités vérifiées, calcule les intérêts et protège le capital par des garde-fous. Aucun argent réel.
+          Simule un capital, puis délègue une partie de ton capital réel à l’agent selon ton plan. L’agent vérifie la validité des opportunités à chaque cycle et suit tes préférences.
         </p>
       </div>
 
@@ -375,6 +541,309 @@ export const CapitalSimulationView: React.FC<CapitalSimulationViewProps> = ({ us
           </div>
         </>
       )}
+
+      {/* ========================================== */}
+      {/* CAPITAL RÉEL DÉLÉGUÉ (phase 23)            */}
+      {/* ========================================== */}
+      <div className="p-5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[var(--text-primary)] inline-flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              <span>Capital réel délégué</span>
+            </h2>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Délègue une partie de ton capital réel à l’agent. Il contrôle la validité des opportunités à chaque cycle, respecte tes préférences et sort automatiquement si la confiance baisse.
+            </p>
+          </div>
+          {realSnapshot && (
+            <span className="text-[11px] px-2.5 py-1 rounded-full border border-[var(--border-strong)] text-[var(--text-secondary)]">
+              Plan {realSnapshot.plan} · max {realSnapshot.limits.realCapitalMaxUsdt} USDT · {realSnapshot.limits.maxPositions} position(s)
+            </span>
+          )}
+        </div>
+
+        {realError && (
+          <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/35 border border-red-300 dark:border-red-500/40 text-xs text-red-800 dark:text-red-300">
+            {realError}
+          </div>
+        )}
+        {realMessage && (
+          <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-500/40 text-xs text-emerald-800 dark:text-emerald-300">
+            {realMessage}
+          </div>
+        )}
+        {realSnapshot && !realSnapshot.enabled && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-500/40 text-xs text-amber-900 dark:text-amber-200">
+            Capital réel indisponible : {realSnapshot.disabledReason}
+          </div>
+        )}
+        {realSnapshot?.enabled && !realSnapshot.autoMandateValid && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-500/40 text-xs text-amber-900 dark:text-amber-200">
+            Mandat auto requis : armez-le dans l’onglet Trading réel (mot de passe + phrase « AUTORISER LES ROBOTS REELS ») avant de déléguer du capital.
+          </div>
+        )}
+
+        {/* Préférences d'opportunités */}
+        <div className="space-y-3 p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Préférences des opportunités</h3>
+            {realSnapshot && (
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {realSnapshot.eligibleCount} opportunité(s) éligible(s) avec ces préférences
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className="text-xs space-y-1 sm:col-span-2 lg:col-span-3">
+              <span className="text-[var(--text-secondary)] font-medium">Catégories (aucune cochée = toutes)</span>
+              <div className="flex flex-wrap gap-2">
+                {CATEGORY_OPTIONS.map((cat) => {
+                  const checked = prefCategories.includes(cat.id);
+                  return (
+                    <label
+                      key={cat.id}
+                      className={`inline-flex items-center gap-1.5 px-3 min-h-[36px] rounded-lg border text-[11px] cursor-pointer ${checked ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/10 text-[var(--text-primary)]' : 'border-[var(--border-strong)] text-[var(--text-secondary)]'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          setPrefCategories((prev) =>
+                            e.target.checked ? [...prev, cat.id] : prev.filter((c) => c !== cat.id)
+                          )
+                        }
+                      />
+                      {cat.label}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            {[
+              { label: 'Réseaux acceptés (séparés par des virgules)', value: prefNetworks, set: setPrefNetworks, hint: 'Vide = tous les réseaux', type: 'text' },
+              { label: 'Plateformes exclues (virgules)', value: prefExcluded, set: setPrefExcluded, hint: 'Ex. Binance, OKX', type: 'text' },
+              { label: 'Confiance minimale (0 à 100)', value: prefMinTrust, set: setPrefMinTrust, hint: 'Score de vérification minimal', type: 'number' },
+              { label: 'APR minimal (%)', value: prefMinApr, set: setPrefMinApr, hint: 'Rendement déclaré minimal', type: 'number' },
+              { label: 'Verrou maximal (jours)', value: prefMaxLock, set: setPrefMaxLock, hint: '0 à 3 650', type: 'number' },
+            ].map((field) => (
+              <label key={field.label} className="block text-xs space-y-1">
+                <span className="text-[var(--text-secondary)] font-medium">{field.label}</span>
+                <input
+                  type={field.type}
+                  min="0"
+                  step={field.type === 'number' ? '1' : undefined}
+                  value={field.value}
+                  onChange={(e) => field.set(e.target.value)}
+                  className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                />
+                <span className="block text-[var(--text-muted)]">{field.hint}</span>
+              </label>
+            ))}
+            <div className="flex flex-col gap-2 text-xs">
+              <label className="inline-flex items-center gap-2 min-h-[36px] text-[var(--text-secondary)]">
+                <input type="checkbox" checked={prefFlexibleOnly} onChange={(e) => setPrefFlexibleOnly(e.target.checked)} />
+                Retrait flexible uniquement
+              </label>
+              <label className="inline-flex items-center gap-2 min-h-[36px] text-[var(--text-secondary)]">
+                <input type="checkbox" checked={prefAutoRebalance} onChange={(e) => setPrefAutoRebalance(e.target.checked)} />
+                Rééquilibrage automatique à chaque cycle
+              </label>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={realBusy}
+            onClick={() => void saveRealPreferences()}
+            className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-60"
+          >
+            <Calculator className="w-4 h-4" />
+            <span>Enregistrer les préférences</span>
+          </button>
+        </div>
+
+        {/* Agent actif */}
+        {realAgent && realAgent.status !== 'DRAFT' && (
+          <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                Agent {realAgent.status === 'ACTIVE' ? 'actif' : 'arrêté'}
+                {realAgent.providerName ? ` · ${realAgent.providerName}` : ''}
+              </h3>
+              {realActive && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={realBusy}
+                    onClick={() => void tickRealAgent()}
+                    className="min-h-[36px] px-3 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Lancer un cycle</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={realBusy}
+                    onClick={() => void stopRealAgent()}
+                    className="min-h-[36px] px-3 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    <span>Arrêter l’agent</span>
+                  </button>
+                </div>
+              )}
+            </div>
+            <p className="text-[var(--text-secondary)]">
+              Enveloppe déléguée : <strong>{fmt(realAgent.capitalUsdt)}</strong> · Positions ouvertes : <strong>{realOpenCount}</strong>
+              {realAgent.startedAtUtc ? ` · Démarré le ${new Date(realAgent.startedAtUtc).toLocaleString('fr-FR')}` : ''}
+            </p>
+            {realAgent.lastTickSummary && (
+              <p className="text-[var(--text-muted)]">Dernier cycle : {realAgent.lastTickSummary}</p>
+            )}
+          </div>
+        )}
+
+        {/* Démarrage */}
+        {realSnapshot?.enabled && realSnapshot.autoMandateValid && (!realActive || realOpenCount === 0) && (
+          <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Déléguer du capital réel</h3>
+            {realSnapshot.connections.filter((c) => c.status === 'CONNECTED').length === 0 ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                Connectez d’abord une clé réelle (lecture + TRADE, sans retrait) dans l’onglet Trading réel.
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <label className="block text-xs space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Capital délégué (USDT)</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max={realSnapshot.limits.realCapitalMaxUsdt}
+                      step="1"
+                      value={realCapital}
+                      onChange={(e) => setRealCapital(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    />
+                    <span className="block text-[var(--text-muted)]">Maximum {realSnapshot.limits.realCapitalMaxUsdt} USDT (plan {realSnapshot.plan})</span>
+                  </label>
+                  <label className="block text-xs space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Connexion réelle</span>
+                    <select
+                      value={realConnectionId}
+                      onChange={(e) => setRealConnectionId(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    >
+                      {realSnapshot.connections.filter((c) => c.status === 'CONNECTED').map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.providerName} · {c.maskedAccount}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block text-xs space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Mot de passe</span>
+                    <input
+                      type="password"
+                      value={realPassword}
+                      onChange={(e) => setRealPassword(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    />
+                  </label>
+                  <label className="block text-xs space-y-1">
+                    <span className="text-[var(--text-secondary)] font-medium">Phrase : {realSnapshot.phrases.start}</span>
+                    <input
+                      type="text"
+                      value={realPhrase}
+                      onChange={(e) => setRealPhrase(e.target.value)}
+                      placeholder={realSnapshot.phrases.start}
+                      className="w-full min-h-[44px] px-3 rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)]"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  disabled={realBusy || !realPassword || realPhrase.trim() !== realSnapshot.phrases.start}
+                  onClick={() => void startRealAgent()}
+                  className="min-h-[44px] px-4 rounded-[10px] bg-amber-600 hover:bg-amber-700 text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-60"
+                >
+                  <Play className="w-4 h-4" />
+                  <span>Démarrer l’agent réel</span>
+                </button>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  L’agent passe de vrais ordres au marché sur la connexion choisie, dans les plafonds du plan et du mandat. Tu peux perdre tout ou partie du capital.
+                </p>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Positions réelles */}
+        {realSnapshot && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">Positions de capital réel ({realPositions.length})</h3>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                Investi : {fmt(realSnapshot.totalInvestedUsdt)} · Valeur : {fmt(realSnapshot.totalValueUsdt)} · PnL latent : {fmt(realSnapshot.unrealizedPnlUsdt)} · PnL réalisé : {fmt(realSnapshot.realizedPnlUsdt)} · Revenu mensuel projeté : {fmt(realSnapshot.monthlyIncomeProjectionUsdt)}
+              </span>
+            </div>
+            {realPositions.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                Aucune position réelle. Configure tes préférences puis démarre l’agent.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-[var(--text-muted)]">
+                      <th className="py-2 pr-3">Opportunité</th>
+                      <th className="py-2 pr-3">Marché</th>
+                      <th className="py-2 pr-3">Alloué</th>
+                      <th className="py-2 pr-3">Entrée</th>
+                      <th className="py-2 pr-3">Dernier prix</th>
+                      <th className="py-2 pr-3">Valeur</th>
+                      <th className="py-2 pr-3">PnL</th>
+                      <th className="py-2 pr-3">Statut</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {realPositions.map((pos) => {
+                      const value = pos.status === 'CLOSED' ? pos.exitProceedsUsdt ?? 0 : pos.quantity * pos.lastPrice;
+                      const pnl = pos.status === 'CLOSED' ? pos.realizedPnlUsdt ?? 0 : value - pos.allocatedUsdt;
+                      return (
+                        <tr key={pos.id} className="border-t border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                          <td className="py-2 pr-3 text-[var(--text-primary)]">
+                            {pos.title}
+                            <span className="block text-[10px] text-[var(--text-muted)]">{pos.platform} · {pos.network}</span>
+                            {pos.exitReason && <span className="block text-[10px] text-amber-700 dark:text-amber-400">{pos.exitReason}</span>}
+                            {pos.lastError && <span className="block text-[10px] text-red-700 dark:text-red-400">{pos.lastError}</span>}
+                          </td>
+                          <td className="py-2 pr-3 font-mono">{pos.symbol}</td>
+                          <td className="py-2 pr-3 font-mono">{fmt(pos.allocatedUsdt)}</td>
+                          <td className="py-2 pr-3 font-mono">{pos.entryPrice}</td>
+                          <td className="py-2 pr-3 font-mono">{pos.lastPrice}</td>
+                          <td className="py-2 pr-3 font-mono">{fmt(value)}</td>
+                          <td className={`py-2 pr-3 font-mono ${pnl < 0 ? 'text-red-700 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                            {fmt(pnl)}
+                          </td>
+                          <td className="py-2 pr-3">{REAL_POSITION_LABEL[pos.status] ?? pos.status}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {realSnapshot && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-500/40 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <p>{realSnapshot.disclaimer}</p>
+          </div>
+        )}
+      </div>
 
       <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-500/40 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />

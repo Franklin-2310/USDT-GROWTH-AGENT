@@ -24,6 +24,8 @@ import type {
   NetworkFeeParam,
   Opportunity,
   PaperOrder,
+  RealCapitalAgent,
+  RealCapitalPosition,
   RealOrder,
   RealTradingConnection,
   RealTradingMandate,
@@ -145,6 +147,8 @@ export interface StoreState {
   opportunityActions: OpportunityActionRecord[];
   capitalPlans: CapitalPlan[];
   simPositions: SimulatedPosition[];
+  capitalAgents: RealCapitalAgent[];
+  realCapitalPositions: RealCapitalPosition[];
   botBacktests: BotBacktest[];
   botRuns: BotRun[];
   botTrades: BotTrade[];
@@ -421,6 +425,8 @@ const TABLE_NAMES = [
   'opportunityActions',
   'capitalPlans',
   'simPositions',
+  'capitalAgents',
+  'realCapitalPositions',
   'botBacktests',
   'botRuns',
   'botTrades',
@@ -458,6 +464,8 @@ function createEmptyState(): StoreState {
     opportunityActions: [],
     capitalPlans: [],
     simPositions: [],
+    capitalAgents: [],
+    realCapitalPositions: [],
     botBacktests: [],
     botRuns: [],
     botTrades: [],

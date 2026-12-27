@@ -98,6 +98,10 @@ export interface PlanLimits {
   realMaxOrderUsdt: number;
   realMaxDailyUsdt: number;
   realMaxOrdersPerDay: number;
+  /** Enveloppe maximale de capital réel délégué à l'agent (0 = simulation seule). */
+  realCapitalMaxUsdt: number;
+  /** Nombre maximal de positions de capital réel ouvertes en même temps. */
+  realCapitalMaxPositions: number;
   custodyWallets: number;
   evmWallet: boolean;
   scansPerDay: number;
@@ -488,6 +492,8 @@ export interface Opportunity {
   verification?: OpportunityVerification;
   /** Profil de rendement déclaré pour la simulation de capital (phase 10). */
   simulation?: OpportunitySimulationProfile;
+  /** Route d'exécution réelle (phase 23) : sans route, l'opportunité reste simulée. */
+  realExecution?: OpportunityRealExecution;
   // Computed per-user dynamically on server:
   eligibility?: EligibilityStatus;
   eligibilityReason?: string;
@@ -865,10 +871,12 @@ export interface RealOrder {
   errorMessage: string | null;
   createdAtUtc: string;
   updatedAtUtc: string;
-  /** Origine de l'ordre : manuel ou robot automatique. */
-  source?: 'MANUAL' | 'BOT_AUTO';
+  /** Origine de l'ordre : manuel, robot automatique ou agent de capital réel. */
+  source?: 'MANUAL' | 'BOT_AUTO' | 'CAPITAL_AGENT';
   /** Robot à l'origine de l'ordre (source BOT_AUTO). */
   runId?: string | null;
+  /** Position de capital réel à l'origine de l'ordre (source CAPITAL_AGENT). */
+  capitalPositionId?: string | null;
   isReal: true;
 }
 
@@ -1004,6 +1012,107 @@ export interface CapitalSimulationSummary {
   totalValueUsdt: number;
   disclaimer: string;
   isSimulationOnly: true;
+}
+
+// ==========================================
+// PHASE 23 — CAPITAL RÉEL DÉLÉGUÉ (agent)
+// ==========================================
+export interface OpportunityRealExecution {
+  /** Seule route réelle implémentée : ordre au marché sur une connexion exchange réelle. */
+  venue: 'EXCHANGE_SPOT';
+  /** Marché de la connexion exchange (format BASE/QUOTE, ex. ETH/USDT). */
+  symbol: string;
+}
+
+export interface CapitalPreferences {
+  /** Liste vide = toutes les catégories. */
+  categories: Opportunity['category'][];
+  /** Liste vide = tous les réseaux. */
+  networks: string[];
+  excludedPlatforms: string[];
+  minTrustScore: number; // 0..100
+  minAprPct: number; // 0..300
+  maxLockDays: number; // 0..3650
+  flexibleOnly: boolean;
+  autoRebalance: boolean;
+}
+
+export type RealCapitalAgentStatus = 'DRAFT' | 'ACTIVE' | 'STOPPED';
+
+export interface RealCapitalAgent {
+  id: string;
+  userId: string;
+  status: RealCapitalAgentStatus;
+  connectionId: string;
+  providerName: string;
+  capitalUsdt: number;
+  preferences: CapitalPreferences;
+  startedAtUtc: string | null;
+  stoppedAtUtc: string | null;
+  lastTickAtUtc: string | null;
+  lastTickSummary: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export type RealCapitalPositionStatus = 'OPEN' | 'EXITING' | 'CLOSED' | 'FAILED';
+
+export interface RealCapitalPosition {
+  id: string;
+  userId: string;
+  agentId: string;
+  opportunityId: string;
+  title: string;
+  platform: string;
+  category: Opportunity['category'];
+  network: string;
+  symbol: string;
+  connectionId: string;
+  provider: ExchangeProviderId;
+  allocatedUsdt: number;
+  quantity: number;
+  entryPrice: number;
+  lastPrice: number;
+  lastPriceAtUtc: string;
+  status: RealCapitalPositionStatus;
+  openedAtUtc: string;
+  closedAtUtc: string | null;
+  exitReason: string | null;
+  exitProceedsUsdt: number | null;
+  realizedPnlUsdt: number | null;
+  openOrderId: string | null;
+  closeOrderId: string | null;
+  trustScoreAtEntry: number;
+  aprPct: number;
+  lastError: string | null;
+  isSimulationOnly: false;
+}
+
+export interface RealCapitalSnapshot {
+  enabled: boolean;
+  disabledReason: string | null;
+  plan: PlanId;
+  limits: { realCapitalMaxUsdt: number; maxPositions: number };
+  agent: RealCapitalAgent | null;
+  positions: RealCapitalPosition[];
+  eligibleCount: number;
+  preferences: CapitalPreferences;
+  monthlyIncomeProjectionUsdt: number;
+  totalInvestedUsdt: number;
+  totalValueUsdt: number;
+  unrealizedPnlUsdt: number;
+  realizedPnlUsdt: number;
+  connections: Array<{
+    id: string;
+    providerName: string;
+    maskedAccount: string;
+    status: RealConnectionStatus;
+    lastBalanceUsdt: number | null;
+  }>;
+  mandate: RealTradingMandate | null;
+  autoMandateValid: boolean;
+  phrases: { start: string };
+  disclaimer: string;
 }
 
 export interface AuditEvent {
