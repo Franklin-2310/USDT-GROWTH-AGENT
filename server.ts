@@ -13,6 +13,7 @@ import {
   storageDriver,
   store,
   type EmailChangeRequest,
+  type StoredAdminUser,
   type StoredExchange,
   type StoredSession,
   type StoredUser,
@@ -202,8 +203,33 @@ import {
   getPlanLabel,
   getPlanLimits,
   getPlanRealTradingConfig,
+  getPlanUsage,
 } from './server/plans.ts';
+import {
+  ADMIN_PERMISSIONS,
+  ADMIN_ROLE_LABELS,
+  ADMIN_ROLES,
+  ROLE_PERMISSIONS,
+  activeGrantFor,
+  adminPermissionsFor,
+  buildPlanCatalog,
+  buildSubscriptionsData,
+  computeAdminDashboard,
+  filterAdminPayments,
+  filterAdminUsers,
+  hasAdminPermission,
+  listAdminAuditEvents,
+  normalizeAdminRole,
+  validateAdminEmail,
+  validateAdminReason,
+  validatePlanGrantInput,
+} from './server/admin.ts';
 import type {
+  AdminAuditEvent,
+  AdminMe,
+  AdminPermission,
+  AdminServiceItem,
+  AdminSettingsData,
   BotRealAutoInfo,
   BotRun,
   BotTrade,
@@ -216,6 +242,7 @@ import type {
   MissionTask,
   Opportunity,
   PaperOrder,
+  PlanGrantRecord,
   RealCapitalAgent,
   RealCapitalPosition,
   RealCapitalSnapshot,
@@ -610,6 +637,12 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Compte introuvable.' });
     return;
   }
+  if (user.suspendedAtUtc) {
+    store.sessions = store.sessions.filter((s) => s.userId !== user.id);
+    saveStore();
+    res.status(403).json({ code: 'ACCOUNT_SUSPENDED', error: 'Compte suspendu. Contactez le support.' });
+    return;
+  }
   session.lastActiveAtUtc = new Date().toISOString();
   req.user = user;
   req.sessionId = session.id;
@@ -825,6 +858,11 @@ app.post('/api/v1/auth/login', rateLimitAuth, async (req: Request, res: Response
       error: 'E-mail ou mot de passe incorrect.',
       attemptsRemaining: Math.max(0, AUTH_FAILURE_THRESHOLD - state.failures),
     });
+    return;
+  }
+  if (user.suspendedAtUtc) {
+    appendAuditEvent(user.id, maskEmail(user.email), 'AUTH_LOGIN', 'REJECTED', 'Compte suspendu');
+    res.status(403).json({ code: 'ACCOUNT_SUSPENDED', error: 'Compte suspendu. Contactez le support.' });
     return;
   }
   if (user.mfaEnabled && user.mfaSecret) {
@@ -7349,13 +7387,696 @@ app.get('/api/v1/user/export.json', requireAuth, async (req: AuthedRequest, res:
 });
 
 // ==========================================
-// SEO ROUTES (robots.txt & sitemap.xml)
+// PHASE 24 — BACK-OFFICE ADMINISTRATEUR (V1)
+// Console privée : authentification et rôles séparés de l'espace client,
+// permissions contrôlées côté serveur, aucune opération sur les fonds.
 // ==========================================
+const ADMIN_SESSION_TTL_MS = 12 * 3600_000;
+const ADMIN_AUDIT_LIMIT = 2000;
+
+interface AdminRequest extends Request {
+  admin?: StoredAdminUser;
+  adminSessionId?: string;
+}
+
+function sanitizeAdmin(admin: StoredAdminUser) {
+  const { passwordHash: _p, ...safe } = admin;
+  return safe;
+}
+
+function adminMe(admin: StoredAdminUser): AdminMe {
+  return { admin: sanitizeAdmin(admin) as AdminMe['admin'], permissions: adminPermissionsFor(admin.role) };
+}
+
+function adminAudit(
+  actor: { id: string; email: string } | null,
+  action: string,
+  result: AdminAuditEvent['result'],
+  objectType: string,
+  objectId: string | null,
+  reason: string,
+  reference: string | null = null
+): void {
+  store.adminAuditEvents.unshift({
+    id: `aad-${crypto.randomUUID()}`,
+    actorAdminId: actor?.id ?? 'anonymous',
+    actorEmailMasked: actor ? maskEmail(actor.email) : 'anonyme',
+    action,
+    objectType,
+    objectId,
+    reason: reason.slice(0, 300),
+    result,
+    reference,
+    createdAtUtc: new Date().toISOString(),
+  });
+  if (store.adminAuditEvents.length > ADMIN_AUDIT_LIMIT) store.adminAuditEvents.length = ADMIN_AUDIT_LIMIT;
+  saveStore();
+}
+
+function queryString(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function queryInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/** Crée le super administrateur initial depuis l'environnement (jamais de mot de passe par défaut). */
+async function ensureBootstrapAdmin(): Promise<void> {
+  if (store.adminUsers.length > 0) return;
+  const email = validateAdminEmail(process.env.ADMIN_BOOTSTRAP_EMAIL);
+  const password = process.env.ADMIN_BOOTSTRAP_PASSWORD ?? '';
+  if (!email || password.length < 12) {
+    logEvent('info', 'admin_bootstrap_absent', { hint: 'ADMIN_BOOTSTRAP_EMAIL et ADMIN_BOOTSTRAP_PASSWORD (12 caractères minimum) requis pour créer le premier administrateur.' });
+    return;
+  }
+  const passwordError = validatePassword(password, email);
+  if (passwordError) {
+    logEvent('warn', 'admin_bootstrap_refused', { reason: passwordError });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  store.adminUsers.push({
+    id: `adm-${crypto.randomUUID()}`,
+    email,
+    displayName: 'Administrateur',
+    role: 'SUPER_ADMIN',
+    active: true,
+    createdAtUtc: nowIso,
+    updatedAtUtc: nowIso,
+    lastLoginAtUtc: null,
+    passwordHash: hashPassword(password),
+  });
+  saveStore();
+  logEvent('info', 'admin_bootstrap_created', { email: maskEmail(email) });
+}
+
+/** Authentification admin séparée : jeton Bearer uniquement, stocké haché. */
+function requireAdmin(permission?: AdminPermission) {
+  return (req: AdminRequest, res: Response, next: NextFunction): void => {
+    const header = req.headers.authorization;
+    const token = header && header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+    if (!token) {
+      res.status(401).json({ code: 'ADMIN_AUTH_REQUIRED', error: 'Authentification administrateur requise.' });
+      return;
+    }
+    const session = store.adminSessions.find((s) => s.tokenHash === hashSessionToken(token));
+    if (!session) {
+      res.status(401).json({ code: 'ADMIN_SESSION_INVALID', error: 'Session administrateur invalide ou expirée.' });
+      return;
+    }
+    if (Date.parse(session.expiresAtUtc) <= Date.now()) {
+      store.adminSessions = store.adminSessions.filter((s) => s.id !== session.id);
+      saveStore();
+      res.status(401).json({ code: 'ADMIN_SESSION_EXPIRED', error: 'Session administrateur expirée.' });
+      return;
+    }
+    const admin = store.adminUsers.find((a) => a.id === session.adminId);
+    if (!admin || !admin.active) {
+      res.status(401).json({ code: 'ADMIN_ACCOUNT_DISABLED', error: 'Compte administrateur désactivé.' });
+      return;
+    }
+    if (permission && !hasAdminPermission(admin.role, permission)) {
+      adminAudit(admin, 'ADMIN_ACCESS_DENIED', 'REJECTED', 'route', req.path, `Permission manquante : ${permission}`);
+      res.status(403).json({ code: 'ADMIN_FORBIDDEN', error: 'Accès refusé pour votre rôle.' });
+      return;
+    }
+    session.lastActiveAtUtc = new Date().toISOString();
+    req.admin = admin;
+    req.adminSessionId = session.id;
+    next();
+  };
+}
+
+app.post('/api/admin/auth/login', rateLimitAuth, async (req: Request, res: Response) => {
+  const email = validateAdminEmail(req.body?.email);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!email || !password) {
+    res.status(400).json({ error: 'E-mail et mot de passe requis.' });
+    return;
+  }
+  const lockoutKey = `admin:${sha256Hex(email)}`;
+  const existingLockout = await getLockout(lockoutKey);
+  if (existingLockout.locked) {
+    res.setHeader('Retry-After', String(existingLockout.retryAfterSec));
+    res.status(429).json({ error: 'Trop de tentatives échouées. Connexion temporairement bloquée.', retryAfterSec: existingLockout.retryAfterSec });
+    return;
+  }
+  const admin = store.adminUsers.find((a) => a.email === email);
+  if (!admin) verifyPassword(password, DUMMY_PASSWORD_HASH);
+  if (!admin || !admin.active || !verifyPassword(password, admin.passwordHash)) {
+    if (admin) adminAudit(admin, 'ADMIN_LOGIN', 'REJECTED', 'admin', admin.id, 'Mot de passe incorrect ou compte désactivé');
+    const state = await recordAuthFailure(lockoutKey);
+    if (state.locked) {
+      res.setHeader('Retry-After', String(state.retryAfterSec));
+      res.status(429).json({ error: 'Trop de tentatives échouées. Connexion temporairement bloquée.', retryAfterSec: state.retryAfterSec });
+      return;
+    }
+    res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
+    return;
+  }
+  await clearAuthFailures(lockoutKey);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  store.adminSessions = store.adminSessions.filter((s) => Date.parse(s.expiresAtUtc) > now.getTime());
+  const token = generateSessionToken();
+  store.adminSessions.push({
+    id: `ase-${crypto.randomUUID()}`,
+    adminId: admin.id,
+    tokenHash: hashSessionToken(token),
+    expiresAtUtc: new Date(now.getTime() + ADMIN_SESSION_TTL_MS).toISOString(),
+    createdAtUtc: nowIso,
+    lastActiveAtUtc: nowIso,
+    userAgent: String(req.headers['user-agent'] || 'Navigateur Web').slice(0, 120),
+  });
+  admin.lastLoginAtUtc = nowIso;
+  admin.updatedAtUtc = nowIso;
+  adminAudit(admin, 'ADMIN_LOGIN', 'SUCCESS', 'admin', admin.id, 'Connexion console administrateur');
+  saveStore();
+  res.json({ token, ...adminMe(admin) });
+});
+
+app.get('/api/admin/auth/me', requireAdmin(), (req: AdminRequest, res: Response) => {
+  res.json(adminMe(req.admin!));
+});
+
+app.post('/api/admin/auth/logout', requireAdmin(), (req: AdminRequest, res: Response) => {
+  if (req.adminSessionId) {
+    store.adminSessions = store.adminSessions.filter((s) => s.id !== req.adminSessionId);
+  }
+  adminAudit(req.admin!, 'ADMIN_LOGOUT', 'SUCCESS', 'admin', req.admin!.id, 'Déconnexion console administrateur');
+  saveStore();
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/dashboard', requireAdmin('dashboard.view'), (req: AdminRequest, res: Response) => {
+  const months = queryInt(req.query.months, 12, 1, 24);
+  const data = computeAdminDashboard({
+    users: store.users,
+    subscriptions: store.subscriptions,
+    payments: store.payments,
+    months,
+    recentEvents: store.adminAuditEvents.slice(0, 8),
+  });
+  res.json(data);
+});
+
+app.get('/api/admin/users', requireAdmin('users.view'), (req: AdminRequest, res: Response) => {
+  const lastActiveByUser: Record<string, string | null> = {};
+  for (const session of store.sessions) {
+    const prev = lastActiveByUser[session.userId];
+    if (!prev || Date.parse(session.lastActiveAtUtc) > Date.parse(prev)) {
+      lastActiveByUser[session.userId] = session.lastActiveAtUtc;
+    }
+  }
+  const result = filterAdminUsers({
+    users: store.users,
+    subscriptions: store.subscriptions,
+    grants: store.planGrants,
+    search: queryString(req.query.q),
+    plan: queryString(req.query.plan),
+    status: queryString(req.query.status),
+    page: queryInt(req.query.page, 1, 1, 100000),
+    pageSize: queryInt(req.query.pageSize, 20, 1, 100),
+    lastActiveByUser,
+  });
+  res.json(result);
+});
+
+app.get('/api/admin/users/:id', requireAdmin('users.view'), (req: AdminRequest, res: Response) => {
+  const user = store.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: 'Utilisateur introuvable.' });
+    return;
+  }
+  const now = new Date();
+  const plan = getEffectivePlan(user.id, now);
+  const subscription = store.subscriptions.find((s) => s.userId === user.id) ?? null;
+  const endMs = subscription ? Date.parse(subscription.currentPeriodEndUtc) : 0;
+  const active = Boolean(subscription && Number.isFinite(endMs) && endMs > now.getTime());
+  res.json({
+    user: sanitizeUser(user),
+    plan,
+    subscription,
+    subscriptionStatus: active ? 'ACTIVE' : subscription ? 'EXPIRED' : 'NONE',
+    suspended: Boolean(user.suspendedAtUtc),
+    suspensionReason: user.suspensionReason ?? null,
+    suspendedAtUtc: user.suspendedAtUtc ?? null,
+    payments: store.payments
+      .filter((p) => p.userId === user.id)
+      .slice()
+      .sort((a, b) => Date.parse(b.createdAtUtc) - Date.parse(a.createdAtUtc)),
+    grants: store.planGrants
+      .filter((g) => g.userId === user.id)
+      .slice()
+      .sort((a, b) => Date.parse(b.createdAtUtc) - Date.parse(a.createdAtUtc)),
+    activeGrant: activeGrantFor(user.id, store.planGrants, now),
+    usage: getPlanUsage(user.id, now),
+    limits: getPlanLimits(plan),
+    auditEvents: store.auditEvents.filter((e) => e.userId === user.id).slice(0, 30),
+  });
+});
+
+app.post('/api/admin/users/:id/suspend', requireAdmin('users.act'), (req: AdminRequest, res: Response) => {
+  const user = store.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: 'Utilisateur introuvable.' });
+    return;
+  }
+  const reason = validateAdminReason(req.body?.reason);
+  if (!reason.ok) {
+    res.status(400).json({ error: reason.error });
+    return;
+  }
+  if (req.body?.confirm !== true) {
+    res.status(400).json({ error: 'Confirmation explicite requise (confirm: true).' });
+    return;
+  }
+  if (user.suspendedAtUtc) {
+    res.status(409).json({ error: 'Ce compte est déjà suspendu.' });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  user.suspendedAtUtc = nowIso;
+  user.suspensionReason = reason.value;
+  user.updatedAtUtc = nowIso;
+  const revoked = store.sessions.filter((s) => s.userId === user.id).length;
+  store.sessions = store.sessions.filter((s) => s.userId !== user.id);
+  store.alerts.unshift({
+    id: `alt-${crypto.randomUUID()}`,
+    userId: user.id,
+    type: 'DAILY_SUMMARY',
+    title: 'Compte suspendu',
+    message: `Votre compte est suspendu. Motif : ${reason.value}`,
+    severity: 'ERROR',
+    read: false,
+    createdAtUtc: nowIso,
+    isDemo: user.isDemo,
+  });
+  appendAuditEvent(user.id, maskEmail(user.email), 'ACCOUNT_SUSPENDED', 'SUCCESS', `Suspension administrative : ${reason.value}`);
+  adminAudit(req.admin!, 'ADMIN_USER_SUSPEND', 'SUCCESS', 'user', user.id, reason.value);
+  saveStore();
+  res.json({ ok: true, userId: user.id, suspended: true, suspendedAtUtc: nowIso, sessionsRevoked: revoked });
+});
+
+app.post('/api/admin/users/:id/reactivate', requireAdmin('users.act'), (req: AdminRequest, res: Response) => {
+  const user = store.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: 'Utilisateur introuvable.' });
+    return;
+  }
+  const reason = validateAdminReason(req.body?.reason);
+  if (!reason.ok) {
+    res.status(400).json({ error: reason.error });
+    return;
+  }
+  if (req.body?.confirm !== true) {
+    res.status(400).json({ error: 'Confirmation explicite requise (confirm: true).' });
+    return;
+  }
+  if (!user.suspendedAtUtc) {
+    res.status(409).json({ error: 'Ce compte n’est pas suspendu.' });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  user.suspendedAtUtc = null;
+  user.suspensionReason = null;
+  user.updatedAtUtc = nowIso;
+  appendAuditEvent(user.id, maskEmail(user.email), 'ACCOUNT_REACTIVATED', 'SUCCESS', `Réactivation administrative : ${reason.value}`);
+  adminAudit(req.admin!, 'ADMIN_USER_REACTIVATE', 'SUCCESS', 'user', user.id, reason.value);
+  saveStore();
+  res.json({ ok: true, userId: user.id, suspended: false });
+});
+
+app.post('/api/admin/users/:id/grant-plan', requireAdmin('subscriptions.grant'), (req: AdminRequest, res: Response) => {
+  const user = store.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: 'Utilisateur introuvable.' });
+    return;
+  }
+  if (user.isDemo) {
+    res.status(400).json({ error: 'Compte DEMO : l’attribution gratuite est réservée aux comptes réels.' });
+    return;
+  }
+  const parsed = validatePlanGrantInput(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const grant: PlanGrantRecord = {
+    id: `grnt-${crypto.randomUUID()}`,
+    userId: user.id,
+    plan: parsed.value.plan,
+    startUtc: parsed.value.startUtc,
+    endUtc: parsed.value.endUtc,
+    reason: parsed.value.reason,
+    grantedByAdminId: req.admin!.id,
+    grantedByEmailMasked: maskEmail(req.admin!.email),
+    createdAtUtc: new Date().toISOString(),
+    revokedAtUtc: null,
+    revokeReason: null,
+  };
+  store.planGrants.push(grant);
+  appendAuditEvent(user.id, maskEmail(user.email), 'PLAN_GRANTED', 'SUCCESS', `Accès offert ${grant.plan} jusqu’au ${grant.endUtc} : ${grant.reason}`);
+  adminAudit(req.admin!, 'ADMIN_PLAN_GRANT', 'SUCCESS', 'user', user.id, grant.reason, grant.id);
+  saveStore();
+  res.status(201).json({ grant, note: 'Accès offert : distingué des encaissements, aucun paiement créé.' });
+});
+
+app.post('/api/admin/grants/:id/revoke', requireAdmin('subscriptions.grant'), (req: AdminRequest, res: Response) => {
+  const grant = store.planGrants.find((g) => g.id === req.params.id);
+  if (!grant) {
+    res.status(404).json({ error: 'Accès offert introuvable.' });
+    return;
+  }
+  const reason = validateAdminReason(req.body?.reason);
+  if (!reason.ok) {
+    res.status(400).json({ error: reason.error });
+    return;
+  }
+  if (grant.revokedAtUtc) {
+    res.status(409).json({ error: 'Cet accès offert est déjà révoqué.' });
+    return;
+  }
+  grant.revokedAtUtc = new Date().toISOString();
+  grant.revokeReason = reason.value;
+  adminAudit(req.admin!, 'ADMIN_PLAN_GRANT_REVOKE', 'SUCCESS', 'grant', grant.id, reason.value, grant.userId);
+  appendAuditEvent(grant.userId, 'admin', 'PLAN_GRANT_REVOKED', 'SUCCESS', `Accès offert révoqué : ${reason.value}`);
+  saveStore();
+  res.json({ grant });
+});
+
+app.get('/api/admin/subscriptions', requireAdmin('subscriptions.view'), (req: AdminRequest, res: Response) => {
+  const data = buildSubscriptionsData({
+    users: store.users,
+    subscriptions: store.subscriptions,
+    payments: store.payments,
+    grants: store.planGrants,
+  });
+  const plan = queryString(req.query.plan).toUpperCase();
+  const status = queryString(req.query.status).toUpperCase();
+  const page = queryInt(req.query.page, 1, 1, 100000);
+  const pageSize = queryInt(req.query.pageSize, 20, 1, 100);
+  const filtered = data.rows.filter((row) => {
+    if (plan && plan !== 'ALL' && row.plan !== plan) return false;
+    if (status && status !== 'ALL' && row.status !== status) return false;
+    return true;
+  });
+  const start = (page - 1) * pageSize;
+  res.json({ ...data, rows: filtered.slice(start, start + pageSize), total: filtered.length });
+});
+
+app.get('/api/admin/payments', requireAdmin('payments.view'), (req: AdminRequest, res: Response) => {
+  const data = filterAdminPayments({
+    payments: store.payments,
+    users: store.users,
+    fromUtc: queryString(req.query.from) || null,
+    toUtc: queryString(req.query.to) || null,
+    plan: queryString(req.query.plan) || null,
+    status: queryString(req.query.status) || null,
+    page: queryInt(req.query.page, 1, 1, 100000),
+    pageSize: queryInt(req.query.pageSize, 20, 1, 100),
+  });
+  res.json(data);
+});
+
+app.get('/api/admin/services', requireAdmin('services.view'), async (_req: AdminRequest, res: Response) => {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const services: AdminServiceItem[] = [];
+
+  const withTimeout = async (probe: Promise<boolean>, ms: number): Promise<boolean | null> => {
+    try {
+      return await Promise.race([
+        probe,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
+      ]);
+    } catch {
+      return false;
+    }
+  };
+
+  const renderDetected = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
+  services.push({
+    id: 'render',
+    name: 'Render (hébergement)',
+    category: 'Hébergement',
+    status: renderDetected ? 'UNKNOWN' : 'NOT_CONFIGURED',
+    lastCheckedAtUtc: null,
+    detail: renderDetected
+      ? 'Aucune mesure interne disponible. Consulter le tableau de bord Render.'
+      : 'Variables Render absentes de cet environnement.',
+    reference: process.env.RENDER_SERVICE_ID ?? null,
+  });
+
+  if (!databaseConfigured()) {
+    services.push({ id: 'neon', name: 'Neon (PostgreSQL)', category: 'Base de données', status: 'NOT_CONFIGURED', lastCheckedAtUtc: nowIso, detail: `Mode ${storageDriver()} : aucune base distante configurée.`, reference: null });
+  } else {
+    const ok = await withTimeout(pingDatabase(), 2500);
+    services.push({
+      id: 'neon',
+      name: 'Neon (PostgreSQL)',
+      category: 'Base de données',
+      status: ok === true ? 'UP' : ok === false ? 'DOWN' : 'UNKNOWN',
+      lastCheckedAtUtc: nowIso,
+      detail: ok === true ? 'Ping PostgreSQL réussi.' : ok === false ? `Ping échoué : ${(getLastDatabaseError() ?? 'erreur inconnue').slice(0, 140)}` : 'Délai de ping dépassé (2,5 s).',
+      reference: null,
+    });
+  }
+
+  if (!redisConfigured()) {
+    services.push({ id: 'upstash', name: 'Upstash (Redis)', category: 'Limiteurs et verrous', status: 'NOT_CONFIGURED', lastCheckedAtUtc: nowIso, detail: 'Redis non configuré : repli mémoire local.', reference: null });
+  } else {
+    const ok = await withTimeout(pingRedis(), 2500);
+    services.push({
+      id: 'upstash',
+      name: 'Upstash (Redis)',
+      category: 'Limiteurs et verrous',
+      status: ok === true ? 'UP' : ok === false ? 'DOWN' : 'UNKNOWN',
+      lastCheckedAtUtc: nowIso,
+      detail: ok === true ? 'Ping Redis réussi.' : ok === false ? `Ping échoué : ${(getLastRedisError() ?? 'erreur inconnue').slice(0, 140)}` : 'Délai de ping dépassé (2,5 s).',
+      reference: null,
+    });
+  }
+
+  services.push({
+    id: 'cloudflare',
+    name: 'Cloudflare Workers (cron)',
+    category: 'Tâches planifiées',
+    status: 'UNKNOWN',
+    lastCheckedAtUtc: null,
+    detail: 'Aucune mesure interne disponible pour le Worker cron.',
+    reference: 'usdt-growth-agent-cron',
+  });
+
+  services.push({
+    id: 'brevo',
+    name: 'Brevo (e-mails)',
+    category: 'E-mails',
+    status: isMailProviderConfigured() ? 'UNKNOWN' : 'NOT_CONFIGURED',
+    lastCheckedAtUtc: null,
+    detail: isMailProviderConfigured()
+      ? `Fournisseur actif : ${getMailProviderName()}. Disponibilité et taux de rebond non mesurés ici.`
+      : 'Aucun fournisseur e-mail configuré : mode aperçu.',
+    reference: null,
+  });
+
+  const billing = getBillingConfig();
+  services.push({
+    id: 'nowpayments',
+    name: 'NOWPayments (paiements)',
+    category: 'Paiements',
+    status: billing.configured ? 'UNKNOWN' : 'NOT_CONFIGURED',
+    lastCheckedAtUtc: null,
+    detail: billing.configured ? 'Clés présentes. Aucun test de paiement réel ni de solde dans la console.' : 'Clés NOWPayments absentes : facturation indisponible.',
+    reference: null,
+  });
+
+  for (const provider of getAiProviderStatus()) {
+    const open = Boolean(provider.cooldownUntilUtc && Date.parse(provider.cooldownUntilUtc) > now.getTime());
+    services.push({
+      id: `ai-${provider.provider}`,
+      name: `IA · ${provider.provider}`,
+      category: 'Fournisseurs IA',
+      status: !provider.configured ? 'NOT_CONFIGURED' : open ? 'DEGRADED' : 'UNKNOWN',
+      lastCheckedAtUtc: open ? nowIso : null,
+      detail: !provider.configured
+        ? 'Clé absente.'
+        : open
+          ? `Disjoncteur ouvert jusqu’à ${provider.cooldownUntilUtc}.`
+          : `Configuré (modèle ${provider.model}). Aucun appel récent mesuré ici.`,
+      reference: null,
+    });
+  }
+
+  for (const provider of getNewsProviderStatus()) {
+    const open = Boolean(provider.cooldownUntilUtc && Date.parse(provider.cooldownUntilUtc) > now.getTime());
+    services.push({
+      id: `news-${provider.provider}`,
+      name: `Actualités · ${provider.provider}`,
+      category: 'Actualités',
+      status: !provider.configured ? 'NOT_CONFIGURED' : open ? 'DEGRADED' : 'UNKNOWN',
+      lastCheckedAtUtc: open ? nowIso : null,
+      detail: !provider.configured
+        ? 'Clé absente.'
+        : open
+          ? `Disjoncteur ouvert jusqu’à ${provider.cooldownUntilUtc}.`
+          : 'Configuré. Aucun appel récent mesuré ici.',
+      reference: null,
+    });
+  }
+
+  const byJob = new Map<string, Array<(typeof store.reports)[number]>>();
+  for (const report of store.reports) {
+    const bucket = byJob.get(report.jobName) ?? [];
+    bucket.push(report);
+    byJob.set(report.jobName, bucket);
+  }
+  const jobs = Array.from(byJob.entries()).map(([name, reports]) => {
+    const sorted = reports.slice().sort((a, b) => Date.parse(b.startedAtUtc) - Date.parse(a.startedAtUtc));
+    const latest = sorted[0];
+    return {
+      id: `job-${name}`,
+      name,
+      lastRunAtUtc: latest.startedAtUtc,
+      durationMs: latest.durationMs,
+      status: latest.status,
+      failures: reports.filter((r) => r.status !== 'SUCCESS').length,
+      nextDueAtUtc: null,
+    };
+  });
+
+  res.json({
+    generatedAtUtc: nowIso,
+    services,
+    jobs,
+    notes: [
+      'Un service sans mesure récente est affiché « inconnu » (jamais « disponible » par défaut).',
+      'La console supervise uniquement : elle ne déclenche aucun paiement, aucun ordre et aucun transfert.',
+      'Les prochaines échéances des tâches planifiées ne sont pas exposées par le Worker cron.',
+    ],
+  });
+});
+
+app.get('/api/admin/audit', requireAdmin('audit.view'), (req: AdminRequest, res: Response) => {
+  res.json(
+    listAdminAuditEvents({
+      events: store.adminAuditEvents,
+      action: queryString(req.query.action),
+      actor: queryString(req.query.actor),
+      fromUtc: queryString(req.query.from) || null,
+      toUtc: queryString(req.query.to) || null,
+      page: queryInt(req.query.page, 1, 1, 100000),
+      pageSize: queryInt(req.query.pageSize, 25, 1, 100),
+    })
+  );
+});
+
+app.get('/api/admin/settings', requireAdmin('admins.manage'), (_req: AdminRequest, res: Response) => {
+  const data: AdminSettingsData = {
+    admins: store.adminUsers
+      .slice()
+      .sort((a, b) => Date.parse(a.createdAtUtc) - Date.parse(b.createdAtUtc))
+      .map((a) => sanitizeAdmin(a) as AdminSettingsData['admins'][number]),
+    roles: ADMIN_ROLES,
+    permissions: ADMIN_PERMISSIONS,
+    matrix: ROLE_PERMISSIONS,
+    plans: buildPlanCatalog(),
+    notes: [
+      'Aucun rôle ne donne accès aux fonds, aux clés privées, au trading réel, à la garde EVM ni à l’exécution d’ordres.',
+      'Les droits sont appliqués côté serveur à chaque requête ; l’interface masque seulement ce que le rôle ne peut pas faire.',
+      'Les changements de rôle sont journalisés dans le journal d’activité.',
+    ],
+  };
+  res.json(data);
+});
+
+app.post('/api/admin/admins', requireAdmin('admins.manage'), (req: AdminRequest, res: Response) => {
+  const email = validateAdminEmail(req.body?.email);
+  if (!email) {
+    res.status(400).json({ error: 'Adresse e-mail administrateur invalide.' });
+    return;
+  }
+  if (store.adminUsers.some((a) => a.email === email)) {
+    res.status(409).json({ error: 'Un administrateur existe déjà avec cet e-mail.' });
+    return;
+  }
+  const role = normalizeAdminRole(req.body?.role);
+  if (!role) {
+    res.status(400).json({ error: `Rôle invalide (${ADMIN_ROLES.join(', ')}).` });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const passwordError = validatePassword(password, email);
+  if (passwordError) {
+    res.status(400).json({ error: passwordError, passwordPolicy: PASSWORD_POLICY_TEXT });
+    return;
+  }
+  const displayName = typeof req.body?.displayName === 'string' && req.body.displayName.trim() ? req.body.displayName.trim().slice(0, 60) : email.split('@')[0];
+  const nowIso = new Date().toISOString();
+  const created: StoredAdminUser = {
+    id: `adm-${crypto.randomUUID()}`,
+    email,
+    displayName,
+    role,
+    active: true,
+    createdAtUtc: nowIso,
+    updatedAtUtc: nowIso,
+    lastLoginAtUtc: null,
+    passwordHash: hashPassword(password),
+  };
+  store.adminUsers.push(created);
+  adminAudit(req.admin!, 'ADMIN_CREATE', 'SUCCESS', 'admin', created.id, `Création ${ADMIN_ROLE_LABELS[role]} (${maskEmail(email)})`);
+  saveStore();
+  res.status(201).json({ admin: sanitizeAdmin(created) });
+});
+
+app.patch('/api/admin/admins/:id', requireAdmin('admins.manage'), (req: AdminRequest, res: Response) => {
+  const target = store.adminUsers.find((a) => a.id === req.params.id);
+  if (!target) {
+    res.status(404).json({ error: 'Administrateur introuvable.' });
+    return;
+  }
+  const nextRole = req.body?.role !== undefined ? normalizeAdminRole(req.body.role) : target.role;
+  if (!nextRole) {
+    res.status(400).json({ error: `Rôle invalide (${ADMIN_ROLES.join(', ')}).` });
+    return;
+  }
+  const nextActive = typeof req.body?.active === 'boolean' ? req.body.active : target.active;
+  const otherActiveSuperAdmins = store.adminUsers.filter(
+    (a) => a.id !== target.id && a.active && a.role === 'SUPER_ADMIN'
+  ).length;
+  if (target.active && target.role === 'SUPER_ADMIN' && (nextRole !== 'SUPER_ADMIN' || !nextActive) && otherActiveSuperAdmins === 0) {
+    adminAudit(req.admin!, 'ADMIN_UPDATE', 'REJECTED', 'admin', target.id, 'Dernier super administrateur actif protégé');
+    res.status(400).json({ error: 'Impossible de désactiver ou rétrograder le dernier super administrateur actif.' });
+    return;
+  }
+  const before = `${target.role}/${target.active ? 'actif' : 'inactif'}`;
+  target.role = nextRole;
+  target.active = nextActive;
+  target.updatedAtUtc = new Date().toISOString();
+  if (!nextActive) {
+    store.adminSessions = store.adminSessions.filter((s) => s.adminId !== target.id);
+  }
+  adminAudit(
+    req.admin!,
+    'ADMIN_UPDATE',
+    'SUCCESS',
+    'admin',
+    target.id,
+    `Modification ${before} → ${nextRole}/${nextActive ? 'actif' : 'inactif'}${typeof req.body?.reason === 'string' ? ` · ${req.body.reason.slice(0, 120)}` : ''}`
+  );
+  saveStore();
+  res.json({ admin: sanitizeAdmin(target) });
+});
+
 app.get('/robots.txt', (req: Request, res: Response) => {
   const baseUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
     ? process.env.APP_URL.replace(/\/$/, '')
     : `${req.protocol}://${req.get('host')}`;
-  res.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${baseUrl}/sitemap.xml\n`);
+  res.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin\nDisallow: /api/admin/\n\nSitemap: ${baseUrl}/sitemap.xml\n`);
 });
 
 app.get('/sitemap.xml', (req: Request, res: Response) => {
@@ -7437,6 +8158,28 @@ async function startServer(): Promise<void> {
   // Chargement de l'état persistant avant d'accepter la moindre requête.
   await initStore();
   ensureNetworkFeeParams();
+  await ensureBootstrapAdmin();
+
+  // Console admin séparée (phase 24) : jamais indexée, jamais mise en cache.
+  const sendAdminPage = (htmlPath: string, transform?: (html: string) => Promise<string>) => {
+    return async (req: Request, res: Response): Promise<void> => {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      res.setHeader('Cache-Control', 'no-store');
+      if (!fs.existsSync(htmlPath)) {
+        res.status(404).send('Console admin absente. Lancez npm run build.');
+        return;
+      }
+      try {
+        let html = fs.readFileSync(htmlPath, 'utf8');
+        if (transform) html = await transform(html);
+        res.type('html').send(html);
+      } catch (error) {
+        logError('admin_html', error);
+        res.status(500).send('Console admin indisponible.');
+      }
+    };
+  };
+  const ADMIN_PATHS = ['/admin', '/admin/*', '/admin.html'];
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -7448,9 +8191,12 @@ async function startServer(): Promise<void> {
       },
       appType: 'spa',
     });
+    const adminHtmlPath = path.resolve(process.cwd(), 'admin.html');
+    app.get(ADMIN_PATHS, sendAdminPage(adminHtmlPath, (html) => vite.transformIndexHtml('/admin', html)));
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    app.get(ADMIN_PATHS, sendAdminPage(path.join(distDir, 'admin.html')));
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');

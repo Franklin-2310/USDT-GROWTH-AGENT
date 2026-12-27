@@ -897,6 +897,231 @@ export interface RealTradingSnapshot {
   disclaimer: string;
 }
 
+// ==========================================
+// PHASE 24 — BACK-OFFICE ADMINISTRATEUR (V1)
+// ==========================================
+export type AdminRole = 'SUPER_ADMIN' | 'BUSINESS' | 'SUPPORT' | 'TECHNICAL' | 'AUDITOR';
+
+export type AdminPermission =
+  | 'dashboard.view'
+  | 'users.view'
+  | 'users.act'
+  | 'subscriptions.view'
+  | 'subscriptions.grant'
+  | 'payments.view'
+  | 'services.view'
+  | 'audit.view'
+  | 'admins.manage';
+
+export interface AdminUserRecord {
+  id: string;
+  email: string;
+  displayName: string;
+  role: AdminRole;
+  active: boolean;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  lastLoginAtUtc: string | null;
+}
+
+export interface AdminSessionRecord {
+  id: string;
+  adminId: string;
+  tokenHash: string;
+  expiresAtUtc: string;
+  createdAtUtc: string;
+  lastActiveAtUtc: string;
+  userAgent: string;
+}
+
+export interface AdminAuditEvent {
+  id: string;
+  actorAdminId: string;
+  actorEmailMasked: string;
+  action: string;
+  objectType: string;
+  objectId: string | null;
+  reason: string;
+  result: 'SUCCESS' | 'REJECTED' | 'ERROR';
+  reference: string | null;
+  createdAtUtc: string;
+}
+
+export interface PlanGrantRecord {
+  id: string;
+  userId: string;
+  plan: PaidPlanId;
+  startUtc: string;
+  endUtc: string;
+  reason: string;
+  grantedByAdminId: string;
+  grantedByEmailMasked: string;
+  createdAtUtc: string;
+  revokedAtUtc: string | null;
+  revokeReason: string | null;
+}
+
+export interface AdminMe {
+  admin: AdminUserRecord;
+  permissions: AdminPermission[];
+}
+
+export interface AdminMrrPoint {
+  month: string; // YYYY-MM
+  mrrUsd: number;
+}
+
+export interface AdminDashboardData {
+  generatedAtUtc: string;
+  periodMonths: number;
+  currency: 'USD';
+  timezone: 'UTC';
+  mrrUsd: number;
+  activePaidSubscribers: number;
+  registeredUsers: number;
+  demoAccounts: number;
+  paidConversionPct: number | null;
+  mrrSeries: AdminMrrPoint[];
+  recentEvents: AdminAuditEvent[];
+  notes: string[];
+}
+
+export interface AdminUserRow {
+  id: string;
+  email: string;
+  displayName: string;
+  isDemo: boolean;
+  emailVerified: boolean;
+  plan: PlanId;
+  subscriptionStatus: SubscriptionStatus;
+  suspended: boolean;
+  suspensionReason: string | null;
+  createdAtUtc: string;
+  currentPeriodEndUtc: string | null;
+  lastActiveAtUtc: string | null;
+}
+
+export interface AdminUserDetail {
+  user: UserProfile;
+  plan: PlanId;
+  subscription: SubscriptionRecord | null;
+  subscriptionStatus: SubscriptionStatus;
+  suspended: boolean;
+  suspensionReason: string | null;
+  suspendedAtUtc: string | null;
+  payments: SubscriptionPayment[];
+  grants: PlanGrantRecord[];
+  activeGrant: PlanGrantRecord | null;
+  usage: PlanUsage;
+  limits: PlanLimits;
+  auditEvents: AuditEvent[];
+}
+
+export interface AdminSubscriptionsData {
+  generatedAtUtc: string;
+  periodDays: number;
+  plans: AdminPlanCatalogItem[];
+  rows: Array<{
+    userId: string;
+    email: string;
+    isDemo: boolean;
+    plan: PaidPlanId;
+    effectivePlan: PlanId;
+    status: SubscriptionStatus;
+    currentPeriodStartUtc: string;
+    currentPeriodEndUtc: string;
+    lastPaymentId: string | null;
+    lastPaymentStatus: string | null;
+    renewalCount: number;
+    updatedAtUtc: string;
+  }>;
+  grants: Array<PlanGrantRecord & { userEmail: string }>;
+  total: number;
+  notes: string[];
+}
+
+export interface AdminPaymentRow {
+  payment: SubscriptionPayment;
+  userEmail: string;
+  expectedAmountUsd: number;
+  anomaly: string | null;
+  activation: 'ACTIVATED' | 'NOT_ACTIVATED';
+}
+
+export interface AdminPaymentsReport {
+  confirmedUsd: number;
+  confirmedCount: number;
+  pendingUsd: number;
+  pendingCount: number;
+  refundedUsd: number;
+  refundedCount: number;
+  mismatchCount: number;
+  failedCount: number;
+  byPayCurrency: Array<{ currency: string; count: number; amountUsd: number }>;
+}
+
+export interface AdminPaymentsData {
+  generatedAtUtc: string;
+  rows: AdminPaymentRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  report: AdminPaymentsReport;
+  notes: string[];
+}
+
+export interface AdminServiceItem {
+  id: string;
+  name: string;
+  category: string;
+  status: 'UP' | 'DOWN' | 'DEGRADED' | 'NOT_CONFIGURED' | 'UNKNOWN';
+  lastCheckedAtUtc: string | null;
+  detail: string;
+  reference: string | null;
+}
+
+export interface AdminJobRow {
+  id: string;
+  name: string;
+  lastRunAtUtc: string;
+  durationMs: number;
+  status: string;
+  failures: number;
+  nextDueAtUtc: string | null;
+}
+
+export interface AdminServicesData {
+  generatedAtUtc: string;
+  services: AdminServiceItem[];
+  jobs: AdminJobRow[];
+  notes: string[];
+}
+
+export interface AdminAuditList {
+  events: AdminAuditEvent[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface AdminPlanCatalogItem {
+  plan: PlanId;
+  label: string;
+  priceUsd: number;
+  periodDays: number;
+  limits: PlanLimits;
+  version: string;
+}
+
+export interface AdminSettingsData {
+  admins: AdminUserRecord[];
+  roles: AdminRole[];
+  permissions: AdminPermission[];
+  matrix: Record<AdminRole, AdminPermission[]>;
+  plans: AdminPlanCatalogItem[];
+  notes: string[];
+}
+
 export interface AlertItem {
   id: string;
   userId: string;

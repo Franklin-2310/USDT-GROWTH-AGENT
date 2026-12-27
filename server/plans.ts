@@ -87,13 +87,26 @@ export function getPlanLimits(plan: PlanId): PlanLimits {
   return PLAN_LIMITS[plan];
 }
 
-/** Plan actif d'un compte à une date donnée. */
+/** Plan actif d'un compte à une date donnée (abonnement payant ou accès offert actif). */
 export function getEffectivePlan(userId: string, now = new Date()): PlanId {
+  const RANK: Record<PlanId, number> = { FREE: 0, PRO: 1, VIP: 2 };
+  let plan: PlanId = 'FREE';
   const record = store.subscriptions.find((s) => s.userId === userId);
-  if (!record) return 'FREE';
-  const endMs = Date.parse(record.currentPeriodEndUtc);
-  if (!Number.isFinite(endMs) || endMs <= now.getTime()) return 'FREE';
-  return normalizePaidPlan((record as { plan?: unknown }).plan);
+  if (record) {
+    const endMs = Date.parse(record.currentPeriodEndUtc);
+    if (Number.isFinite(endMs) && endMs > now.getTime()) {
+      plan = normalizePaidPlan((record as { plan?: unknown }).plan);
+    }
+  }
+  for (const grant of store.planGrants ?? []) {
+    if (grant.userId !== userId || grant.revokedAtUtc) continue;
+    const startMs = Date.parse(grant.startUtc);
+    const endMs = Date.parse(grant.endUtc);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    if (startMs > now.getTime() || endMs <= now.getTime()) continue;
+    if (RANK[grant.plan] > RANK[plan]) plan = grant.plan;
+  }
+  return plan;
 }
 
 /** Configuration trading réel bornée par le plan du compte. */

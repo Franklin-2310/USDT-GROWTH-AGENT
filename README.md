@@ -58,6 +58,7 @@ Renseigner ensuite `.env` :
 | `DATABASE_URL` | oui en prod | PostgreSQL (Neon) ; sans elle, mode mémoire volatile |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | recommandé | rate limiting distribué ; sinon compteur mémoire local |
 | `DATABASE_POOL_MAX` | non | défaut `5` |
+| `ADMIN_BOOTSTRAP_EMAIL` / `ADMIN_BOOTSTRAP_PASSWORD` | au premier démarrage | création unique du premier super administrateur de `/admin` (aucun compte par défaut ; mot de passe 12 caractères min.) |
 | `PORT` | non | défaut `3000` |
 | `SUBSCRIPTION_PRICE_USD` / `SUBSCRIPTION_PRICE_VIP_USD` / `SUBSCRIPTION_DAYS` | non | prix des plans Pro (défaut 19 USD) et VIP (défaut 59 USD), durée d'une période (défaut 30 jours) |
 | `NOWPAYMENTS_API_KEY` | pour les paiements | clé API NOWPayments (création des factures) |
@@ -121,6 +122,22 @@ npm run test:qa
 Les suites de recette sont décrites dans [`docs/PHASE7-RECETTE.md`](./docs/PHASE7-RECETTE.md) :
 QA de bout en bout (20/20), accès horizontaux (14/14), traductions (18/18), charge
 (12/12). La CI les rejoue à chaque push sur un serveur en mémoire.
+
+## Console d'administration (phase 24)
+
+Back-office privé dans le même dépôt : page `/admin` (entrée Vite `admin.html`) et API
+`/api/admin/*`. Il est invisible pour les clients : aucun lien dans l'application, page
+`noindex` avec en-tête `X-Robots-Tag`, `robots.txt` et service worker client sans admin.
+Les autorisations sont vérifiées côté serveur pour chaque route. Aucun rôle ne peut
+déplacer des fonds ni activer le trading réel.
+
+- **Premier accès** : définir `ADMIN_BOOTSTRAP_EMAIL` et `ADMIN_BOOTSTRAP_PASSWORD`
+  (12 caractères minimum) puis démarrer le serveur. Aucun identifiant par défaut.
+- **Rôles** : Super administrateur, Business, Support, Technique, Auditeur.
+- **Sections** : tableau de bord, utilisateurs (suspension, accès offerts), abonnements
+  (MRR distinct des encaissements), paiements, état des services, journal, paramètres.
+- **Tests** : `npm run test:phase24` (unitaire) et `npm run test:phase24:e2e`
+  (serveur local, voir [`docs/PHASE24-BACKOFFICE.md`](./docs/PHASE24-BACKOFFICE.md)).
 
 ## Persistance
 

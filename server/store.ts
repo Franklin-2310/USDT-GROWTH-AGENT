@@ -10,6 +10,9 @@ import {
 import type { AuditRow, UpsertOp } from './db.ts';
 import { logError } from './logSafety.ts';
 import type {
+  AdminAuditEvent,
+  AdminSessionRecord,
+  AdminUserRecord,
   AlertItem,
   AuditEvent,
   BacktestRun,
@@ -24,6 +27,7 @@ import type {
   NetworkFeeParam,
   Opportunity,
   PaperOrder,
+  PlanGrantRecord,
   RealCapitalAgent,
   RealCapitalPosition,
   RealOrder,
@@ -57,6 +61,14 @@ export interface StoredUser extends UserProfile {
   emailDeliveryBlocked?: boolean;
   emailDeliveryBlockedReason?: string;
   emailDeliveryBlockedAtUtc?: string;
+  /** Suspension administrative (phase 24) : connexions refusées tant que le champ est posé. */
+  suspendedAtUtc?: string | null;
+  suspensionReason?: string | null;
+}
+
+/** Compte administrateur (back-office). Le mot de passe n'est jamais renvoyé. */
+export interface StoredAdminUser extends AdminUserRecord {
+  passwordHash: string;
 }
 
 export interface StoredSession extends SessionInfo {
@@ -149,6 +161,10 @@ export interface StoreState {
   simPositions: SimulatedPosition[];
   capitalAgents: RealCapitalAgent[];
   realCapitalPositions: RealCapitalPosition[];
+  adminUsers: StoredAdminUser[];
+  adminSessions: AdminSessionRecord[];
+  adminAuditEvents: AdminAuditEvent[];
+  planGrants: PlanGrantRecord[];
   botBacktests: BotBacktest[];
   botRuns: BotRun[];
   botTrades: BotTrade[];
@@ -427,6 +443,10 @@ const TABLE_NAMES = [
   'simPositions',
   'capitalAgents',
   'realCapitalPositions',
+  'adminUsers',
+  'adminSessions',
+  'adminAuditEvents',
+  'planGrants',
   'botBacktests',
   'botRuns',
   'botTrades',
@@ -466,6 +486,10 @@ function createEmptyState(): StoreState {
     simPositions: [],
     capitalAgents: [],
     realCapitalPositions: [],
+    adminUsers: [],
+    adminSessions: [],
+    adminAuditEvents: [],
+    planGrants: [],
     botBacktests: [],
     botRuns: [],
     botTrades: [],
