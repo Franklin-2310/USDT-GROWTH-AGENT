@@ -53,10 +53,12 @@ Permissions : `dashboard.view`, `users.view`, `users.act`, `subscriptions.view`,
 - **Utilisateurs** : recherche, filtres (plan effectif, statut ACTIVE /
   SUSPENDED / DEMO), pagination, fiche (plan, limites, consommation), suspension
   (sessions révoquées, connexion refusée `403 ACCOUNT_SUSPENDED`), réactivation,
-  attribution d'accès offert (Pro ou VIP, durée bornée à 366 jours).
+  attribution d'accès offert (Pro ou VIP, durée bornée à 366 jours). La fiche
+  affiche aussi les 4 quotas analytiques du jour (validation, marché,
+  comparaison, rapport).
 - **Abonnements** : abonnements enregistrés avec plan effectif et nombre de
   renouvellements, accès offerts listés séparément, catalogue des plans
-  versionné (prix, durée 30 jours).
+  versionné (prix, durée 30 jours, quotas analytiques compris).
 - **Paiements** : rapport d'encaissements, en attente, remboursés, échecs,
   anomalies (MISMATCH, montant différent du catalogue), rapprochement avec
   l'activation, filtres date / plan / statut, pagination. Les accès offerts ne
@@ -64,7 +66,10 @@ Permissions : `dashboard.view`, `users.view`, `users.act`, `subscriptions.view`,
 - **État des services** : Neon et Upstash réellement sondés s'ils sont
   configurés ; les autres services sont `NOT_CONFIGURED` ou `UNKNOWN`, jamais
   « disponible » par défaut. Tâches planifiées : exécutions enregistrées
-  uniquement, aucun déclenchement depuis la console.
+  uniquement, aucun déclenchement depuis la console. Le service analytique
+  Python (phase 25) apparaît aussi : `NOT_CONFIGURED` s'il est désactivé ou
+  mal configuré, `DEGRADED` si son disjoncteur est ouvert, `UNKNOWN` sinon. La
+  console ne l'appelle pas.
 - **Journal** : filtres acteur / action / période, pagination, aucun secret.
 - **Analyses** (phase 25, lecture seule) : dernières analyses du service
   analytique (`GET /api/admin/analytics/runs`), limite 25/50/100, date,

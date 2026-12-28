@@ -55,7 +55,7 @@ Modifiés :
 - `server/plans.ts` : quotas analytiques par plan, compteurs étendus.
 - `src/types/domain.ts` : `AnalyticsRun`, `AnalyticsRunKind`, champs `PlanLimits`.
 - `src/App.tsx`, `src/components/OverviewView.tsx`, `src/lib/i18n.ts` : onglet et libellés 5 langues.
-- `src/admin/AdminApp.tsx` : onglet admin « Analyses quantitatives » (lecture seule).
+- `src/admin/AdminApp.tsx` : onglet admin « Analyses quantitatives » (lecture seule), quotas analytiques dans la fiche utilisateur et le catalogue des plans, état du service analytique.
 - `.env.example`, `render.yaml`, `package.json` : variables et scripts de test.
 - `tsconfig.json` : exclusion de `Vibe-Trading-audit/` (copie d'audit non suivie).
 
