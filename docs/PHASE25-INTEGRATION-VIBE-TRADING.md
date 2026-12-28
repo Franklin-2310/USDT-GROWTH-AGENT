@@ -104,5 +104,5 @@ Recette e2e locale : service Python `ANALYTICS_SERVICE_TOKEN=phase25-test-token 
 - Le backtest existant ne stocke pas les transactions détaillées : le Monte Carlo permute les rendements de la courbe d'équité, pas les PnL des transactions comme dans Vibe-Trading. C'est signalé par le drapeau `FEW_OR_MISSING_TRADES`.
 - Le walk-forward est un diagnostic de cohérence, pas un entraînement hors échantillon.
 - Les seuils de `overfitRisk` sont propres au service (`engine.py`) et ne modifient aucun seuil métier existant.
-- Aucun déploiement Render, aucun commit, aucun push.
+- Commit `fbdf748` poussé sur `feat/phase25-analytics`. Le blueprint `render.yaml` décrit le service Python `usdt-growth-analytics`. Déploiement Render à faire depuis le tableau de bord (compte Render requis), puis fusion sur `main`.
 - Les tests e2e dépendent de l'accès Internet à Binance.
