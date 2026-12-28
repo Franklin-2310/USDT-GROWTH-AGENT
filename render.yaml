@@ -121,14 +121,20 @@ services:
       # Phase 25 : analyses quantitatives. Activer seulement après avoir
       # déployé le service Python ci-dessous et vérifié son /health.
       # Les deux services doivent recevoir le même ANALYTICS_SERVICE_TOKEN.
+      # ANALYTICS_SERVICE_URL : URL HTTPS publique du service Python
+      # (https://usdt-growth-analytics.onrender.com en prod). L'URL interne
+      # http://usdt-growth-analytics:10000 ne répond pas depuis le service
+      # principal (testé en prod le 28/12/2026).
       - key: ANALYTICS_ENABLED
         value: "true"
       - key: ANALYTICS_SERVICE_URL
         sync: false
       - key: ANALYTICS_SERVICE_TOKEN
         sync: false
+      # 60 s : le service Python gratuit s'endort après 15 min et peut mettre
+      # ~50 s à se réveiller au premier appel. Maximum accepté : 120000.
       - key: ANALYTICS_TIMEOUT_MS
-        value: "20000"
+        value: "60000"
 
   # Phase 25 : service analytique Python interne.
   # Appelé uniquement par le backend Express via X-Analytics-Token.
