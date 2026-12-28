@@ -213,5 +213,9 @@ export function getPlanUsage(userId: string, now = new Date()): PlanUsage {
     ).length,
     newsUsed: getDailyCounter(userId, 'NEWS', now),
     aiUsed: getDailyCounter(userId, 'AI', now),
+    analyticsValidationUsed: getDailyCounter(userId, 'ANALYTICS_VALIDATION', now),
+    analyticsMarketUsed: getDailyCounter(userId, 'ANALYTICS_MARKET', now),
+    analyticsComparisonUsed: getDailyCounter(userId, 'ANALYTICS_COMPARISON', now),
+    analyticsReportUsed: getDailyCounter(userId, 'ANALYTICS_REPORT', now),
   };
 }

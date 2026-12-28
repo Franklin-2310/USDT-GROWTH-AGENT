@@ -141,6 +141,10 @@ export interface PlanUsage {
   backtestsUsed: number;
   newsUsed: number;
   aiUsed: number;
+  analyticsValidationUsed: number;
+  analyticsMarketUsed: number;
+  analyticsComparisonUsed: number;
+  analyticsReportUsed: number;
 }
 
 export interface PlanOffer {

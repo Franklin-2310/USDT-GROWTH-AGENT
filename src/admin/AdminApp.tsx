@@ -718,6 +718,9 @@ function UsersView({ token, me }: { token: string; me: AdminMe }) {
                   <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
                     Scans {detail.usage.scansUsed}/{detail.limits.scansPerDay} · Backtests {detail.usage.backtestsUsed}/{detail.limits.backtestsPerDay} · IA {detail.usage.aiUsed}/{detail.limits.aiQuestionsPerDay} · News {detail.usage.newsUsed}/{detail.limits.newsSearchesPerDay}
                   </p>
+                  <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                    Analyses : validation {detail.usage.analyticsValidationUsed}/{detail.limits.analyticsValidationPerDay} · marché {detail.usage.analyticsMarketUsed}/{detail.limits.analyticsMarketPerDay} · comparaison {detail.usage.analyticsComparisonUsed}/{detail.limits.analyticsComparisonPerDay} · rapport {detail.usage.analyticsReportUsed}/{detail.limits.analyticsReportPerDay}
+                  </p>
                 </div>
               </div>
 
@@ -958,6 +961,9 @@ function SubscriptionsView({ token, me }: { token: string; me: AdminMe }) {
                 </p>
                 <p className="text-[var(--text-muted)]">
                   IA {p.limits.aiQuestionsPerDay}/j · News {p.limits.newsSearchesPerDay}/j · Capital réel {p.limits.realCapitalMaxUsdt} USDT ({p.limits.realCapitalMaxPositions} pos.)
+                </p>
+                <p className="text-[var(--text-muted)]">
+                  Analyses : validation {p.limits.analyticsValidationPerDay}/j · marché {p.limits.analyticsMarketPerDay}/j · comparaison {p.limits.analyticsComparisonPerDay}/j · rapport {p.limits.analyticsReportPerDay}/j
                 </p>
               </div>
             ))}
