@@ -14,6 +14,7 @@ import type {
   AdminSessionRecord,
   AdminUserRecord,
   AlertItem,
+  AnalyticsRun,
   AuditEvent,
   BacktestRun,
   BotBacktest,
@@ -102,7 +103,7 @@ export interface CustodyKeyRecord {
 export interface UsageCounterRecord {
   id: string;
   userId: string;
-  kind: 'AI' | 'NEWS';
+  kind: 'AI' | 'NEWS' | 'ANALYTICS_VALIDATION' | 'ANALYTICS_MARKET' | 'ANALYTICS_COMPARISON' | 'ANALYTICS_REPORT';
   dayKey: string;
   count: number;
   updatedAtUtc: string;
@@ -165,6 +166,7 @@ export interface StoreState {
   adminSessions: AdminSessionRecord[];
   adminAuditEvents: AdminAuditEvent[];
   planGrants: PlanGrantRecord[];
+  analyticsRuns: AnalyticsRun[];
   botBacktests: BotBacktest[];
   botRuns: BotRun[];
   botTrades: BotTrade[];
@@ -447,6 +449,7 @@ const TABLE_NAMES = [
   'adminSessions',
   'adminAuditEvents',
   'planGrants',
+  'analyticsRuns',
   'botBacktests',
   'botRuns',
   'botTrades',
@@ -490,6 +493,7 @@ function createEmptyState(): StoreState {
     adminSessions: [],
     adminAuditEvents: [],
     planGrants: [],
+    analyticsRuns: [],
     botBacktests: [],
     botRuns: [],
     botTrades: [],

@@ -117,3 +117,14 @@ services:
         sync: false
       - key: NOWPAYMENTS_PAY_CURRENCY
         sync: false
+
+      # Phase 25 : analyses quantitatives. Désactivées par défaut.
+      # Le service Python séparé doit recevoir le même ANALYTICS_SERVICE_TOKEN.
+      - key: ANALYTICS_ENABLED
+        value: "false"
+      - key: ANALYTICS_SERVICE_URL
+        sync: false
+      - key: ANALYTICS_SERVICE_TOKEN
+        sync: false
+      - key: ANALYTICS_TIMEOUT_MS
+        value: "20000"

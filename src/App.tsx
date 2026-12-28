@@ -46,6 +46,7 @@ import { RealTradingView } from './components/RealTradingView';
 import { MissionsView } from './components/MissionsView';
 import { MarketScannerView } from './components/MarketScannerView';
 import { TradingLabView } from './components/TradingLabView';
+import { AnalyticsView } from './components/AnalyticsView';
 import { ReportsAssistantView } from './components/ReportsAssistantView';
 import { SettingsView } from './components/SettingsView';
 import type {
@@ -325,6 +326,7 @@ export default function App() {
     { id: 'capital', label: t.nav.capital, icon: TrendingUp },
     { id: 'market', label: t.nav.market, icon: Activity },
     { id: 'trading', label: t.nav.trading, icon: FlaskConical },
+    { id: 'analytics', label: t.nav.analytics, icon: Activity },
     { id: 'bots', label: t.nav.bots, icon: Bot },
     { id: 'real', label: t.nav.real, icon: DollarSign },
     { id: 'reports', label: t.nav.reports, icon: FileBarChart2 },
@@ -536,6 +538,7 @@ export default function App() {
           )}
           {activeTab === 'market' && <MarketScannerView user={user} />}
           {activeTab === 'trading' && <TradingLabView user={user} />}
+          {activeTab === 'analytics' && <AnalyticsView user={user} />}
           {activeTab === 'bots' && <BotTradingView user={user} />}
           {activeTab === 'real' && <RealTradingView user={user} />}
           {activeTab === 'reports' && (

@@ -25,3 +25,6 @@ data/
 *.jks
 *.keystore
 backups/
+
+__pycache__/
+*.pyc

@@ -31,6 +31,10 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     backtestsPerDay: 10,
     newsSearchesPerDay: 0,
     aiQuestionsPerDay: 0,
+    analyticsValidationPerDay: 3,
+    analyticsMarketPerDay: 1,
+    analyticsComparisonPerDay: 1,
+    analyticsReportPerDay: 1,
   },
   PRO: {
     exchanges: 5,
@@ -48,6 +52,10 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     backtestsPerDay: 20,
     newsSearchesPerDay: 3,
     aiQuestionsPerDay: 4,
+    analyticsValidationPerDay: 20,
+    analyticsMarketPerDay: 10,
+    analyticsComparisonPerDay: 10,
+    analyticsReportPerDay: 5,
   },
   VIP: {
     exchanges: 10,
@@ -65,6 +73,10 @@ export const PLAN_LIMITS: Record<PlanId, PlanLimits> = {
     backtestsPerDay: 100,
     newsSearchesPerDay: 12,
     aiQuestionsPerDay: 12,
+    analyticsValidationPerDay: 100,
+    analyticsMarketPerDay: 30,
+    analyticsComparisonPerDay: 30,
+    analyticsReportPerDay: 20,
   },
 };
 
@@ -134,7 +146,15 @@ function secondsToUtcMidnight(now: Date): number {
   return Math.max(1, Math.ceil((start.getTime() + 86400_000 - now.getTime()) / 1000));
 }
 
-export function getDailyCounter(userId: string, kind: 'AI' | 'NEWS', now = new Date()): number {
+export type DailyCounterKind =
+  | 'AI'
+  | 'NEWS'
+  | 'ANALYTICS_VALIDATION'
+  | 'ANALYTICS_MARKET'
+  | 'ANALYTICS_COMPARISON'
+  | 'ANALYTICS_REPORT';
+
+export function getDailyCounter(userId: string, kind: DailyCounterKind, now = new Date()): number {
   const id = `${userId}:${kind}:${utcDayKey(now)}`;
   return store.usageCounters.find((c) => c.id === id)?.count ?? 0;
 }
@@ -145,7 +165,7 @@ export function getDailyCounter(userId: string, kind: 'AI' | 'NEWS', now = new D
  */
 export function consumeDailyCounter(
   userId: string,
-  kind: 'AI' | 'NEWS',
+  kind: DailyCounterKind,
   limit: number,
   now = new Date()
 ): { allowed: boolean; used: number; limit: number; retryAfterSec: number } {

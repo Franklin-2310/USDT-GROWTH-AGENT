@@ -108,6 +108,31 @@ export interface PlanLimits {
   backtestsPerDay: number;
   newsSearchesPerDay: number;
   aiQuestionsPerDay: number;
+  /** Quotas analytiques journaliers (phase 25). */
+  analyticsValidationPerDay: number;
+  analyticsMarketPerDay: number;
+  analyticsComparisonPerDay: number;
+  analyticsReportPerDay: number;
+}
+
+export type AnalyticsRunKind = 'VALIDATION' | 'RISK' | 'MARKET' | 'COMPARISON' | 'REPORT';
+
+export interface AnalyticsRun {
+  id: string;
+  userId: string;
+  kind: AnalyticsRunKind;
+  title: string;
+  symbol: string | null;
+  timeframe: string | null;
+  engineVersion: string;
+  schemaVersion: string;
+  dataHash: string;
+  inputSummary: Record<string, unknown>;
+  result: Record<string, unknown>;
+  flags: string[];
+  verdictNote: string;
+  createdAtUtc: string;
+  isSimulationOnly: true;
 }
 
 export interface PlanUsage {

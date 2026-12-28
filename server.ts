@@ -199,12 +199,25 @@ import {
 } from './server/billing.ts';
 import {
   consumeDailyCounter,
+  getDailyCounter,
   getEffectivePlan,
   getPlanLabel,
   getPlanLimits,
   getPlanRealTradingConfig,
   getPlanUsage,
+  utcDayKey,
 } from './server/plans.ts';
+import {
+  AnalyticsInputError,
+  ANALYTICS_DISCLAIMER,
+  getAnalyticsRunForUser,
+  listAnalyticsRunsForUser,
+  runMarketResearchAgent,
+  runModelComparisonAgent,
+  runReportAgent,
+  runValidationAgent,
+} from './server/analytics.ts';
+import { AnalyticsServiceError, analyticsDisabledReason } from './server/analyticsClient.ts';
 import {
   ADMIN_PERMISSIONS,
   ADMIN_ROLE_LABELS,
@@ -7368,6 +7381,7 @@ app.get('/api/v1/user/export.json', requireAuth, async (req: AuthedRequest, res:
     opportunityActions: store.opportunityActions.filter((o) => o.userId === uid),
     missions: store.missions.filter((m) => m.userId === uid),
     backtests: store.backtests.filter((b) => b.userId === uid),
+    analyticsRuns: store.analyticsRuns.filter((r) => r.userId === uid),
     paperOrders: store.paperOrders.filter((p) => p.userId === uid),
     alerts: store.alerts.filter((a) => a.userId === uid),
     reports: store.reports.filter((r) => r.userId === uid),
@@ -7509,6 +7523,185 @@ function requireAdmin(permission?: AdminPermission) {
     next();
   };
 }
+
+// ==========================================
+// Analyses quantitatives (phase 25)
+// Resultats separes du moteur de confiance. Simulation uniquement.
+// ==========================================
+
+type AnalyticsQuotaKind = 'VALIDATION' | 'MARKET' | 'COMPARISON' | 'REPORT';
+
+function analyticsCounterKind(kind: AnalyticsQuotaKind): 'ANALYTICS_VALIDATION' | 'ANALYTICS_MARKET' | 'ANALYTICS_COMPARISON' | 'ANALYTICS_REPORT' {
+  return `ANALYTICS_${kind}` as 'ANALYTICS_VALIDATION' | 'ANALYTICS_MARKET' | 'ANALYTICS_COMPARISON' | 'ANALYTICS_REPORT';
+}
+
+function analyticsQuotaLimit(userId: string, kind: AnalyticsQuotaKind): number {
+  const limits = getPlanLimits(getEffectivePlan(userId));
+  switch (kind) {
+    case 'VALIDATION':
+      return limits.analyticsValidationPerDay;
+    case 'MARKET':
+      return limits.analyticsMarketPerDay;
+    case 'COMPARISON':
+      return limits.analyticsComparisonPerDay;
+    case 'REPORT':
+      return limits.analyticsReportPerDay;
+  }
+}
+
+function consumeAnalyticsQuota(user: StoredUser, kind: AnalyticsQuotaKind): {
+  allowed: boolean;
+  used: number;
+  limit: number;
+  retryAfterSec: number;
+} {
+  return consumeDailyCounter(user.id, analyticsCounterKind(kind), analyticsQuotaLimit(user.id, kind));
+}
+
+function refundAnalyticsQuota(userId: string, kind: AnalyticsQuotaKind): void {
+  const id = `${userId}:${analyticsCounterKind(kind)}:${utcDayKey()}`;
+  const counter = store.usageCounters.find((c) => c.id === id);
+  if (counter && counter.count > 0) {
+    counter.count -= 1;
+    counter.updatedAtUtc = new Date().toISOString();
+    saveStore();
+  }
+}
+
+function sendAnalyticsError(req: AuthedRequest, res: Response, error: unknown, kind: AnalyticsQuotaKind | null): void {
+  if (kind) refundAnalyticsQuota(req.user!.id, kind);
+  if (error instanceof AnalyticsInputError) {
+    res.status(error.status).json({ code: error.code, error: error.message });
+    return;
+  }
+  if (error instanceof AnalyticsServiceError) {
+    res.status(error.status).json({ code: error.code, error: error.message });
+    return;
+  }
+  logError('analytics', error);
+  res.status(500).json({ code: 'ANALYTICS_ERROR', error: 'Erreur interne pendant l’analyse.' });
+}
+
+function requireAnalyticsEnabled(_req: AuthedRequest, res: Response, next: NextFunction): void {
+  const reason = analyticsDisabledReason();
+  if (reason) {
+    res.status(503).json({ code: 'ANALYTICS_DISABLED', error: reason });
+    return;
+  }
+  next();
+}
+
+function requireAnalyticsQuota(kind: AnalyticsQuotaKind) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const quota = consumeAnalyticsQuota(req.user!, kind);
+    if (!quota.allowed) {
+      const plan = getEffectivePlan(req.user!.id);
+      appendAuditEvent(
+        req.user!.id,
+        maskEmail(req.user!.email),
+        `ANALYTICS_${kind}`,
+        'REJECTED',
+        `Quota quotidien atteint (${quota.used}/${quota.limit})`
+      );
+      res.setHeader('Retry-After', String(quota.retryAfterSec));
+      res.status(429).json({
+        code: 'ANALYTICS_QUOTA_REACHED',
+        error: `Limite de ${quota.limit} analyse(s) de ce type par jour atteinte pour le plan ${getPlanLabel(plan)}. Le compteur se réinitialise à minuit UTC.`,
+        retryAfterSec: quota.retryAfterSec,
+        used: quota.used,
+        limit: quota.limit,
+        plan,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+app.get('/api/v1/analytics/overview', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const plan = getEffectivePlan(user.id);
+  const reason = analyticsDisabledReason();
+  res.json({
+    enabled: !reason,
+    reason,
+    plan,
+    disclaimer: ANALYTICS_DISCLAIMER,
+    trustEngineUnchanged: true,
+    limits: {
+      validationPerDay: analyticsQuotaLimit(user.id, 'VALIDATION'),
+      marketPerDay: analyticsQuotaLimit(user.id, 'MARKET'),
+      comparisonPerDay: analyticsQuotaLimit(user.id, 'COMPARISON'),
+      reportPerDay: analyticsQuotaLimit(user.id, 'REPORT'),
+    },
+    usage: {
+      validationUsed: getDailyCounter(user.id, 'ANALYTICS_VALIDATION'),
+      marketUsed: getDailyCounter(user.id, 'ANALYTICS_MARKET'),
+      comparisonUsed: getDailyCounter(user.id, 'ANALYTICS_COMPARISON'),
+      reportUsed: getDailyCounter(user.id, 'ANALYTICS_REPORT'),
+    },
+  });
+});
+
+app.get('/api/v1/analytics/runs', requireAuth, (req: AuthedRequest, res: Response) => {
+  const limit = queryInt(req.query.limit, 20, 1, 50);
+  res.json({ runs: listAnalyticsRunsForUser(req.user!.id, limit), disclaimer: ANALYTICS_DISCLAIMER });
+});
+
+app.get('/api/v1/analytics/runs/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  const run = getAnalyticsRunForUser(req.user!.id, String(req.params.id ?? ''));
+  if (!run) {
+    res.status(404).json({ code: 'ANALYTICS_RUN_NOT_FOUND', error: 'Analyse introuvable.' });
+    return;
+  }
+  res.json({ run });
+});
+
+app.post('/api/v1/analytics/backtests/validate', requireAuth, requireAnalyticsEnabled, requireAnalyticsQuota('VALIDATION'), async (req: AuthedRequest, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const backtestId = typeof body.backtestId === 'string' ? body.backtestId : '';
+    const source = body.source === 'BOT' || body.source === 'LAB' ? body.source : undefined;
+    const run = await runValidationAgent(req.user!.id, backtestId, source);
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'ANALYTICS_VALIDATION', 'SUCCESS', `${run.symbol ?? ''} ${run.timeframe ?? ''} (simulation uniquement)`);
+    res.status(201).json({ run });
+  } catch (error) {
+    sendAnalyticsError(req, res, error, 'VALIDATION');
+  }
+});
+
+app.post('/api/v1/analytics/market-research', requireAuth, requireAnalyticsEnabled, requireAnalyticsQuota('MARKET'), async (req: AuthedRequest, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const run = await runMarketResearchAgent(req.user!.id, body.symbol, body.timeframe);
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'ANALYTICS_MARKET', 'SUCCESS', `${run.symbol ?? ''} ${run.timeframe ?? ''} (simulation uniquement)`);
+    res.status(201).json({ run });
+  } catch (error) {
+    sendAnalyticsError(req, res, error, 'MARKET');
+  }
+});
+
+app.post('/api/v1/analytics/model-comparison', requireAuth, requireAnalyticsEnabled, requireAnalyticsQuota('COMPARISON'), async (req: AuthedRequest, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const run = await runModelComparisonAgent(req.user!.id, body.symbol, body.timeframe, body.periodDays, body.virtualCapitalUsdt);
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'ANALYTICS_COMPARISON', 'SUCCESS', `${run.symbol ?? ''} ${run.timeframe ?? ''} (simulation uniquement)`);
+    res.status(201).json({ run });
+  } catch (error) {
+    sendAnalyticsError(req, res, error, 'COMPARISON');
+  }
+});
+
+app.post('/api/v1/analytics/reports', requireAuth, requireAnalyticsEnabled, requireAnalyticsQuota('REPORT'), async (req: AuthedRequest, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const run = await runReportAgent(req.user!.id, body.runIds);
+    appendAuditEvent(req.user!.id, maskEmail(req.user!.email), 'ANALYTICS_REPORT', 'SUCCESS', `${run.inputSummary?.runIds ? (run.inputSummary.runIds as string[]).length : 0} analyse(s) agrégée(s)`);
+    res.status(201).json({ run });
+  } catch (error) {
+    sendAnalyticsError(req, res, error, 'REPORT');
+  }
+});
 
 app.post('/api/admin/auth/login', rateLimitAuth, async (req: Request, res: Response) => {
   const email = validateAdminEmail(req.body?.email);
@@ -7972,6 +8165,24 @@ app.get('/api/admin/audit', requireAdmin('audit.view'), (req: AdminRequest, res:
       pageSize: queryInt(req.query.pageSize, 25, 1, 100),
     })
   );
+});
+
+// Lecture seule des analyses quantitatives (phase 25). Aucun secret, aucun jeton.
+app.get('/api/admin/analytics/runs', requireAdmin('audit.view'), (req: AdminRequest, res: Response) => {
+  const limit = queryInt(req.query.limit, 25, 1, 100);
+  const runs = store.analyticsRuns.slice(0, limit).map((r) => ({
+    id: r.id,
+    userId: r.userId,
+    kind: r.kind,
+    title: r.title,
+    symbol: r.symbol,
+    timeframe: r.timeframe,
+    engineVersion: r.engineVersion,
+    flags: r.flags,
+    createdAtUtc: r.createdAtUtc,
+    isSimulationOnly: true,
+  }));
+  res.json({ runs, total: store.analyticsRuns.length, note: 'Lecture seule : les analyses sont séparées du moteur de confiance.' });
 });
 
 app.get('/api/admin/settings', requireAdmin('admins.manage'), (_req: AdminRequest, res: Response) => {
