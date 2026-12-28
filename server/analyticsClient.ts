@@ -53,6 +53,11 @@ export function resetAnalyticsCircuit(): void {
   circuitOpenUntilMs = 0;
 }
 
+/** Date ISO de fin d'ouverture du disjoncteur, ou null si le circuit est fermé. */
+export function analyticsCircuitOpenUntilUtc(): string | null {
+  return Date.now() < circuitOpenUntilMs ? new Date(circuitOpenUntilMs).toISOString() : null;
+}
+
 async function callOnce<T>(cfg: AnalyticsServiceConfig, path: string, body: unknown): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);

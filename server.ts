@@ -217,7 +217,12 @@ import {
   runReportAgent,
   runValidationAgent,
 } from './server/analytics.ts';
-import { AnalyticsServiceError, analyticsDisabledReason } from './server/analyticsClient.ts';
+import {
+  AnalyticsServiceError,
+  analyticsCircuitOpenUntilUtc,
+  analyticsDisabledReason,
+  getAnalyticsConfig,
+} from './server/analyticsClient.ts';
 import {
   ADMIN_PERMISSIONS,
   ADMIN_ROLE_LABELS,
@@ -8085,6 +8090,23 @@ app.get('/api/admin/services', requireAdmin('services.view'), async (_req: Admin
     lastCheckedAtUtc: null,
     detail: billing.configured ? 'Clés présentes. Aucun test de paiement réel ni de solde dans la console.' : 'Clés NOWPayments absentes : facturation indisponible.',
     reference: null,
+  });
+
+  const analyticsCfg = getAnalyticsConfig();
+  const analyticsOff = analyticsDisabledReason();
+  const analyticsOpenUntil = analyticsCircuitOpenUntilUtc();
+  services.push({
+    id: 'analytics',
+    name: 'Service analytique Python',
+    category: 'Analyses quantitatives',
+    status: analyticsOff ? 'NOT_CONFIGURED' : analyticsOpenUntil ? 'DEGRADED' : 'UNKNOWN',
+    lastCheckedAtUtc: analyticsOpenUntil,
+    detail: analyticsOff
+      ? analyticsOff
+      : analyticsOpenUntil
+        ? `Disjoncteur ouvert jusqu’à ${analyticsOpenUntil}.`
+        : `Configuré (délai ${analyticsCfg.timeoutMs} ms). Aucun appel récent mesuré ici ; la console n’appelle pas le service.`,
+    reference: 'usdt-growth-analytics',
   });
 
   for (const provider of getAiProviderStatus()) {
