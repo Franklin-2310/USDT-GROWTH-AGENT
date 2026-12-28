@@ -19,7 +19,7 @@ résultats dans `analyticsRuns` (table `app_records`). Le moteur de confiance
 | Risk Management | volatilité, VaR/ES 95/99 historiques, pire barre, 5 pires drawdowns, concentration, stress -10/-20/-30 % | inclus dans `validate` (`result.risk`) |
 | Quantitative Analysis | compare les 6 modèles existants sur les mêmes bougies Binance et les classe par Sharpe | `POST /api/v1/analytics/model-comparison` |
 | Report Generation | rapport Markdown déterministe à partir des analyses stockées | `POST /api/v1/analytics/reports` |
-| Lecture seule | historique par utilisateur, aperçu et quotas, liste admin | `GET /api/v1/analytics/runs*`, `GET /api/admin/analytics/runs` |
+| Lecture seule | historique par utilisateur, aperçu et quotas, liste admin et écran admin « Analyses quantitatives » | `GET /api/v1/analytics/runs*`, `GET /api/admin/analytics/runs` |
 
 Aucun agent ne touche à `trust.ts`. Les résultats restent séparés (`analyticsRuns`).
 
@@ -55,7 +55,9 @@ Modifiés :
 - `server/plans.ts` : quotas analytiques par plan, compteurs étendus.
 - `src/types/domain.ts` : `AnalyticsRun`, `AnalyticsRunKind`, champs `PlanLimits`.
 - `src/App.tsx`, `src/components/OverviewView.tsx`, `src/lib/i18n.ts` : onglet et libellés 5 langues.
+- `src/admin/AdminApp.tsx` : onglet admin « Analyses quantitatives » (lecture seule).
 - `.env.example`, `render.yaml`, `package.json` : variables et scripts de test.
+- `tsconfig.json` : exclusion de `Vibe-Trading-audit/` (copie d'audit non suivie).
 
 ## 3. Sécurité
 
@@ -129,9 +131,9 @@ Le script crée lui-même ses comptes DEMO via `POST /api/v1/auth/demo` : aucun 
 
 ## 6. Limites et travail non fait
 
-- Aucune vérification visuelle navigateur de l'onglet « Analyses ».
+- Aucune vérification visuelle navigateur de l'onglet « Analyses » ni de l'écran admin « Analyses quantitatives ».
 - Pas de texte rédigé par un LLM dans les rapports : rapport déterministe uniquement.
-- L'onglet admin « Analyses » n'a pas de composant dédié : seul l'endpoint `GET /api/admin/analytics/runs` existe (lecture seule, protégé par `audit.view`).
+- Écran admin « Analyses quantitatives » : lecture seule via `GET /api/admin/analytics/runs` (permission `audit.view`), limite 25/50/100, colonnes date, utilisateur, type, titre, marché, moteur, drapeaux, mention simulation. Aucune écriture, aucun jeton, aucun secret.
 - Le backtest existant ne stocke pas les transactions détaillées : le Monte Carlo permute les rendements de la courbe d'équité, pas les PnL des transactions comme dans Vibe-Trading. C'est signalé par le drapeau `FEW_OR_MISSING_TRADES`.
 - Le walk-forward est un diagnostic de cohérence, pas un entraînement hors échantillon.
 - Les seuils de `overfitRisk` sont propres au service (`engine.py`) et ne modifient aucun seuil métier existant.

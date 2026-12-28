@@ -1129,6 +1129,25 @@ export interface AdminAuditList {
   pageSize: number;
 }
 
+export interface AdminAnalyticsRunRow {
+  id: string;
+  userId: string;
+  kind: AnalyticsRunKind;
+  title: string;
+  symbol: string | null;
+  timeframe: string | null;
+  engineVersion: string;
+  flags: string[];
+  createdAtUtc: string;
+  isSimulationOnly: boolean;
+}
+
+export interface AdminAnalyticsRunsList {
+  runs: AdminAnalyticsRunRow[];
+  total: number;
+  note: string;
+}
+
 export interface AdminPlanCatalogItem {
   plan: PlanId;
   label: string;

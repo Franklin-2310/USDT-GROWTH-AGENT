@@ -26,13 +26,13 @@ Permissions : `dashboard.view`, `users.view`, `users.act`, `subscriptions.view`,
 `subscriptions.grant`, `payments.view`, `services.view`, `audit.view`,
 `admins.manage`.
 
-| Rôle | Dashboard | Utilisateurs (voir / agir) | Abonnements (voir / offrir) | Paiements | Services | Journal | Paramètres admins |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Super administrateur | oui | oui / oui | oui / oui | oui | oui | oui | oui |
-| Business | oui | oui / non | oui / oui | oui | non | non | non |
-| Support | oui | oui / oui | oui / non | oui | non | non | non |
-| Technique | oui | non / non | non / non | non | oui | non | non |
-| Auditeur | oui | oui / non | oui / non | oui | non | oui | non |
+| Rôle | Dashboard | Utilisateurs (voir / agir) | Abonnements (voir / offrir) | Paiements | Services | Journal | Analyses | Paramètres admins |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Super administrateur | oui | oui / oui | oui / oui | oui | oui | oui | oui | oui |
+| Business | oui | oui / non | oui / oui | oui | non | non | non | non |
+| Support | oui | oui / oui | oui / non | oui | non | non | non | non |
+| Technique | oui | non / non | non / non | non | oui | non | non | non |
+| Auditeur | oui | oui / non | oui / non | oui | non | oui | oui | non |
 
 - Les actions sensibles exigent un motif (5 à 300 caractères) et une case de
   confirmation. Chaque action est journalisée (acteur masqué, date, action,
@@ -66,6 +66,11 @@ Permissions : `dashboard.view`, `users.view`, `users.act`, `subscriptions.view`,
   « disponible » par défaut. Tâches planifiées : exécutions enregistrées
   uniquement, aucun déclenchement depuis la console.
 - **Journal** : filtres acteur / action / période, pagination, aucun secret.
+- **Analyses** (phase 25, lecture seule) : dernières analyses du service
+  analytique (`GET /api/admin/analytics/runs`), limite 25/50/100, date,
+  utilisateur, type, titre, marché, moteur, drapeaux, mention simulation.
+  Permission `audit.view` (Super administrateur, Auditeur). Aucune écriture,
+  aucun secret, aucun jeton. Les analyses restent séparées du moteur de confiance.
 - **Paramètres** : création d'administrateurs (rôle, mot de passe), activation
   / désactivation, changement de rôle.
 

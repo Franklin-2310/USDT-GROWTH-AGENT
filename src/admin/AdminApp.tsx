@@ -5,6 +5,7 @@ import {
   CreditCard,
   FileText,
   LayoutDashboard,
+  LineChart,
   LogOut,
   RefreshCw,
   Settings,
@@ -12,6 +13,7 @@ import {
   Users,
 } from 'lucide-react';
 import type {
+  AdminAnalyticsRunsList,
   AdminAuditList,
   AdminDashboardData,
   AdminMe,
@@ -23,6 +25,7 @@ import type {
   AdminSubscriptionsData,
   AdminUserDetail,
   AdminUserRow,
+  AnalyticsRunKind,
   PlanId,
 } from '../types/domain';
 
@@ -60,7 +63,15 @@ const STATUS_LABEL: Record<string, string> = {
 
 const PLAN_LABEL: Record<PlanId, string> = { FREE: 'Free', PRO: 'Pro', VIP: 'VIP' };
 
-type AdminView = 'dashboard' | 'users' | 'subscriptions' | 'payments' | 'services' | 'audit' | 'settings';
+const ANALYTICS_KIND_LABEL: Record<AnalyticsRunKind, string> = {
+  VALIDATION: 'Validation de backtest',
+  RISK: 'Gestion du risque',
+  MARKET: 'Recherche de marché',
+  COMPARISON: 'Comparaison des modèles',
+  REPORT: 'Rapport',
+};
+
+type AdminView = 'dashboard' | 'users' | 'subscriptions' | 'payments' | 'services' | 'audit' | 'analytics' | 'settings';
 
 const VIEW_PERMISSION: Record<AdminView, AdminPermission> = {
   dashboard: 'dashboard.view',
@@ -69,6 +80,7 @@ const VIEW_PERMISSION: Record<AdminView, AdminPermission> = {
   payments: 'payments.view',
   services: 'services.view',
   audit: 'audit.view',
+  analytics: 'audit.view',
   settings: 'admins.manage',
 };
 
@@ -1467,6 +1479,114 @@ function AuditView({ token }: { token: string }) {
   );
 }
 
+// ── Analyses quantitatives (lecture seule) ───────────────────
+
+function AnalyticsAdminView({ token }: { token: string }) {
+  const [limit, setLimit] = useState(25);
+  const [data, setData] = useState<AdminAnalyticsRunsList | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setData(await adminApi<AdminAnalyticsRunsList>(`/api/admin/analytics/runs?limit=${limit}`, { token }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Chargement impossible.');
+    } finally {
+      setLoading(false);
+    }
+  }, [limit, token]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h1 className="font-display text-xl sm:text-2xl font-bold text-[var(--text-primary)]">Analyses quantitatives</h1>
+          <p className="text-xs text-[var(--text-muted)]">
+            Lecture seule : dernières analyses du service analytique. Retouche impossible. Les analyses restent séparées du moteur de confiance (22 règles).
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="text-xs text-[var(--text-secondary)]">
+            Limite{' '}
+            <select
+              value={limit}
+              onChange={(e) => setLimit(Number(e.target.value))}
+              className="ml-1 min-h-[36px] px-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)]"
+            >
+              <option value={25}>25</option>
+              <option value={50}>50</option>
+              <option value={100}>100</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={loading}
+            className="min-h-[36px] px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-2 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            Actualiser
+          </button>
+        </div>
+      </div>
+      <ErrorBox message={error} />
+      <Panel title={`Analyses (${data?.runs.length ?? 0} sur ${data?.total ?? 0})`} subtitle={data?.note}>
+        {loading && !data ? (
+          <p className="text-xs text-[var(--text-muted)]">Chargement des analyses…</p>
+        ) : !data || data.runs.length === 0 ? (
+          <p className="text-xs text-[var(--text-muted)]">Aucune analyse enregistrée.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-[var(--text-muted)]">
+                  <th className="py-2 pr-3">Date</th>
+                  <th className="py-2 pr-3">Utilisateur</th>
+                  <th className="py-2 pr-3">Type</th>
+                  <th className="py-2 pr-3">Titre</th>
+                  <th className="py-2 pr-3">Marché</th>
+                  <th className="py-2 pr-3">Moteur</th>
+                  <th className="py-2 pr-3">Drapeaux</th>
+                  <th className="py-2">Simulation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.runs.map((r) => (
+                  <tr key={r.id} className="border-t border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                    <td className="py-2 pr-3 whitespace-nowrap">{fmtDate(r.createdAtUtc)}</td>
+                    <td className="py-2 pr-3 font-mono text-[10px]" title={r.userId}>{r.userId.slice(0, 14)}…</td>
+                    <td className="py-2 pr-3 whitespace-nowrap">{ANALYTICS_KIND_LABEL[r.kind] ?? r.kind}</td>
+                    <td className="py-2 pr-3">{r.title}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap">{r.symbol ? `${r.symbol}${r.timeframe ? ` · ${r.timeframe}` : ''}` : '—'}</td>
+                    <td className="py-2 pr-3 font-mono text-[10px]">{r.engineVersion}</td>
+                    <td className="py-2 pr-3">
+                      {r.flags.length === 0 ? '—' : (
+                        <span className="inline-flex flex-wrap gap-1">
+                          {r.flags.map((f) => (
+                            <Badge key={f} tone="warn">{f}</Badge>
+                          ))}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2"><Badge tone={r.isSimulationOnly ? 'ok' : 'warn'}>{r.isSimulationOnly ? 'Oui' : 'Non'}</Badge></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+    </div>
+  );
+}
+
 // ── Paramètres administratifs ────────────────────────────────
 
 function SettingsView({ token }: { token: string }) {
@@ -1672,6 +1792,7 @@ const NAV_ITEMS: Array<{ id: AdminView; label: string; icon: React.ComponentType
   { id: 'payments', label: 'Paiements', icon: BarChart3 },
   { id: 'services', label: 'État des services', icon: Activity },
   { id: 'audit', label: 'Journal d’activité', icon: FileText },
+  { id: 'analytics', label: 'Analyses quantitatives', icon: LineChart },
   { id: 'settings', label: 'Paramètres', icon: Settings },
 ];
 
@@ -1824,6 +1945,7 @@ export function AdminApp() {
           {activeView === 'payments' && <PaymentsView token={token} />}
           {activeView === 'services' && <ServicesView token={token} />}
           {activeView === 'audit' && <AuditView token={token} />}
+          {activeView === 'analytics' && <AnalyticsAdminView token={token} />}
           {activeView === 'settings' && <SettingsView token={token} />}
 
           <footer className="pt-4 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] space-y-1">
