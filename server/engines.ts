@@ -166,9 +166,26 @@ let cachedFx: PriceCacheEntry = {
 
 let lastFetchAttemptMs = 0;
 
+/** Cache CoinGecko : 300 s par défaut (réglable via COINGECKO_CACHE_TTL_SEC). */
+const COINGECKO_CACHE_TTL_MS_DEFAULT = 300_000;
+
+function coingeckoCacheTtlMs(): number {
+  const raw = Number(process.env.COINGECKO_CACHE_TTL_SEC);
+  if (Number.isFinite(raw) && raw >= 30 && raw <= 3600) return raw * 1_000;
+  return COINGECKO_CACHE_TTL_MS_DEFAULT;
+}
+
+/** Remet le cache à zéro — réservé aux tests. */
+export function resetMarketPricesCacheForTests(): void {
+  lastFetchAttemptMs = 0;
+  cachedFx = { ...cachedFx, isStale: true };
+}
+
 export async function getMarketPricesSnapshot(): Promise<PriceCacheEntry> {
   const now = Date.now();
-  if (now - lastFetchAttemptMs < 60_000 && !cachedFx.isStale) {
+  // L'intervalle s'applique aussi après un échec : une API indisponible n'est
+  // pas rappelée à chaque requête (un seul essai par fenêtre de 300 s).
+  if (now - lastFetchAttemptMs < coingeckoCacheTtlMs()) {
     return cachedFx;
   }
   lastFetchAttemptMs = now;

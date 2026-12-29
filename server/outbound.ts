@@ -91,6 +91,87 @@ export class OutboundLimitError extends Error {
   }
 }
 
+/** Plafonds globaux (tous comptes confondus) pour les fournisseurs payants. */
+export type GlobalCapScope = 'ai' | 'news';
+
+export class GlobalCapError extends Error {
+  readonly code: 'AI_GLOBAL_DAILY_LIMIT' | 'NEWS_GLOBAL_DAILY_LIMIT';
+  constructor(readonly scope: GlobalCapScope, readonly limit: number) {
+    super(
+      scope === 'ai'
+        ? `Plafond global IA atteint (${limit} appels/jour UTC, tous comptes confondus)`
+        : `Plafond global news atteint (${limit} appels/jour UTC, tous comptes confondus)`
+    );
+    this.name = 'GlobalCapError';
+    this.code = scope === 'ai' ? 'AI_GLOBAL_DAILY_LIMIT' : 'NEWS_GLOBAL_DAILY_LIMIT';
+  }
+}
+
+const GLOBAL_CAP_DEFAULTS: Record<GlobalCapScope, { envName: string; fallback: number }> = {
+  ai: { envName: 'AI_GLOBAL_DAILY_LIMIT', fallback: 200 },
+  news: { envName: 'NEWS_GLOBAL_DAILY_LIMIT', fallback: 300 },
+};
+
+const GLOBAL_SCOPE_OF: Partial<Record<OutboundProvider, GlobalCapScope>> = {
+  gemini: 'ai',
+  groq: 'ai',
+  nvidia: 'ai',
+  openrouter: 'ai',
+  mistral: 'ai',
+  cohere: 'ai',
+  news: 'news',
+};
+
+const globalStates = new Map<GlobalCapScope, { dayKey: string; count: number }>();
+
+export function globalCapLimit(scope: GlobalCapScope, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[GLOBAL_CAP_DEFAULTS[scope].envName];
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const value = Number(raw);
+    if (Number.isInteger(value) && value >= 0) return value;
+  }
+  return GLOBAL_CAP_DEFAULTS[scope].fallback;
+}
+
+/**
+ * Consomme une unité du plafond global journalier (UTC), tous comptes confondus.
+ * Lève `GlobalCapError` quand le plafond est atteint : l'appelant répond en
+ * mode dégradé (réponse locale pour l'IA, liste vide pour les news).
+ */
+export function consumeGlobalCap(scope: GlobalCapScope, now = new Date()): { used: number; limit: number } {
+  const limit = globalCapLimit(scope);
+  const today = now.toISOString().slice(0, 10);
+  const state = globalStates.get(scope) ?? { dayKey: today, count: 0 };
+  if (state.dayKey !== today) {
+    state.dayKey = today;
+    state.count = 0;
+  }
+  if (state.count >= limit) {
+    globalStates.set(scope, state);
+    throw new GlobalCapError(scope, limit);
+  }
+  state.count += 1;
+  globalStates.set(scope, state);
+  return { used: state.count, limit };
+}
+
+/** Vue de diagnostic des plafonds globaux (pour /metrics). */
+export function getGlobalCapStats(env: NodeJS.ProcessEnv = process.env): Array<{
+  scope: GlobalCapScope;
+  usedToday: number;
+  dailyLimit: number;
+}> {
+  const today = utcDayKey();
+  return (['ai', 'news'] as GlobalCapScope[]).map((scope) => {
+    const state = globalStates.get(scope);
+    return {
+      scope,
+      usedToday: state && state.dayKey === today ? state.count : 0,
+      dailyLimit: globalCapLimit(scope, env),
+    };
+  });
+}
+
 /** Compteur quotidien courant, remis à zéro au changement de jour UTC. */
 function consumeDailyBudget(provider: OutboundProvider): void {
   const state = stateOf(provider);
@@ -188,6 +269,8 @@ export async function outboundFetch(
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       consumeDailyBudget(provider);
+      const globalScope = GLOBAL_SCOPE_OF[provider];
+      if (globalScope) consumeGlobalCap(globalScope);
       state.stats.calls += 1;
       try {
         const res = await fetch(url, buildInit());
@@ -252,6 +335,7 @@ export async function waitForOutboundIdle(): Promise<void> {
 /** Réinitialise compteurs et files — usage réservé aux tests. */
 export function resetOutboundState(): void {
   states.clear();
+  globalStates.clear();
 }
 
 /** Journalise un échec sortant sans secret (helper commun aux appelants). */

@@ -13,7 +13,7 @@
  * Aucune clé n'est jamais journalisée ni renvoyée au client.
  */
 import { GoogleGenAI } from '@google/genai';
-import { outboundFetch, withOutboundSlot } from './outbound.ts';
+import { consumeGlobalCap, GlobalCapError, outboundFetch, withOutboundSlot } from './outbound.ts';
 import { logError } from './logSafety.ts';
 
 export type AiProviderName = 'gemini' | 'groq' | 'nvidia' | 'openrouter' | 'mistral' | 'cohere';
@@ -246,6 +246,7 @@ async function callGemini(config: ProviderConfig, request: AiCompletionRequest, 
   // dépassé (429 / RESOURCE_EXHAUSTED) : le SDK ne le fait pas pour nous.
   const response = await withOutboundSlot('gemini', async () => {
     for (let attempt = 1; ; attempt += 1) {
+      consumeGlobalCap('ai');
       try {
         return await withTimeout(
           ai.models.generateContent({
@@ -441,6 +442,13 @@ export async function runAssistantCompletion(
       attempts.push({ provider, outcome: 'SUCCESS', detail: `modèle ${result.model}` });
       return { result, attempts };
     } catch (error) {
+      // Plafond global IA atteint : pas de nouvel appel réseau, pas de veille
+      // de santé journalisée, on passe au fournisseur suivant (qui sera borné
+      // par le même plafond) puis l'appelant répond en mode dégradé local.
+      if (error instanceof GlobalCapError) {
+        attempts.push({ provider, outcome: 'COOLDOWN', detail: error.message });
+        continue;
+      }
       const failure =
         error instanceof AiProviderError
           ? error

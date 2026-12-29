@@ -504,11 +504,11 @@ Détail complet : [`docs/PHASE25-AUDIT-VIBE-TRADING.md`](./docs/PHASE25-AUDIT-VI
 3. [ ] Confirmer le déploiement du Worker Cloudflare et ses secrets (`APP_URL`, `SCAN_SECRET`).
 4. [ ] NOWPayments : valider un premier paiement Pro et VIP, vérifier l'IPN et le rapprochement manuel — kit prêt : `docs/PAIEMENTS-RECETTE.md`, `npm run payments:preflight` (8/8 le 29/12/2026).
 5. [ ] Tests terrain : navigateur, Android et iPhone réels ; vérification visuelle de l'onglet « Analyses » et de l'écran admin — checklist dans `docs/PAIEMENTS-RECETTE.md` §6.
-6. [ ] Durcissement des coûts : cache CoinGecko 300 s, plafonds globaux IA/news, limite de requêtes sur l'authentification.
-7. [ ] Sauvegarde quotidienne hors site (R2 ou équivalent) et exercice de restauration mensuel.
-8. [ ] Moniteur uptime externe sur `/healthz`, alertes de quota à 70 %, suivi hebdomadaire de `/metrics`.
-9. [ ] DPA Brevo/Neon/Render, politique de confidentialité et CGU finalisées.
-10. [ ] Protection de `main` et secret scanning GitHub (dès que dépôt public ou GitHub Pro).
+6. [x] Durcissement des coûts : cache CoinGecko 300 s (un seul essai par fenêtre, même en échec), plafonds globaux IA (200/j) et news (300/j) réglables par env, limite de requêtes sur l'authentification (25/min/IP, déjà présente) — `server/engines.ts`, `server/outbound.ts`, tests `npm run test:ops` (20/20), visibles dans `/metrics` (`globalCaps`).
+7. [ ] Sauvegarde quotidienne hors site (R2 ou équivalent) et exercice de restauration mensuel — sauvegarde locale et drill existants ; procédure R2 et tableau de suivi dans `docs/EXPLOITATION.md` §2 (compte R2 à créer).
+8. [ ] Moniteur uptime externe sur `/healthz`, alertes de quota à 70 %, suivi hebdomadaire de `/metrics` — `npm run ops:check -- https://<url>` prêt (seuil 70 %, 9/9 sur la prod le 29/12/2026) et procédure dans `docs/EXPLOITATION.md` §3 ; moniteur externe à créer.
+9. [ ] DPA Brevo/Neon/Render, politique de confidentialité et CGU finalisées — `PRIVACY.md` existant, brouillon `TERMS.md` prêt ; identité du responsable, DPA à conserver et relecture juriste à faire (`docs/EXPLOITATION.md` §4).
+10. [x] Protection de `main` et secret scanning GitHub — vérifié le 29/12/2026 : dépôt public, protection de `main` active (push forcé et suppression refusés, appliquée aux admins), secret scanning + push protection + Dependabot actifs ; option : exiger PR et jobs CI (`audit`, `build`, `unit`).
 11. [ ] Audit externe, sauvegarde hors ligne des clés, revue juridique et assurance avant d'activer le trading réel et la garde EVM.
 12. [ ] Console admin : 2FA, export CSV, gestion fine des rôles.
 13. [ ] Analyses : rapports LLM, Monte Carlo basé sur les transactions.

@@ -67,3 +67,8 @@ sauvegardes) : elles ne servent qu'à la reprise après incident.
 - Journaux : e-mails, jetons et clés masqués avant écriture (`server/logSafety.ts`).
 - Sauvegardes : `npm run backup` (pg_dump compressé + SHA-256), restauration
   vérifiée par `npm run restore:drill` sur une base de contrôle.
+
+## Conditions générales
+
+Les conditions d'utilisation du service sont décrites dans le brouillon
+`TERMS.md`, à faire relire par un juriste avant la mise en ligne.

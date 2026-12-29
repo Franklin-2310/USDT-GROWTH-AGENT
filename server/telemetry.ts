@@ -16,7 +16,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { redactForLog } from './logSafety.ts';
-import { getOutboundStats } from './outbound.ts';
+import { getGlobalCapStats, getOutboundStats } from './outbound.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -262,6 +262,7 @@ export interface MetricsSnapshot {
   opsAlerts: Counters['opsAlerts'];
   routes: Array<{ route: string; count: number; errors5xx: number; avgMs: number; maxMs: number }>;
   outbound: ReturnType<typeof getOutboundStats>;
+  globalCaps: ReturnType<typeof getGlobalCapStats>;
 }
 
 export function getMetricsSnapshot(): MetricsSnapshot {
@@ -308,6 +309,7 @@ export function getMetricsSnapshot(): MetricsSnapshot {
       .sort((a, b) => b.count - a.count)
       .slice(0, 25),
     outbound: getOutboundStats(),
+    globalCaps: getGlobalCapStats(),
   };
 }
 

@@ -332,6 +332,8 @@ les scans planifiés. Tout tient dans les offres gratuites.
 - [`docs/DEPLOIEMENT.md`](./docs/DEPLOIEMENT.md) : procédure pas à pas, de la génération des secrets au domaine.
 - [`docs/DOMAINE.md`](./docs/DOMAINE.md) : kit d'intégration du domaine (reporté à l'achat) et script `npm run domain:preflight -- https://<url>` (14 contrôles).
 - [`docs/PAIEMENTS-RECETTE.md`](./docs/PAIEMENTS-RECETTE.md) : recette du premier paiement Pro/VIP, rapprochement admin et tests terrain, avec `npm run payments:preflight -- https://<url>` (8 contrôles).
+- [`docs/EXPLOITATION.md`](./docs/EXPLOITATION.md) : coûts et exploitation (plafonds globaux IA/news, cache CoinGecko, sauvegarde hors site, surveillance et quotas à 70 %, DPA), avec `npm run ops:check -- https://<url>`.
+- [`TERMS.md`](./TERMS.md) : brouillon des conditions générales d'utilisation (à relire par un juriste).
 
 `APP_URL` est l'URL publique (liens des e-mails, balise canonical).
 
@@ -451,7 +453,8 @@ vérification stricte, poser `DATABASE_SSLROOTCERT` (bundle CA) ou
 
 Planifier une sauvegarde par jour et une copie hors Neon (R2, `rclone` ou
 `wrangler r2 object put`) reste à faire : la copie hors site est la seule
-protection contre la perte du projet Neon.
+protection contre la perte du projet Neon. Procédure pas à pas dans
+[`docs/EXPLOITATION.md`](./docs/EXPLOITATION.md) §2.
 
 ## Sécurité
 

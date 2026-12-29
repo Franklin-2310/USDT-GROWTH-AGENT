@@ -12,7 +12,7 @@
  * ni renvoyé. Si tout échoue, la fonction renvoie une liste vide avec les
  * tentatives : l'appelant continue sans news, sans erreur 5xx.
  */
-import { outboundFetch } from './outbound.ts';
+import { GlobalCapError, outboundFetch } from './outbound.ts';
 import { logError } from './logSafety.ts';
 
 export type NewsProviderName = 'newsdata' | 'apitube' | 'currents' | 'thenews' | 'newsapi' | 'finnhub';
@@ -460,6 +460,13 @@ export async function collectNews(rawQuery: string, options: NewsCollectOptions 
       }
       return report;
     } catch (error) {
+      // Plafond global news atteint : pas de nouvel appel réseau, pas de veille
+      // de santé journalisée, on passe au fournisseur suivant puis on renvoie
+      // une liste vide (comportement dégradé habituel).
+      if (error instanceof GlobalCapError) {
+        attempts.push({ provider, outcome: 'COOLDOWN', detail: error.message });
+        continue;
+      }
       const failure =
         error instanceof NewsProviderError
           ? error
