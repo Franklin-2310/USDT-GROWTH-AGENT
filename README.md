@@ -331,6 +331,7 @@ les scans planifiés. Tout tient dans les offres gratuites.
 - [`deploy/cloudflare-cron/`](./deploy/cloudflare-cron/) : Worker du cron horaire et son contrôle (`npm run test:cron`).
 - [`docs/DEPLOIEMENT.md`](./docs/DEPLOIEMENT.md) : procédure pas à pas, de la génération des secrets au domaine.
 - [`docs/DOMAINE.md`](./docs/DOMAINE.md) : kit d'intégration du domaine (reporté à l'achat) et script `npm run domain:preflight -- https://<url>` (14 contrôles).
+- [`docs/PAIEMENTS-RECETTE.md`](./docs/PAIEMENTS-RECETTE.md) : recette du premier paiement Pro/VIP, rapprochement admin et tests terrain, avec `npm run payments:preflight -- https://<url>` (8 contrôles).
 
 `APP_URL` est l'URL publique (liens des e-mails, balise canonical).
 

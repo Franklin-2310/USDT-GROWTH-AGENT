@@ -502,8 +502,8 @@ Détail complet : [`docs/PHASE25-AUDIT-VIBE-TRADING.md`](./docs/PHASE25-AUDIT-VI
 1. [x] Supprimer les comptes DEMO créés en production par la recette phase 25 — 5 comptes supprimés le 29/12/2026 (base Neon accessible).
 2. [ ] Régénérer les secrets exposés pendant le développement (Telegram, Brevo, Neon, Upstash) — procédure prête dans `docs/RUNBOOK.md` §6.1.
 3. [ ] Confirmer le déploiement du Worker Cloudflare et ses secrets (`APP_URL`, `SCAN_SECRET`).
-4. [ ] NOWPayments : autoriser l'IP Render, valider un premier paiement Pro et VIP, vérifier l'IPN et le rapprochement manuel.
-5. [ ] Tests terrain : navigateur, Android et iPhone réels ; vérification visuelle de l'onglet « Analyses » et de l'écran admin.
+4. [ ] NOWPayments : valider un premier paiement Pro et VIP, vérifier l'IPN et le rapprochement manuel — kit prêt : `docs/PAIEMENTS-RECETTE.md`, `npm run payments:preflight` (8/8 le 29/12/2026).
+5. [ ] Tests terrain : navigateur, Android et iPhone réels ; vérification visuelle de l'onglet « Analyses » et de l'écran admin — checklist dans `docs/PAIEMENTS-RECETTE.md` §6.
 6. [ ] Durcissement des coûts : cache CoinGecko 300 s, plafonds globaux IA/news, limite de requêtes sur l'authentification.
 7. [ ] Sauvegarde quotidienne hors site (R2 ou équivalent) et exercice de restauration mensuel.
 8. [ ] Moniteur uptime externe sur `/healthz`, alertes de quota à 70 %, suivi hebdomadaire de `/metrics`.
