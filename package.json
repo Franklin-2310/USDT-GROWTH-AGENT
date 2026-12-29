@@ -22,6 +22,7 @@
     "domain:preflight": "node scripts/domain-preflight.mjs",
     "payments:preflight": "node --env-file=.env scripts/payments-preflight.mjs",
     "ops:check": "node --env-file=.env scripts/ops-check.mjs",
+    "funds:check": "node --env-file=.env scripts/funds-guard-check.mjs",
     "test:ops": "tsx tests/ops_cost_check.ts",
     "test:phase5": "tsx --env-file=.env tests/phase5_check.ts",
     "test:phase6": "tsx --env-file=.env tests/phase6_check.ts",

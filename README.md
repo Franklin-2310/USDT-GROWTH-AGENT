@@ -334,6 +334,7 @@ les scans planifiés. Tout tient dans les offres gratuites.
 - [`docs/PAIEMENTS-RECETTE.md`](./docs/PAIEMENTS-RECETTE.md) : recette du premier paiement Pro/VIP, rapprochement admin et tests terrain, avec `npm run payments:preflight -- https://<url>` (8 contrôles).
 - [`docs/EXPLOITATION.md`](./docs/EXPLOITATION.md) : coûts et exploitation (plafonds globaux IA/news, cache CoinGecko, sauvegarde hors site, surveillance et quotas à 70 %, DPA), avec `npm run ops:check -- https://<url>`.
 - [`TERMS.md`](./TERMS.md) : brouillon des conditions générales d'utilisation (à relire par un juriste).
+- [`docs/FONDS-REELS-GO-NOGO.md`](./docs/FONDS-REELS-GO-NOGO.md) : dossier de décision avant tout fonds réel (verrous, audit externe, clés hors ligne, juridique, assurance), avec `npm run funds:check`.
 
 `APP_URL` est l'URL publique (liens des e-mails, balise canonical).
 

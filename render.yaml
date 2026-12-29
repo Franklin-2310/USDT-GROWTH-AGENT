@@ -136,6 +136,18 @@ services:
       - key: ANALYTICS_TIMEOUT_MS
         value: "60000"
 
+      # Garde-fous fonds réels : désactivés tant que l'audit externe, la revue
+      # juridique et l'assurance ne sont pas faits. Ne passer à "true" qu'après
+      # validation de docs/FONDS-REELS-GO-NOGO.md.
+      - key: REAL_TRADING_ENABLED
+        value: "false"
+      - key: REAL_CAPITAL_ENABLED
+        value: "false"
+      - key: CUSTODY_WALLET_ENABLED
+        value: "false"
+      - key: CUSTODY_EVM_ENABLED
+        value: "false"
+
   # Phase 25 : service analytique Python interne.
   # Appelé uniquement par le backend Express via X-Analytics-Token.
   # Aucune dépendance externe, aucun accès réseau sortant.

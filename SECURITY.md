@@ -81,31 +81,23 @@ variables applicatives) et un hook pré-commit `.githooks/pre-commit`.
 - Le binaire `gitleaks` est cherché dans le `PATH`, puis dans
   `~/gitleaks-bin/gitleaks.exe` sous Windows.
 
-**État GitHub au 22/12/2026** : le jeton `gh` fonctionne pour le compte
-`Franklin-2310` (droits admin sur le dépôt privé). 14 secrets de production
-sont enregistrés dans GitHub Actions (`gh secret list`). Les permissions par
-defaut de `GITHUB_TOKEN` sont déjà en lecture (`read`). En revanche, le dépôt
-est privé sur l'offre GitHub Free : l'API refuse le *secret scanning*
-(`422 Secret scanning is not available for this repository`) et la protection
-de `main` (`403 Upgrade to GitHub Pro or make this repository public`).
+**État GitHub au 29/12/2026** : le dépôt `Franklin-2310/USDT-GROWTH-AGENT` est
+public. La protection de `main` est active (push forcé et suppression refusés,
+appliquée aussi aux administrateurs). Secret scanning, push protection et
+Dependabot sont actifs. Les jobs CI (`audit`, `build`, `unit`, CodeQL) tournent
+sur chaque poussée. Le jeton `gh` fonctionne pour le compte `Franklin-2310`.
 
-## Protection de `main` (bloquée par GitHub Free)
+Option non activée à ce jour : exiger une revue via PR et les jobs CI comme
+contrôles obligatoires avant fusion sur `main` (cela bloque les push directs).
 
-Le dépôt distant `Franklin-2310/USDT-GROWTH-AGENT` est privé et rattaché à une
-offre GitHub gratuite. Pour activer ces réglages, passer le compte à GitHub Pro
-ou rendre le dépôt public, puis appliquer :
+## Avant tout fonds réel
 
-1. Settings → Branches → Add branch ruleset (ou « Add classic branch protection »).
-2. Branche : `main`. Cocher :
-   - Require a pull request before merging (1 approbation) ;
-   - Require status checks to pass : `Dépendances (audit high/critical)`,
-     `Install, typecheck, build`, `Analyse statique (javascript-typescript)` ;
-   - Require branches to be up to date before merging ;
-   - Block force pushes et Do not allow deleting the branch.
-3. Settings → Code security : activer **Secret scanning** et **Push protection**,
-   et vérifier que CodeQL est bien en « default setup » ou en workflow.
-4. Settings → Actions : déjà limité (`default_workflow_permissions: read`,
-   `can_approve_pull_request_reviews: false`).
+Les quatre drapeaux (`REAL_TRADING_ENABLED`, `REAL_CAPITAL_ENABLED`,
+`CUSTODY_WALLET_ENABLED`, `CUSTODY_EVM_ENABLED`) restent à `false` dans
+`render.yaml`. Toute activation demande le dossier complet et signé de
+[`docs/FONDS-REELS-GO-NOGO.md`](./docs/FONDS-REELS-GO-NOGO.md) : audit externe,
+sauvegarde hors ligne des clés, revue juridique et assurance. Contrôle rapide :
+`npm run funds:check`.
 
 ## Checklist OWASP ASVS niveau 2 (revue finale)
 
@@ -140,8 +132,9 @@ Cocher après relecture du code, pas seulement parce que la fonctionnalité exis
 - [x] V14 Configuration : démarrage refusé en production sans
       `SESSION_SECRET` / `ENVELOPE_MASTER_KEY`, `x-powered-by` retiré.
 - [ ] Reste à faire hors code : DPA Brevo/Neon/Render, politique de
-      confidentialité relue par un juriste, moniteur d'uptime, sauvegarde hors
-      site.
+      confidentialité et CGU relues par un juriste, moniteur d'uptime,
+      sauvegarde hors site, audit externe et assurance (voir le dossier
+      [`docs/FONDS-REELS-GO-NOGO.md`](./docs/FONDS-REELS-GO-NOGO.md)).
 
 ## Porte de sortie de la phase 4
 

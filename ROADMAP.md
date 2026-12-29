@@ -509,7 +509,7 @@ Détail complet : [`docs/PHASE25-AUDIT-VIBE-TRADING.md`](./docs/PHASE25-AUDIT-VI
 8. [ ] Moniteur uptime externe sur `/healthz`, alertes de quota à 70 %, suivi hebdomadaire de `/metrics` — `npm run ops:check -- https://<url>` prêt (seuil 70 %, 9/9 sur la prod le 29/12/2026) et procédure dans `docs/EXPLOITATION.md` §3 ; moniteur externe à créer.
 9. [ ] DPA Brevo/Neon/Render, politique de confidentialité et CGU finalisées — `PRIVACY.md` existant, brouillon `TERMS.md` prêt ; identité du responsable, DPA à conserver et relecture juriste à faire (`docs/EXPLOITATION.md` §4).
 10. [x] Protection de `main` et secret scanning GitHub — vérifié le 29/12/2026 : dépôt public, protection de `main` active (push forcé et suppression refusés, appliquée aux admins), secret scanning + push protection + Dependabot actifs ; option : exiger PR et jobs CI (`audit`, `build`, `unit`).
-11. [ ] Audit externe, sauvegarde hors ligne des clés, revue juridique et assurance avant d'activer le trading réel et la garde EVM.
+11. [ ] Audit externe, sauvegarde hors ligne des clés, revue juridique et assurance avant d'activer le trading réel et la garde EVM — dossier go/no-go prêt : `docs/FONDS-REELS-GO-NOGO.md`, verrous `false` dans `render.yaml`, contrôle `npm run funds:check` ; audit, copies de clés, juriste et assurance à faire (décision tracée en §7 du dossier).
 12. [ ] Console admin : 2FA, export CSV, gestion fine des rôles.
 13. [ ] Analyses : rapports LLM, Monte Carlo basé sur les transactions.
 14. [ ] Test de charge avec écritures simultanées sur Neon ; passage multi-instances si la charge le justifie.
