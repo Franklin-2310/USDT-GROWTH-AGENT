@@ -1,8 +1,9 @@
 # Roadmap — Growth Agent for USDT
 
-Feuille de route de l'état actuel (prototype fonctionnel sur stockage JSON local) à une
-mise en production sécurisée sur l'offre gratuite : GitHub + Neon + Upstash + Brevo +
-Cloudflare + Render.
+Feuille de route du projet. L'application est en production sur l'offre gratuite
+(Render, Neon, Upstash, Brevo, Cloudflare, GitHub) : backend Express et service Python
+d'analyses. Les phases 1 à 25 sont livrées. La section « Travail restant » en fin de
+document liste ce qui reste à faire.
 
 Chaque phase se termine par une **porte de sortie** : tant qu'elle n'est pas verte, on ne
 passe pas à la suivante. Les références `fichier:ligne` pointent vers le code à modifier.
@@ -37,26 +38,26 @@ limitant, pas comme première cible.
 
 ### Décisions à acter
 
-- [ ] Domaine cible (ex. `app.mondomaine.tld`) et sous-domaine API (`api.…`) ou reverse proxy
+- [ ] Domaine cible (ex. `app.mondomaine.tld`) et sous-domaine API (`api.…`) ou reverse proxy — **reporté** : adresse Render actuelle en attendant un sponsor ou un investisseur
 - [ ] Un seul environnement de prod + un environnement de *preview* Neon (branche) pour les PR
 - [ ] Politique de conservation des données (durée de vie des audits, des secrets exchange, des sessions)
-- [ ] Choix du canal de planification : **Cron Cloudflare** (préféré, gratuit, pas de quota de messages) ou **QStash** (1 000 messages/jour, 10 schedules)
+- [x] Choix du canal de planification : **Cron Cloudflare** (Worker dans `deploy/cloudflare-cron/`, cron horaire)
 
 ---
 
 ## Phase 1 — Remise en état de la base (bloquant)
 
-Rien ne se construit tant que `npm install` échoue.
+État : **terminée** (CI et build verts, dépôt GitHub et secrets configurés).
 
-- [ ] Corriger le conflit de peer deps : retirer `esbuild: ^0.25.0` de `devDependencies` (`package.json`), il est déjà tiré par `vite`/`tsx`
-- [ ] Vérifier que `npm ci` passe sur une machine vierge (et sur Node 22 LTS, cible Render)
-- [ ] Valider `start` : `node server.ts` exige le *type stripping* de Node ≥ 23 ; sur Render, prévoir `tsx server.ts` ou une étape de build serveur
-- [ ] Compléter `.env.example` : `SESSION_SECRET`, `ENVELOPE_MASTER_KEY`, `PORT`, `NODE_ENV`, `DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`
-- [ ] Ajouter un script `test` et un `test:qa` dans `package.json`
-- [ ] Documenter `README.md` : prérequis, variables, `npm run dev`, `npm run lint`, `npm run build`, `node tests/qa_verify.mjs`
-- [ ] `git init`, premier commit, dépôt GitHub, `main` protégée (`.gitignore` couvre déjà `.env*`, `data/`, `dist/`, `node_modules/` — rien à ajouter)
-- [ ] CI GitHub Actions : `npm ci` → `npm run lint` → `npm run build` → upload artefact `dist`
-- [ ] Dependabot (npm + actions) et `npm audit` en CI
+- [x] Corriger le conflit de peer deps : retirer `esbuild: ^0.25.0` de `devDependencies` (`package.json`), il est déjà tiré par `vite`/`tsx`
+- [x] Vérifier que `npm ci` passe sur une machine vierge (et sur Node 22 LTS, cible Render)
+- [x] Valider `start` : `tsx server.ts` (`startCommand` de `render.yaml`) tourne sur Node 22 Render
+- [x] Compléter `.env.example` : `SESSION_SECRET`, `ENVELOPE_MASTER_KEY`, `PORT`, `NODE_ENV`, `DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`
+- [x] Ajouter un script `test` (toutes les suites unitaires phases 9 à 25 + Python) et un `test:qa` dans `package.json`
+- [x] Documenter `README.md` : prérequis, variables, `npm run dev`, `npm run lint`, `npm run build`, `node tests/qa_verify.mjs`
+- [x] `git init`, premier commit, dépôt GitHub (`Franklin-2310/USDT-GROWTH-AGENT`), CI et secrets configurés ; protection de `main` bloquée par GitHub Free (voir 4.6)
+- [x] CI GitHub Actions : `npm ci` → `npm run lint` → `npm run build` → upload artefact `dist`
+- [x] Dependabot (npm + actions) et `npm audit` en CI
 
 **Porte de sortie** : `npm ci && npm run lint && npm run build` verts en local **et** en CI.
 
@@ -85,11 +86,8 @@ conservé dans Upstash (blocage `429` maintenu après redémarrage), `/readyz` �
 - [ ] Branche `preview` Neon (nécessaire seulement pour les préproductions en phase 7)
 - [ ] Rate limiting par **compte** en plus de l'IP (nécessite l'e-mail normalisé avant
       l'appel, donc à faire avec la refonte de l'authentification en 4.2)
-- [ ] Sessions : la signature HMAC reste en place ; la session est persistée en base et
-      donc survit au redémarrage. Le passage à un identifiant opaque révocable est traité
-      en 4.2, avec le reste de l'authentification
-- [ ] Script de migration des données locales : sans objet, aucun fichier
-      `data/usdt_growth_store.json` n'était présent
+- [x] Sessions : jeton opaque révocable, empreinte HMAC en base (fait en 4.2) ; la session survit au redémarrage
+- [x] Script de migration des données locales : sans objet, aucun fichier `data/usdt_growth_store.json` n'était présent
 
 **Porte de sortie** : atteinte pour la durabilité (redémarrage sans perte, vérifié :
 inscription → redémarrage → connexion OK). **Non atteinte** pour le multi-instances :
@@ -110,7 +108,7 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
       `x-scan-secret` (comparaison à temps constant), respect de `scanFrequency` par
       `lastScheduledScanAtUtc`, verrou `lock:scheduled-scan` (409 si déjà en cours),
       un rapport et une alerte par utilisateur, notification Telegram si activée
-- [ ] Déclencher le Cron Cloudflare / QStash en production (configuration, phase 8)
+- [ ] Confirmer le déploiement du Worker Cloudflare en production (`wrangler deploy`, secrets `APP_URL` et `SCAN_SECRET`)
 - [x] **Sync exchange réelle** : `server/exchangeSync.ts` — CCXT en lecture seule (`fetchBalance`),
       identifiants déchiffrés à la volée, timeout 8 s, rate limit CCXT, circuit breaker local
       (3 échecs → 5 min), messages nettoyés des clés avant journalisation ; `POST /exchanges/:id/sync`
@@ -216,7 +214,7 @@ Fonctionnalités annoncées dans l'UI mais absentes du serveur.
 - [x] Lockfile commité, `npm ci` partout — le job `audit` vérifie aussi que `npm ci` ne modifie pas `package-lock.json`
 - [x] Dependabot avec regroupement, revue des montées majeures — `.github/dependabot.yml` (npm + actions, groupes hebdomadaires, majeures ignorées)
 - [x] CodeQL (gratuit sur dépôt public) ou Semgrep en CI — `.github/workflows/codeql.yml` (`javascript-typescript`, build-mode none)
-- [ ] Branche `main` protégée : PR obligatoire, 1 relecture, CI verte, pas de force-push — aucun dépôt distant à ce jour ; procédure écrite dans `SECURITY.md`
+- [ ] Branche `main` protégée : PR obligatoire, 1 relecture, CI verte, pas de force-push — **bloqué par GitHub Free** sur dépôt privé ; procédure écrite dans `SECURITY.md`
 - [x] Revue de code sécurité finale + checklist OWASP ASVS niveau 2 — `SECURITY.md`
 
 **Porte de sortie** : démarrage refusé sans secrets, test IDOR vert, CSP présente, audit deps propre, restauration de sauvegarde testée, checklist ASVS L2 remplie.
@@ -260,7 +258,7 @@ Exercice reproductible : la route de panne renvoie `500`, le journal porte le m�
 État : **recette locale faite et verte**, détail dans [`docs/PHASE7-RECETTE.md`](./docs/PHASE7-RECETTE.md).
 La préproduction hébergée reste bloquée faute de dépôt distant et de service Render.
 
-- [ ] Environnement *staging* : branche Neon dédiée + service Render secondaire (attention au partage des 750 h) ou déploiement de preview — **bloqué** : pas de dépôt distant, pas de service Render ; procédure écrite dans la recette
+- [ ] Environnement *staging* : branche Neon dédiée + service Render secondaire (attention au partage des 750 h) ou déploiement de preview — **non fait** : procédure écrite dans la recette
 - [x] `tests/qa_verify.mjs` exécuté dans la CI, avec serveur lancé et `dist/` présent — travail `qa` du fichier `.github/workflows/ci.yml`
 - [x] Tests d'intégration API : auth, MFA, scan, rapports, exports, erreurs 4xx/5xx — couverts par `qa_verify.mjs` (20/20) et `tests/idor_check.mjs` (14/14)
 - [x] Tests de charge légers (k6/autocannon) : le rate limiter et le pool Neon tiennent-ils 50 utilisateurs simultanés ? — `tests/phase7_load_check.mjs` : 400 requêtes, p95 412 ms, 0 erreur 5xx, limiteur vérifié (34 refus sur 40)
@@ -280,14 +278,14 @@ Ordre d'exécution :
 La préparation est faite, procédure complète dans [`docs/DEPLOIEMENT.md`](./docs/DEPLOIEMENT.md).
 Les cases restantes demandent les comptes (Neon, Render, Upstash, Brevo, Cloudflare).
 
-1. [ ] Neon : projet prod + branche `main`, schéma migré, `DATABASE_URL` poolée — *à faire avec le compte*
-2. [ ] Upstash : base Redis, token REST, test de connexion depuis Render — *à faire avec le compte*
-3. [ ] Brevo : domaine authentifié, clé API, `EMAIL_FROM` — *envoi réel déjà vérifié en phase 5 ; domaine à l'étape 10 du guide*
+1. [x] Neon : projet prod + branche `main`, schéma migré, `DATABASE_URL` poolée
+2. [x] Upstash : base Redis, token REST, connexion depuis Render
+3. [~] Brevo : clé API et envoi réel actifs ; domaine d'envoi authentifié (SPF, DKIM, DMARC), `EMAIL_FROM` sur le domaine — **reporté à l'achat du domaine**
 4. [x] Render : `render.yaml` prêt — `npm ci --include=dev && npm run build`, `start: tsx server.ts`, `healthCheckPath: /healthz`, variables listées, `NODE_ENV=production`. Démarrage de production répété en local : `/healthz` 200, CSP et HSTS, `/readyz` 503 sans base, `/metrics` 401 sans jeton / 200 avec
 5. [~] Cloudflare : Worker d'assets — **écarté** : Render sert le SPA avec CSP et cache ; à reprendre si le trafic le justifie
-6. [x] Cloudflare Cron Trigger : Worker prêt dans `deploy/cloudflare-cron/` (cron horaire `0 * * * *`), contrôle `npm run test:cron` vert (7/7) contre un serveur local — *reste `wrangler deploy` avec le compte*
-7. [ ] DNS : `app.` → Render (CNAME) ou domaine unique — *après achat du domaine, étape 10 du guide*
-8. [ ] Vérifications post-déploiement : `/healthz`, inscription, vérification e-mail, MFA, scan, alerte Telegram, PWA, Lighthouse, `qa_verify.mjs` sur l'URL prod — *liste prête dans le guide*
+6. [x] Cloudflare Cron Trigger : Worker prêt dans `deploy/cloudflare-cron/` (cron horaire `0 * * * *`), contrôle `npm run test:cron` vert (7/7) contre un serveur local — *déploiement et secrets à confirmer*
+7. [ ] DNS : `app.` → Render (CNAME) ou domaine unique — **reporté à l'achat du domaine**
+8. [~] Vérifications post-déploiement : recette e2e phase 25 verte en production (31/31) ; restent les contrôles manuels (inscription, e-mail, MFA, scan, Telegram, PWA, Lighthouse) et `qa_verify.mjs` sur l'URL prod
 9. [ ] Bascule finale, gel des déploiements, tag `v1.0.0`
 
 Corrigé au passage : les liens d'e-mail utilisaient `APP_BASE_URL` alors que le reste
@@ -431,7 +429,102 @@ Détail complet : [`docs/PHASE18-ABONNEMENT.md`](./docs/PHASE18-ABONNEMENT.md).
 - [x] Export RGPD et suppression de compte étendus aux abonnements et paiements
 - [x] Recette : 31 contrôles unitaires (`npm run test:phase18`)
 
-## Phase 9 — Après la mise en ligne
+## Phase 19 (IA) — Secours IA multi-fournisseurs (faite)
+
+Détail complet : [`docs/PHASE19-IA-SECOURS.md`](./docs/PHASE19-IA-SECOURS.md) et [`docs/PHASE21-IA-SECOURS-ELARGI.md`](./docs/PHASE21-IA-SECOURS-ELARGI.md).
+
+- [x] Chaîne `gemini,groq,nvidia,openrouter,mistral,cohere` configurable par `AI_PROVIDER_ORDER`
+- [x] Délai par fournisseur, mise en veille après échec, mode dégradé local (`local-rules`, HTTP 200)
+- [x] Rédaction des clés dans les journaux, diagnostic exposé dans `/api/v1/health`
+- [x] Recette : `npm run test:phase19` (38 contrôles)
+
+## Phase 20 — Veille crypto multi-fournisseurs et secours Cohere (faite)
+
+Détail complet : [`docs/PHASE20-NEWS-COHERE.md`](./docs/PHASE20-NEWS-COHERE.md).
+
+- [x] Chaîne de 6 fournisseurs de news configurable par `NEWS_PROVIDER_ORDER`
+- [x] Cache 10 min, disjoncteur par fournisseur, budget total de temps, dédoublonnage
+- [x] Contexte de l'assistant enrichi avec les titres récents, sans erreur 5xx si échec total
+- [x] Recette : `npm run test:phase20` (29 contrôles)
+
+## Phase 21 — Secours IA élargi Groq et NVIDIA (faite)
+
+Détail complet : [`docs/PHASE21-IA-SECOURS-ELARGI.md`](./docs/PHASE21-IA-SECOURS-ELARGI.md).
+
+- [x] Fournisseurs OpenAI-compatibles Groq et NVIDIA ajoutés à la chaîne IA
+- [x] Files et politiques sortantes dédiées, masquage des clés `gsk_` et `nvapi-`
+- [x] Essais réels Groq et NVIDIA OK ; OpenRouter `:free` limité par le fournisseur amont
+- [x] Recette : couverte par `npm run test:phase19`
+
+## Phase 22 — Plans Free, Pro et VIP (faite)
+
+Détail complet : tests `tests/phase22_plans_check.ts`.
+
+- [x] Limites, quotas et prix par plan (`server/plans.ts`), plan effectif avec accès offerts
+- [x] Application des quotas et des accès dans l'API (scans, backtests, robots, réel, garde, news, IA)
+- [x] Écran des plans dans les paramètres (5 langues)
+- [x] Recette : `npm run test:phase22` (18 contrôles)
+
+## Phase 23 — Capital réel délégué (faite, désactivée par défaut)
+
+Détail complet : [`docs/PHASE23-CAPITAL-REEL.md`](./docs/PHASE23-CAPITAL-REEL.md).
+
+- [x] Préférences d'opportunités, validité dynamique, répartition, sorties et valorisation
+- [x] Exécution réelle `EXCHANGE_SPOT` encadrée par `REAL_CAPITAL_ENABLED` + `REAL_TRADING_ENABLED`
+- [x] Garde-fous par plan (Pro 200 USDT / 3 positions, VIP 500 USDT / 10 positions), audit et alertes
+- [x] Recette : `npm run test:phase23` (56 contrôles unitaires)
+
+## Phase 24 — Console d'administration (faite)
+
+Détail complet : [`docs/PHASE24-BACKOFFICE.md`](./docs/PHASE24-BACKOFFICE.md).
+
+- [x] Console `/admin` séparée, sessions admin 12 h, rôles et permissions serveur
+- [x] Tableau de bord (MRR, encaissements, conversion), utilisateurs, abonnements, paiements, services, journal
+- [x] Actions sensibles avec motif et confirmation, audit `ADMIN_ACCESS_DENIED`, aucun accès aux fonds
+- [x] Recette : `npm run test:phase24` (68 contrôles) et `npm run test:phase24:e2e` (65 contrôles)
+
+## Phase 25 — Intégration analytique inspirée de Vibe-Trading (faite, déployée)
+
+Détail complet : [`docs/PHASE25-AUDIT-VIBE-TRADING.md`](./docs/PHASE25-AUDIT-VIBE-TRADING.md) et [`docs/PHASE25-INTEGRATION-VIBE-TRADING.md`](./docs/PHASE25-INTEGRATION-VIBE-TRADING.md).
+
+- [x] Audit Vibe-Trading, sélection des modules de calcul MIT, aucun code d'exécution généré ni courtier repris
+- [x] Service Python sans état `analytics/` (moteur déterministe, jeton `X-Analytics-Token`, aucune base ni LLM)
+- [x] 5 agents Express : Market Research, Model Validation, Risk Management, Quantitative Analysis, Report Generation
+- [x] Quotas analytiques par plan, stockage `analyticsRuns`, lecture admin en lecture seule, export RGPD
+- [x] Service déployé sur Render (`usdt-growth-analytics`), `ANALYTICS_ENABLED=true`, timeout 60 s
+- [x] Recette : `npm run test:phase25` (18), `npm run test:phase25:engine` (7), `npm run test:phase25:e2e` (31 en local et en production)
+- [x] Nettoyer les comptes DEMO créés en production par la recette e2e (5 anciens comptes supprimés le 29/12/2026, sauvegarde JSON dans `backups/`, script `scripts/delete-demo-accounts.mjs`)
+
+## Travail restant (état décembre 2026)
+
+### À faire maintenant (sans domaine)
+
+1. [x] Supprimer les comptes DEMO créés en production par la recette phase 25 — 5 comptes supprimés le 29/12/2026 (base Neon accessible).
+2. [ ] Régénérer les secrets exposés pendant le développement (Telegram, Brevo, Neon, Upstash) — procédure prête dans `docs/RUNBOOK.md` §6.1.
+3. [ ] Confirmer le déploiement du Worker Cloudflare et ses secrets (`APP_URL`, `SCAN_SECRET`).
+4. [ ] NOWPayments : autoriser l'IP Render, valider un premier paiement Pro et VIP, vérifier l'IPN et le rapprochement manuel.
+5. [ ] Tests terrain : navigateur, Android et iPhone réels ; vérification visuelle de l'onglet « Analyses » et de l'écran admin.
+6. [ ] Durcissement des coûts : cache CoinGecko 300 s, plafonds globaux IA/news, limite de requêtes sur l'authentification.
+7. [ ] Sauvegarde quotidienne hors site (R2 ou équivalent) et exercice de restauration mensuel.
+8. [ ] Moniteur uptime externe sur `/healthz`, alertes de quota à 70 %, suivi hebdomadaire de `/metrics`.
+9. [ ] DPA Brevo/Neon/Render, politique de confidentialité et CGU finalisées.
+10. [ ] Protection de `main` et secret scanning GitHub (dès que dépôt public ou GitHub Pro).
+11. [ ] Audit externe, sauvegarde hors ligne des clés, revue juridique et assurance avant d'activer le trading réel et la garde EVM.
+12. [ ] Console admin : 2FA, export CSV, gestion fine des rôles.
+13. [ ] Analyses : rapports LLM, Monte Carlo basé sur les transactions.
+14. [ ] Test de charge avec écritures simultanées sur Neon ; passage multi-instances si la charge le justifie.
+15. [ ] Backlog V2 : WebSockets temps réel, exports fiscaux, marketplace de stratégies.
+
+### Reporté à l'achat du domaine
+
+Kit prêt : [`docs/DOMAINE.md`](./docs/DOMAINE.md) et `npm run domain:preflight -- https://<url>` (14 contrôles).
+
+- [ ] Domaine cible, CNAME Render, DNS.
+- [ ] Authentification Brevo (SPF, DKIM, DMARC) et `EMAIL_FROM` sur le domaine.
+- [ ] `APP_URL` sur le domaine, `npm run mail:preflight` à 6/6, `npm run domain:preflight` à 14/14.
+- [ ] Cloudflare Email Routing pour l'adresse de support.
+
+## Après la mise en ligne (exploitation)
 
 - [ ] Suivi quotidien 1re semaine : logs, quotas Neon (CU-hours), Upstash (commandes), Brevo (envois), Render (heures)
 - [ ] Alertes de quota à 70 %
@@ -457,7 +550,9 @@ Détail complet : [`docs/PHASE18-ABONNEMENT.md`](./docs/PHASE18-ABONNEMENT.md).
 ## Ordre recommandé
 
 Phases 1 → 2 → 4.1/4.2 (sécurité minimale avant toute donnée réelle) → 3 (produit) →
-4.3–4.6 (durcissement) → 5 → 6 → 7 → 8 → 9.
+4.3–4.6 (durcissement) → 5 → 6 → 7 → 8 → 9 → 19 à 25 (faites).
+La suite est décrite dans « Travail restant (état décembre 2026) » : d'abord les
+tâches sans domaine, puis le domaine à l'arrivée d'un sponsor ou investisseur.
 
 La sécurité n'est pas un lot final : les points 4.1 et 4.2 doivent être faits **avant**
 d'accepter le premier compte réel, les autres avant l'ouverture publique.

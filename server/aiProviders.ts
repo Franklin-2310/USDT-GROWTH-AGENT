@@ -305,7 +305,8 @@ async function callOpenAiCompatible(
     'Content-Type': 'application/json',
   };
   if (config.provider === 'openrouter') {
-    headers['HTTP-Referer'] = env.APP_URL?.trim() || 'https://usdt-growth-agent-14i3.onrender.com';
+    const referer = env.APP_URL?.trim();
+    if (referer) headers['HTTP-Referer'] = referer;
     headers['X-Title'] = 'USDT Growth Agent';
   }
   const body = JSON.stringify({

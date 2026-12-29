@@ -4,10 +4,12 @@ Plateforme personnelle d'intelligence des opportunités crypto, d'analyse de mar
 suivi du capital **non dépositaire**.
 
 - **Front** : React 19 + Vite 8 + Tailwind 4, PWA (`vite-plugin-pwa`), 5 langues (`src/lib/i18n.ts`).
-- **API** : Express 4 dans `server.ts` (~2 200 lignes), modules dans `server/`.
-- **Stockage actuel** : fichier JSON local `data/usdt_growth_store.json` — **preview uniquement**,
-  perdu à chaque redéploiement (voir `ROADMAP.md`, phase 2).
-- **IA** : chaîne Gemini → OpenRouter → Mistral via `server/gemini.ts` et `server/aiProviders.ts`.
+- **API** : Express 4 dans `server.ts` (~8 200 lignes), modules dans `server/`.
+- **Stockage** : PostgreSQL (Neon) via `server/db.ts`, cache mémoire du processus et écritures
+  par lots ; sans `DATABASE_URL`, le serveur démarre en mode mémoire volatile (développement).
+- **IA** : chaîne Gemini → Groq → NVIDIA → OpenRouter → Mistral → Cohere via `server/aiProviders.ts`,
+  avec synthèse locale déterministe si aucun fournisseur n'est joignable.
+- **Analytique** : service Python sans état dans `analytics/` (phase 25), appelé uniquement par Express.
 - **E-mail** : Resend ou Brevo, tous deux en API HTTPS (`server/mailer.ts`).
 
 La feuille de route complète jusqu'au déploiement est dans [`ROADMAP.md`](./ROADMAP.md).
@@ -328,6 +330,7 @@ les scans planifiés. Tout tient dans les offres gratuites.
 - [`render.yaml`](./render.yaml) : blueprint Render, variables listées.
 - [`deploy/cloudflare-cron/`](./deploy/cloudflare-cron/) : Worker du cron horaire et son contrôle (`npm run test:cron`).
 - [`docs/DEPLOIEMENT.md`](./docs/DEPLOIEMENT.md) : procédure pas à pas, de la génération des secrets au domaine.
+- [`docs/DOMAINE.md`](./docs/DOMAINE.md) : kit d'intégration du domaine (reporté à l'achat) et script `npm run domain:preflight -- https://<url>` (14 contrôles).
 
 `APP_URL` est l'URL publique (liens des e-mails, balise canonical).
 

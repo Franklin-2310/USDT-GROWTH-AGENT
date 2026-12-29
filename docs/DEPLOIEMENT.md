@@ -153,6 +153,9 @@ Contrôles manuels, à faire une fois :
 
 ## Étape 10 — Domaine et e-mail (optionnel mais recommandé)
 
+Kit complet, ordre exact et retour arrière : [`DOMAINE.md`](./DOMAINE.md).
+Résumé :
+
 1. Acheter le domaine chez Cloudflare Registrar (prix coûtant, DNS inclus).
 2. Render → **Settings → Custom Domains** → ajouter `app.mondomaine.com`.
    Render donne l'enregistrement CNAME à créer chez Cloudflare (mode « DNS only »).
@@ -160,6 +163,7 @@ Contrôles manuels, à faire une fois :
    Cloudflare les enregistrements DKIM, SPF et DMARC fournis.
 4. `APP_URL` = `https://app.mondomaine.com`, puis redéployer.
 5. `npm run mail:preflight` doit passer : DKIM, SPF et DMARC présents.
+6. `npm run domain:preflight -- https://app.mondomaine.com` doit passer : 14/14.
 
 Sans domaine, tout fonctionne : le lien reste en `.onrender.com` et certains
 messages finissent en indésirables.

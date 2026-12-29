@@ -28,3 +28,8 @@ backups/
 
 __pycache__/
 *.pyc
+
+# Copie d'audit locale (non suivie)
+Vibe-Trading-audit/
+# Dossier investisseurs (non suivi tant que non decide)
+docs/Growth-Agent-USDT-Dossier-Investisseurs.*

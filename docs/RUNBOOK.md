@@ -144,6 +144,30 @@ Le détail par fournisseur est dans `outbound` de `/metrics` : `usedToday`,
    Voir la procédure de double clé dans `SECURITY.md`.
 6. Redéployer, puis vérifier `/readyz`, une connexion, un scan, une alerte.
 
+### 6.1 Rotation initiale (secrets exposés pendant le développement)
+
+À faire une fois, dans cet ordre, en mettant à jour Render et le service concerné :
+
+1. **Telegram** : révoquer l'ancien jeton dans BotFather, créer le nouveau, mettre
+   `TELEGRAM_BOT_TOKEN` dans Render.
+2. **Brevo** : supprimer l'ancienne clé API, en créer une nouvelle, mettre
+   `BREVO_API_KEY` dans Render. Générer un nouveau `BREVO_WEBHOOK_TOKEN` et mettre
+   à jour l'URL du webhook dans Brevo (`?token=...`).
+3. **Neon** : réinitialiser le mot de passe du rôle, mettre la nouvelle chaîne poolée
+   avec `sslmode=verify-full` dans `DATABASE_URL` (Render et `.env` local).
+4. **Upstash** : réinitialiser le jeton REST, mettre
+   `UPSTASH_REDIS_REST_TOKEN` dans Render et `.env` local.
+5. **Jetons partagés** : générer de nouvelles valeurs pour `SCAN_TRIGGER_SECRET`,
+   `INGEST_SECRET` et `METRICS_TOKEN` ; mettre à jour Render, le Worker Cloudflare
+   (`SCAN_SECRET`) et les appels internes.
+6. **`SESSION_SECRET`** : générer une nouvelle valeur, mettre à jour Render. Tous les
+   utilisateurs sont déconnectés.
+7. **`ENVELOPE_MASTER_KEY`** : suivre la procédure de double clé de `SECURITY.md`
+   (`ENVELOPE_MASTER_KEY_PREVIOUS`, `npm run rotate:envelopes`, puis retrait de
+   l'ancienne clé).
+8. Mettre à jour les secrets GitHub Actions si la CI les utilise (`gh secret set`).
+9. Redéployer et vérifier `/readyz`, une connexion, un scan et une alerte Telegram.
+
 ---
 
 ## 7. Restauration de la base
