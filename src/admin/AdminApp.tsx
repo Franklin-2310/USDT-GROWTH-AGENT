@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   CreditCard,
+  Download,
   FileText,
   LayoutDashboard,
   LineChart,
@@ -71,7 +72,7 @@ const ANALYTICS_KIND_LABEL: Record<AnalyticsRunKind, string> = {
   REPORT: 'Rapport',
 };
 
-type AdminView = 'dashboard' | 'users' | 'subscriptions' | 'payments' | 'services' | 'audit' | 'analytics' | 'settings';
+type AdminView = 'dashboard' | 'users' | 'subscriptions' | 'payments' | 'services' | 'audit' | 'analytics' | 'security' | 'settings';
 
 const VIEW_PERMISSION: Record<AdminView, AdminPermission> = {
   dashboard: 'dashboard.view',
@@ -81,6 +82,7 @@ const VIEW_PERMISSION: Record<AdminView, AdminPermission> = {
   services: 'services.view',
   audit: 'audit.view',
   analytics: 'audit.view',
+  security: 'dashboard.view',
   settings: 'admins.manage',
 };
 
@@ -114,6 +116,32 @@ async function adminApi<T>(path: string, opts: { method?: string; body?: unknown
     throw new ApiError(res.status, message);
   }
   return json as T;
+}
+
+async function downloadAdminCsv(path: string, token: string, fallbackName: string): Promise<void> {
+  const res = await fetch(path, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+  if (!res.ok) {
+    let message = `Erreur HTTP ${res.status}`;
+    try {
+      const json = (await res.json()) as { error?: string };
+      if (json?.error) message = json.error;
+    } catch {
+      // réponse non JSON
+    }
+    throw new ApiError(res.status, message);
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] || fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 function fmtDate(iso: string | null | undefined): string {
@@ -224,6 +252,7 @@ const selectClass = inputClass;
 function LoginScreen({ onLogin }: { onLogin: (token: string, me: AdminMe) => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -234,7 +263,7 @@ function LoginScreen({ onLogin }: { onLogin: (token: string, me: AdminMe) => voi
     try {
       const res = await adminApi<{ token: string } & AdminMe>('/api/admin/auth/login', {
         method: 'POST',
-        body: { email, password },
+        body: { email, password, mfaCode: mfaCode.trim() || undefined },
       });
       onLogin(res.token, { admin: res.admin, permissions: res.permissions });
     } catch (err) {
@@ -278,6 +307,18 @@ function LoginScreen({ onLogin }: { onLogin: (token: string, me: AdminMe) => voi
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              className={inputClass}
+            />
+          </label>
+          <label className="block text-xs space-y-1">
+            <span className="text-[var(--text-secondary)] font-medium">Code MFA (si activée)</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="Code 6 chiffres ou code de secours"
+              value={mfaCode}
+              onChange={(e) => setMfaCode(e.target.value)}
               className={inputClass}
             />
           </label>
@@ -491,6 +532,7 @@ function UsersView({ token, me }: { token: string; me: AdminMe }) {
   const [status, setStatus] = useState('ALL');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
@@ -569,11 +611,39 @@ function UsersView({ token, me }: { token: string; me: AdminMe }) {
     }
   };
 
+  const exportCsv = async () => {
+    setExporting(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (appliedQ) params.set('q', appliedQ);
+      if (plan !== 'ALL') params.set('plan', plan);
+      if (status !== 'ALL') params.set('status', status);
+      const qs = params.toString();
+      await downloadAdminCsv(`/api/admin/export/users.csv${qs ? `?${qs}` : ''}`, token, 'utilisateurs.csv');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export impossible.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="font-display text-xl sm:text-2xl font-bold text-[var(--text-primary)]">Utilisateurs</h1>
-        <p className="text-xs text-[var(--text-muted)]">Recherche par identifiant ou e-mail, filtres par plan et statut. Actions soumises à votre rôle et journalisées.</p>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h1 className="font-display text-xl sm:text-2xl font-bold text-[var(--text-primary)]">Utilisateurs</h1>
+          <p className="text-xs text-[var(--text-muted)]">Recherche par identifiant ou e-mail, filtres par plan et statut. Actions soumises à votre rôle et journalisées.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void exportCsv()}
+          disabled={exporting}
+          className="min-h-[36px] px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 disabled:opacity-60"
+        >
+          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+          {exporting ? 'Export…' : 'Exporter en CSV'}
+        </button>
       </div>
       <ErrorBox message={error} />
       <form
@@ -1108,7 +1178,26 @@ function PaymentsView({ token }: { token: string }) {
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const pageSize = 20;
+
+  const exportCsv = async () => {
+    setExporting(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (from) params.set('from', `${from}T00:00:00.000Z`);
+      if (to) params.set('to', `${to}T23:59:59.999Z`);
+      if (plan !== 'ALL') params.set('plan', plan);
+      if (status !== 'ALL') params.set('status', status);
+      const qs = params.toString();
+      await downloadAdminCsv(`/api/admin/export/payments.csv${qs ? `?${qs}` : ''}`, token, 'paiements.csv');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export impossible.');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1133,9 +1222,20 @@ function PaymentsView({ token }: { token: string }) {
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="font-display text-xl sm:text-2xl font-bold text-[var(--text-primary)]">Paiements et rapprochement</h1>
-        <p className="text-xs text-[var(--text-muted)]">Suivi des paiements commerciaux NOWPayments. Les accès offerts sont exclus. Le premier paiement réel reste à valider humainement.</p>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h1 className="font-display text-xl sm:text-2xl font-bold text-[var(--text-primary)]">Paiements et rapprochement</h1>
+          <p className="text-xs text-[var(--text-muted)]">Suivi des paiements commerciaux NOWPayments. Les accès offerts sont exclus. Le premier paiement réel reste à valider humainement.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void exportCsv()}
+          disabled={exporting}
+          className="min-h-[36px] px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 disabled:opacity-60"
+        >
+          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+          {exporting ? 'Export…' : 'Exporter en CSV'}
+        </button>
       </div>
       <ErrorBox message={error} />
       <div className="p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end text-xs">
@@ -1593,6 +1693,173 @@ function AnalyticsAdminView({ token }: { token: string }) {
   );
 }
 
+// ── Ma sécurité (2FA) ────────────────────────────────────────
+
+function SecurityView({ token, me }: { token: string; me: AdminMe }) {
+  const [enabled, setEnabled] = useState(Boolean(me.admin.mfaEnabled));
+  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
+  const [code, setCode] = useState('');
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
+  const [password, setPassword] = useState('');
+  const [disableCode, setDisableCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const startSetup = async () => {
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      const res = await adminApi<{ secret: string; otpauthUrl: string }>('/api/admin/auth/mfa/setup', { method: 'POST', token });
+      setSetup(res);
+      setBackupCodes(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Configuration impossible.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const enableMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      const res = await adminApi<{ backupCodes: string[] }>('/api/admin/auth/mfa/enable', {
+        method: 'POST',
+        body: { code: code.trim() },
+        token,
+      });
+      setEnabled(true);
+      setSetup(null);
+      setCode('');
+      setBackupCodes(res.backupCodes);
+      setMsg('MFA activée. Conservez les codes de secours : ils ne sont affichés qu’une seule fois.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Activation impossible.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disableMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      await adminApi('/api/admin/auth/mfa/disable', {
+        method: 'POST',
+        body: { password, code: disableCode.trim() },
+        token,
+      });
+      setEnabled(false);
+      setPassword('');
+      setDisableCode('');
+      setSetup(null);
+      setBackupCodes(null);
+      setMsg('MFA désactivée.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Désactivation impossible.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h1 className="font-display text-xl sm:text-2xl font-bold text-[var(--text-primary)]">Ma sécurité (2FA)</h1>
+        <p className="text-xs text-[var(--text-muted)]">Double authentification par application TOTP et codes de secours à usage unique. Optionnelle par administrateur.</p>
+      </div>
+      <ErrorBox message={error} />
+      <Notice message={msg} />
+
+      <Panel title="État de la MFA">
+        <p className="text-xs text-[var(--text-secondary)]">
+          Statut : <Badge tone={enabled ? 'ok' : 'warn'}>{enabled ? 'Activée' : 'Inactive'}</Badge>
+        </p>
+        {!enabled && !setup && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void startSetup()}
+            className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white disabled:opacity-60"
+          >
+            Configurer la MFA
+          </button>
+        )}
+      </Panel>
+
+      {setup && !enabled && (
+        <Panel title="1. Ajouter la clé à votre application" subtitle="Application d’authentification compatible TOTP (Google Authenticator, Authy, etc.).">
+          <div className="space-y-2 text-xs">
+            <p className="text-[var(--text-secondary)]">Clé secrète (à saisir manuellement si le QR n’est pas possible) :</p>
+            <p className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-sm text-[var(--text-primary)] break-all select-all">{setup.secret}</p>
+            <p className="text-[var(--text-secondary)]">Lien otpauth :</p>
+            <p className="p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[10px] text-[var(--text-muted)] break-all select-all">{setup.otpauthUrl}</p>
+          </div>
+          <form onSubmit={(e) => void enableMfa(e)} className="flex flex-wrap items-end gap-2 text-xs">
+            <label className="block space-y-1 flex-1 min-w-[200px]">
+              <span className="text-[var(--text-secondary)] font-medium">2. Code à 6 chiffres affiché par l’application</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                required
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={busy}
+              className="min-h-[44px] px-4 rounded-[10px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-xs font-semibold text-white disabled:opacity-60"
+            >
+              Activer la MFA
+            </button>
+          </form>
+        </Panel>
+      )}
+
+      {backupCodes && (
+        <Panel title="Codes de secours" subtitle="Chaque code ne sert qu’une seule fois. Conservez-les hors ligne, en lieu sûr.">
+          <ul className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-xs text-[var(--text-primary)]">
+            {backupCodes.map((c) => (
+              <li key={c} className="p-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] select-all">{c}</li>
+            ))}
+          </ul>
+        </Panel>
+      )}
+
+      {enabled && (
+        <Panel title="Désactiver la MFA" subtitle="Mot de passe et code TOTP (ou code de secours) requis.">
+          <form onSubmit={(e) => void disableMfa(e)} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end text-xs">
+            <label className="block space-y-1">
+              <span className="text-[var(--text-secondary)] font-medium">Mot de passe</span>
+              <input type="password" required autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className={inputClass} />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[var(--text-secondary)] font-medium">Code MFA ou code de secours</span>
+              <input type="text" required autoComplete="one-time-code" value={disableCode} onChange={(e) => setDisableCode(e.target.value)} className={inputClass} />
+            </label>
+            <button
+              type="submit"
+              disabled={busy}
+              className="min-h-[44px] px-4 rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-semibold text-[var(--text-primary)] disabled:opacity-60"
+            >
+              Désactiver la MFA
+            </button>
+          </form>
+        </Panel>
+      )}
+    </div>
+  );
+}
+
 // ── Paramètres administratifs ────────────────────────────────
 
 function SettingsView({ token }: { token: string }) {
@@ -1656,6 +1923,21 @@ function SettingsView({ token }: { token: string }) {
     }
   };
 
+  const resetMfa = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      await adminApi(`/api/admin/admins/${encodeURIComponent(id)}/reset-mfa`, { method: 'POST', body: {}, token });
+      setMsg('MFA réinitialisée. Les sessions de cet administrateur sont révoquées.');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Réinitialisation impossible.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div>
@@ -1677,6 +1959,7 @@ function SettingsView({ token }: { token: string }) {
                     <th className="py-2 pr-3">Nom</th>
                     <th className="py-2 pr-3">Rôle</th>
                     <th className="py-2 pr-3">Statut</th>
+                    <th className="py-2 pr-3">MFA</th>
                     <th className="py-2 pr-3">Dernière connexion</th>
                     <th className="py-2">Action</th>
                   </tr>
@@ -1701,16 +1984,29 @@ function SettingsView({ token }: { token: string }) {
                         </select>
                       </td>
                       <td className="py-2 pr-3"><Badge tone={admin.active ? 'ok' : 'error'}>{admin.active ? 'Actif' : 'Désactivé'}</Badge></td>
+                      <td className="py-2 pr-3"><Badge tone={admin.mfaEnabled ? 'ok' : 'neutral'}>{admin.mfaEnabled ? 'Activée' : 'Inactive'}</Badge></td>
                       <td className="py-2 pr-3 whitespace-nowrap">{fmtDate(admin.lastLoginAtUtc)}</td>
                       <td className="py-2">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void updateAdmin(admin.id, { active: !admin.active })}
-                          className="min-h-[36px] px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] disabled:opacity-60"
-                        >
-                          {admin.active ? 'Désactiver' : 'Réactiver'}
-                        </button>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void updateAdmin(admin.id, { active: !admin.active })}
+                            className="min-h-[36px] px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] disabled:opacity-60"
+                          >
+                            {admin.active ? 'Désactiver' : 'Réactiver'}
+                          </button>
+                          {admin.mfaEnabled && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void resetMfa(admin.id)}
+                              className="min-h-[36px] px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] disabled:opacity-60"
+                            >
+                              Réinitialiser MFA
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1799,6 +2095,7 @@ const NAV_ITEMS: Array<{ id: AdminView; label: string; icon: React.ComponentType
   { id: 'services', label: 'État des services', icon: Activity },
   { id: 'audit', label: 'Journal d’activité', icon: FileText },
   { id: 'analytics', label: 'Analyses quantitatives', icon: LineChart },
+  { id: 'security', label: 'Ma sécurité (2FA)', icon: ShieldCheck },
   { id: 'settings', label: 'Paramètres', icon: Settings },
 ];
 
@@ -1952,6 +2249,7 @@ export function AdminApp() {
           {activeView === 'services' && <ServicesView token={token} />}
           {activeView === 'audit' && <AuditView token={token} />}
           {activeView === 'analytics' && <AnalyticsAdminView token={token} />}
+          {activeView === 'security' && <SecurityView token={token} me={me} />}
           {activeView === 'settings' && <SettingsView token={token} />}
 
           <footer className="pt-4 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] space-y-1">

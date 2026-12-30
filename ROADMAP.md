@@ -510,7 +510,7 @@ Détail complet : [`docs/PHASE25-AUDIT-VIBE-TRADING.md`](./docs/PHASE25-AUDIT-VI
 9. [ ] DPA Brevo/Neon/Render, politique de confidentialité et CGU finalisées — `PRIVACY.md` existant, brouillon `TERMS.md` prêt ; identité du responsable, DPA à conserver et relecture juriste à faire (`docs/EXPLOITATION.md` §4).
 10. [x] Protection de `main` et secret scanning GitHub — vérifié le 29/12/2026 : dépôt public, protection de `main` active (push forcé et suppression refusés, appliquée aux admins), secret scanning + push protection + Dependabot actifs ; option : exiger PR et jobs CI (`audit`, `build`, `unit`).
 11. [ ] Audit externe, sauvegarde hors ligne des clés, revue juridique et assurance avant d'activer le trading réel et la garde EVM — dossier go/no-go prêt : `docs/FONDS-REELS-GO-NOGO.md`, verrous `false` dans `render.yaml`, contrôle `npm run funds:check` ; audit, copies de clés, juriste et assurance à faire (décision tracée en §7 du dossier).
-12. [ ] Console admin : 2FA, export CSV, gestion fine des rôles.
+12. [~] Console admin : 2FA administrateur (TOTP + codes de secours) et exports CSV (utilisateurs, paiements) livrés le 29/12/2026 ; gestion fine des rôles restante.
 13. [ ] Analyses : rapports LLM, Monte Carlo basé sur les transactions.
 14. [ ] Test de charge avec écritures simultanées sur Neon ; passage multi-instances si la charge le justifie.
 15. [ ] Backlog V2 : WebSockets temps réel, exports fiscaux, marketplace de stratégies.

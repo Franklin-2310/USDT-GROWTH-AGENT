@@ -70,6 +70,10 @@ export interface StoredUser extends UserProfile {
 /** Compte administrateur (back-office). Le mot de passe n'est jamais renvoyé. */
 export interface StoredAdminUser extends AdminUserRecord {
   passwordHash: string;
+  /** Secret TOTP (2FA) — jamais renvoyé par l'API. */
+  mfaSecret?: string | null;
+  /** Empreintes des codes de secours à usage unique — jamais renvoyées. */
+  mfaBackupCodes?: string[];
 }
 
 export interface StoredSession extends SessionInfo {

@@ -9,7 +9,25 @@
  *     PHASE24_ADMIN_EMAIL=admin@example.test PHASE24_ADMIN_PASSWORD=... \
  *     node tests/phase24_admin_e2e_check.mjs
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+
+function totp(secret, at = Date.now()) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = '';
+  for (const ch of secret.toUpperCase().replace(/[^A-Z2-7]/g, '')) {
+    bits += alphabet.indexOf(ch).toString(2).padStart(5, '0');
+  }
+  const bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  const step = Math.floor(at / 1000 / 30);
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const h = crypto.createHmac('sha1', Buffer.from(bytes)).update(counter).digest();
+  const off = h[h.length - 1] & 0x0f;
+  const code = ((h[off] & 0x7f) << 24) | ((h[off + 1] & 0xff) << 16) | ((h[off + 2] & 0xff) << 8) | (h[off + 3] & 0xff);
+  return String(code % 1_000_000).padStart(6, '0');
+}
 
 const BASE = (process.env.PHASE24_BASE_URL || 'http://127.0.0.1:4360').replace(/\/$/, '');
 const ADMIN_EMAIL = process.env.PHASE24_ADMIN_EMAIL || 'admin@example.test';
@@ -268,8 +286,82 @@ async function main() {
     check('bundle client sans écran admin', false, 'bundle client introuvable');
   }
 
-  // 8. Déconnexion admin.
-  console.log('--- 8. Déconnexion ---');
+  // 8. Exports CSV et 2FA administrateur.
+  console.log('--- 8. Exports CSV et MFA admin ---');
+  const csvAnon = await req('/api/admin/export/users.csv', { raw: true });
+  check('CSV utilisateurs : anonyme refusé (401)', csvAnon.status === 401);
+  const csvTechnical = await req('/api/admin/export/users.csv', { token: technical.token, raw: true });
+  check('CSV utilisateurs : rôle sans users.view refusé (403)', csvTechnical.status === 403);
+  const csvPayTechnical = await req('/api/admin/export/payments.csv', { token: technical.token, raw: true });
+  check('CSV paiements : rôle sans payments.view refusé (403)', csvPayTechnical.status === 403);
+  const csvUsers = await req('/api/admin/export/users.csv', { token: support.token, raw: true });
+  check('CSV utilisateurs : servi (200)', csvUsers.status === 200, `HTTP ${csvUsers.status}`);
+  check('CSV utilisateurs : type CSV et pièce jointe', (csvUsers.headers.get('content-type') || '').includes('text/csv') && (csvUsers.headers.get('content-disposition') || '').includes('attachment; filename="utilisateurs-'));
+  check('CSV utilisateurs : Cache-Control no-store', (csvUsers.headers.get('cache-control') || '').includes('no-store'));
+  const csvBytesUsers = new Uint8Array(await (await fetch(`${BASE}/api/admin/export/users.csv`, { headers: { Authorization: `Bearer ${support.token}` } })).arrayBuffer());
+  const hasBomUsers = csvBytesUsers[0] === 0xef && csvBytesUsers[1] === 0xbb && csvBytesUsers[2] === 0xbf;
+  check('CSV utilisateurs : BOM UTF-8 et en-tête', hasBomUsers && csvUsers.text.replace(/^\uFEFF/, '').startsWith('id;email;displayName;'));
+  check('CSV utilisateurs : contient les clients réels', csvUsers.text.includes(clientA.email) && csvUsers.text.includes(clientB.email));
+  const csvUsersFiltered = await req(`/api/admin/export/users.csv?q=${encodeURIComponent(clientA.email)}`, { token: support.token, raw: true });
+  check('CSV utilisateurs : filtre q appliqué', csvUsersFiltered.status === 200 && csvUsersFiltered.text.includes(clientA.email) && !csvUsersFiltered.text.includes(clientB.email));
+  const csvPayments = await req('/api/admin/export/payments.csv', { token: support.token, raw: true });
+  const csvBytesPay = new Uint8Array(await (await fetch(`${BASE}/api/admin/export/payments.csv`, { headers: { Authorization: `Bearer ${support.token}` } })).arrayBuffer());
+  const hasBomPay = csvBytesPay[0] === 0xef && csvBytesPay[1] === 0xbb && csvBytesPay[2] === 0xbf;
+  check('CSV paiements : servi avec en-tête et BOM', csvPayments.status === 200 && hasBomPay && csvPayments.text.replace(/^\uFEFF/, '').startsWith('id;userId;userEmail;plan;status;amountUsd;'));
+  check('CSV paiements : pièce jointe datée', (csvPayments.headers.get('content-disposition') || '').includes('attachment; filename="paiements-'));
+  const auditExport = await req('/api/admin/audit?pageSize=100', { token: superToken });
+  check('CSV : exports journalisés', (auditExport.json?.events || []).some((e) => e.action === 'ADMIN_EXPORT_CSV'));
+
+  const mfaAdmin = await makeAdmin('SUPPORT', 'mfa');
+  const supportResetAttempt = await req(`/api/admin/admins/${encodeURIComponent(mfaAdmin.id)}/reset-mfa`, { token: support.token, method: 'POST', body: {} });
+  check('MFA : réinitialisation refusée sans admins.manage (403)', supportResetAttempt.status === 403);
+  const mfaSetup = await req('/api/admin/auth/mfa/setup', { token: mfaAdmin.token, method: 'POST', body: {} });
+  const secret = mfaSetup.json?.secret;
+  check('MFA : setup renvoie secret et otpauth', mfaSetup.status === 200 && typeof secret === 'string' && secret.length >= 16 && String(mfaSetup.json?.otpauthUrl).startsWith('otpauth://totp/'));
+  const meAfterSetup = await req('/api/admin/auth/me', { token: mfaAdmin.token });
+  check('MFA : secret jamais exposé par /auth/me', meAfterSetup.status === 200 && meAfterSetup.json?.admin?.mfaSecret === undefined && meAfterSetup.json?.admin?.mfaBackupCodes === undefined && !JSON.stringify(meAfterSetup.json).includes(secret));
+  const mfaEnableBad = await req('/api/admin/auth/mfa/enable', { token: mfaAdmin.token, method: 'POST', body: { code: '000000' } });
+  check('MFA : activation avec mauvais code refusée (400)', mfaEnableBad.status === 400);
+  const mfaEnable = await req('/api/admin/auth/mfa/enable', { token: mfaAdmin.token, method: 'POST', body: { code: totp(secret) } });
+  const backupCodes = mfaEnable.json?.backupCodes || [];
+  check('MFA : activation OK avec 10 codes de secours', mfaEnable.status === 200 && backupCodes.length === 10 && backupCodes.every((c) => /^[0-9A-F]{4}-[0-9A-F]{4}$/.test(c)));
+  const meAfterEnable = await req('/api/admin/auth/me', { token: mfaAdmin.token });
+  check('MFA : mfaEnabled exposé, secret et empreintes absents', meAfterEnable.json?.admin?.mfaEnabled === true && meAfterEnable.json?.admin?.mfaSecret === undefined && meAfterEnable.json?.admin?.mfaBackupCodes === undefined);
+  const loginNoMfa = await adminLogin(mfaAdmin.email, NEW_ADMIN_PASSWORD);
+  check('MFA : connexion sans code refusée (403 mfaRequired)', loginNoMfa.status === 403 && loginNoMfa.json?.mfaRequired === true && loginNoMfa.json?.token === undefined);
+  const loginBadMfa = await req('/api/admin/auth/login', { method: 'POST', body: { email: mfaAdmin.email, password: NEW_ADMIN_PASSWORD, mfaCode: '111111' } });
+  check('MFA : connexion avec mauvais code refusée (403)', loginBadMfa.status === 403 && loginBadMfa.json?.mfaRequired === true);
+  const loginTotp = await req('/api/admin/auth/login', { method: 'POST', body: { email: mfaAdmin.email, password: NEW_ADMIN_PASSWORD, mfaCode: totp(secret) } });
+  check('MFA : connexion avec code TOTP acceptée', loginTotp.status === 200 && Boolean(loginTotp.json?.token));
+  const loginReplay = await req('/api/admin/auth/login', { method: 'POST', body: { email: mfaAdmin.email, password: NEW_ADMIN_PASSWORD, mfaCode: totp(secret) } });
+  check('MFA : même code TOTP rejoué refusé (403)', loginReplay.status === 403 && loginReplay.json?.mfaRequired === true);
+  const loginBackup = await req('/api/admin/auth/login', { method: 'POST', body: { email: mfaAdmin.email, password: NEW_ADMIN_PASSWORD, mfaCode: backupCodes[0] } });
+  check('MFA : connexion avec code de secours acceptée', loginBackup.status === 200 && Boolean(loginBackup.json?.token));
+  const loginBackupReuse = await req('/api/admin/auth/login', { method: 'POST', body: { email: mfaAdmin.email, password: NEW_ADMIN_PASSWORD, mfaCode: backupCodes[0] } });
+  check('MFA : code de secours à usage unique', loginBackupReuse.status === 403 && loginBackupReuse.json?.mfaRequired === true);
+  const disableBadPassword = await req('/api/admin/auth/mfa/disable', { token: loginTotp.json?.token, method: 'POST', body: { password: 'MauvaisMotDePasse#1', code: totp(secret) } });
+  check('MFA : désactivation sans mot de passe valide refusée (403)', disableBadPassword.status === 403);
+  const disable = await req('/api/admin/auth/mfa/disable', { token: loginTotp.json?.token, method: 'POST', body: { password: NEW_ADMIN_PASSWORD, code: totp(secret) } });
+  check('MFA : désactivation avec mot de passe et code acceptée', disable.status === 200 && disable.json?.ok === true);
+  const loginAfterDisable = await adminLogin(mfaAdmin.email, NEW_ADMIN_PASSWORD);
+  check('MFA : connexion sans code après désactivation', loginAfterDisable.status === 200 && Boolean(loginAfterDisable.json?.token));
+  const setup2 = await req('/api/admin/auth/mfa/setup', { token: loginAfterDisable.json?.token, method: 'POST', body: {} });
+  const secret2 = setup2.json?.secret;
+  const enable2 = await req('/api/admin/auth/mfa/enable', { token: loginAfterDisable.json?.token, method: 'POST', body: { code: totp(secret2) } });
+  check('MFA : réactivation possible', setup2.status === 200 && enable2.status === 200);
+  const resetMfa = await req(`/api/admin/admins/${encodeURIComponent(mfaAdmin.id)}/reset-mfa`, { token: superToken, method: 'POST', body: { reason: 'Test de réinitialisation MFA' } });
+  check('MFA : réinitialisation par super administrateur', resetMfa.status === 200 && resetMfa.json?.admin?.mfaEnabled === false && resetMfa.json?.admin?.mfaSecret === undefined);
+  const revokedTarget = await req('/api/admin/auth/me', { token: loginAfterDisable.json?.token });
+  check('MFA : sessions de l’administrateur réinitialisé révoquées (401)', revokedTarget.status === 401);
+  const loginAfterReset = await adminLogin(mfaAdmin.email, NEW_ADMIN_PASSWORD);
+  check('MFA : connexion sans code après réinitialisation', loginAfterReset.status === 200 && Boolean(loginAfterReset.json?.token));
+  const auditMfa = await req('/api/admin/audit?pageSize=100', { token: superToken });
+  const mfaActions = (auditMfa.json?.events || []).map((e) => e.action);
+  check('MFA : actions journalisées', ['ADMIN_MFA_SETUP', 'ADMIN_MFA_ENABLED', 'ADMIN_MFA_BACKUP_USED', 'ADMIN_MFA_DISABLED', 'ADMIN_MFA_RESET'].every((a) => mfaActions.includes(a)));
+  check('MFA : aucun secret ni code dans le journal', !JSON.stringify(auditMfa.json).includes(secret) && !JSON.stringify(auditMfa.json).includes(backupCodes[0]));
+
+  // 9. Déconnexion admin.
+  console.log('--- 9. Déconnexion ---');
   const logout = await req('/api/admin/auth/logout', { token: superToken, method: 'POST', body: {} });
   check('déconnexion admin', logout.status === 200);
   const afterLogout = await req('/api/admin/dashboard', { token: superToken });

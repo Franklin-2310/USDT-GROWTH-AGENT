@@ -90,6 +90,20 @@ export function validateAdminReason(raw: unknown): { ok: true; value: string } |
   return { ok: true, value };
 }
 
+/** Échappe une cellule CSV (séparateur « ; ») et neutralise les formules tableur. */
+export function csvEscape(value: unknown): string {
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  if (/[";\r\n]/.test(text)) text = `"${text.replace(/"/g, '""')}"`;
+  return text;
+}
+
+/** Construit un CSV complet (en-tête + lignes), séparateur « ; », fins de ligne CRLF. */
+export function buildCsv(headers: string[], rows: Array<Array<unknown>>): string {
+  const lines = [headers, ...rows].map((row) => row.map(csvEscape).join(';'));
+  return `${lines.join('\r\n')}\r\n`;
+}
+
 function r2(value: number): number {
   return Math.round(value * 100) / 100;
 }

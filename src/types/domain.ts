@@ -951,6 +951,7 @@ export interface AdminUserRecord {
   createdAtUtc: string;
   updatedAtUtc: string;
   lastLoginAtUtc: string | null;
+  mfaEnabled?: boolean;
 }
 
 export interface AdminSessionRecord {

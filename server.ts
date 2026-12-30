@@ -230,6 +230,7 @@ import {
   ROLE_PERMISSIONS,
   activeGrantFor,
   adminPermissionsFor,
+  buildCsv,
   buildPlanCatalog,
   buildSubscriptionsData,
   computeAdminDashboard,
@@ -7419,8 +7420,8 @@ interface AdminRequest extends Request {
 }
 
 function sanitizeAdmin(admin: StoredAdminUser) {
-  const { passwordHash: _p, ...safe } = admin;
-  return safe;
+  const { passwordHash: _p, mfaSecret: _m, mfaBackupCodes: _b, ...safe } = admin;
+  return { ...safe, mfaEnabled: Boolean(admin.mfaEnabled) };
 }
 
 function adminMe(admin: StoredAdminUser): AdminMe {
@@ -7486,6 +7487,9 @@ async function ensureBootstrapAdmin(): Promise<void> {
     createdAtUtc: nowIso,
     updatedAtUtc: nowIso,
     lastLoginAtUtc: null,
+    mfaEnabled: false,
+    mfaSecret: null,
+    mfaBackupCodes: [],
     passwordHash: hashPassword(password),
   });
   saveStore();
@@ -7735,6 +7739,37 @@ app.post('/api/admin/auth/login', rateLimitAuth, async (req: Request, res: Respo
     res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
     return;
   }
+  if (admin.mfaEnabled && admin.mfaSecret) {
+    const rawCode = typeof req.body?.mfaCode === 'string' ? req.body.mfaCode.trim() : '';
+    let mfaOk = false;
+    let mfaReplay = false;
+    if (rawCode && isBackupCodeFormat(rawCode)) {
+      const hashes = admin.mfaBackupCodes ?? [];
+      const candidate = hashBackupCode(rawCode);
+      if (hashes.includes(candidate)) {
+        mfaOk = true;
+        admin.mfaBackupCodes = hashes.filter((h) => h !== candidate);
+        adminAudit(admin, 'ADMIN_MFA_BACKUP_USED', 'SUCCESS', 'admin', admin.id, `Code de secours consommé · ${admin.mfaBackupCodes.length} restant(s)`);
+      }
+    } else if (rawCode) {
+      const step = matchTotpStep(admin.mfaSecret, rawCode);
+      if (step !== null) {
+        mfaOk = await consumeTotpStep(`admin:${admin.id}`, step);
+        if (!mfaOk) mfaReplay = true;
+      }
+    }
+    if (!mfaOk) {
+      adminAudit(admin, mfaReplay ? 'ADMIN_MFA_REPLAY_BLOCKED' : 'ADMIN_LOGIN', 'REJECTED', 'admin', admin.id, mfaReplay ? 'Code TOTP déjà utilisé' : 'Code MFA requis ou invalide');
+      const state = await recordAuthFailure(lockoutKey);
+      if (state.locked) {
+        res.setHeader('Retry-After', String(state.retryAfterSec));
+        res.status(429).json({ error: 'Trop de tentatives échouées. Connexion temporairement bloquée.', retryAfterSec: state.retryAfterSec });
+        return;
+      }
+      res.status(403).json({ error: 'Code MFA requis ou invalide.', mfaRequired: true });
+      return;
+    }
+  }
   await clearAuthFailures(lockoutKey);
   const now = new Date();
   const nowIso = now.toISOString();
@@ -7765,6 +7800,79 @@ app.post('/api/admin/auth/logout', requireAdmin(), (req: AdminRequest, res: Resp
     store.adminSessions = store.adminSessions.filter((s) => s.id !== req.adminSessionId);
   }
   adminAudit(req.admin!, 'ADMIN_LOGOUT', 'SUCCESS', 'admin', req.admin!.id, 'Déconnexion console administrateur');
+  saveStore();
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/auth/mfa/setup', requireAdmin(), (req: AdminRequest, res: Response) => {
+  const admin = req.admin!;
+  if (admin.mfaEnabled && admin.mfaSecret) {
+    res.status(400).json({ error: 'MFA déjà activée. Désactivez-la avant d’en configurer une nouvelle.' });
+    return;
+  }
+  const secret = generateTotpSecret();
+  admin.mfaSecret = secret;
+  admin.updatedAtUtc = new Date().toISOString();
+  adminAudit(admin, 'ADMIN_MFA_SETUP', 'SUCCESS', 'admin', admin.id, 'Secret TOTP généré (non activé)');
+  saveStore();
+  const otpauthUrl = `otpauth://totp/USDTGrowthAgentAdmin:${encodeURIComponent(admin.email)}?secret=${secret}&issuer=USDTGrowthAgentAdmin`;
+  res.json({ secret, otpauthUrl });
+});
+
+app.post('/api/admin/auth/mfa/enable', requireAdmin(), (req: AdminRequest, res: Response) => {
+  const admin = req.admin!;
+  if (admin.mfaEnabled) {
+    res.status(400).json({ error: 'MFA déjà activée.' });
+    return;
+  }
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  if (!admin.mfaSecret || !code || !verifyTotpCode(admin.mfaSecret, code)) {
+    res.status(400).json({ error: 'Code TOTP invalide.' });
+    return;
+  }
+  const backupCodes = generateBackupCodes();
+  admin.mfaEnabled = true;
+  admin.mfaBackupCodes = backupCodes.map(hashBackupCode);
+  admin.updatedAtUtc = new Date().toISOString();
+  adminAudit(admin, 'ADMIN_MFA_ENABLED', 'SUCCESS', 'admin', admin.id, 'MFA TOTP activée · codes de secours générés');
+  saveStore();
+  res.json({ backupCodes });
+});
+
+app.post('/api/admin/auth/mfa/disable', requireAdmin(), (req: AdminRequest, res: Response) => {
+  const admin = req.admin!;
+  if (!admin.mfaEnabled || !admin.mfaSecret) {
+    res.status(400).json({ error: 'MFA inactive.' });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!password || !verifyPassword(password, admin.passwordHash)) {
+    adminAudit(admin, 'ADMIN_MFA_DISABLE', 'REJECTED', 'admin', admin.id, 'Mot de passe incorrect');
+    res.status(403).json({ error: 'Mot de passe incorrect.' });
+    return;
+  }
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  let ok = false;
+  if (code && isBackupCodeFormat(code)) {
+    const hashes = admin.mfaBackupCodes ?? [];
+    const candidate = hashBackupCode(code);
+    if (hashes.includes(candidate)) {
+      ok = true;
+      admin.mfaBackupCodes = hashes.filter((h) => h !== candidate);
+    }
+  } else if (code) {
+    ok = verifyTotpCode(admin.mfaSecret, code);
+  }
+  if (!ok) {
+    adminAudit(admin, 'ADMIN_MFA_DISABLE', 'REJECTED', 'admin', admin.id, 'Code MFA invalide');
+    res.status(403).json({ error: 'Code MFA requis ou invalide.' });
+    return;
+  }
+  admin.mfaEnabled = false;
+  admin.mfaSecret = null;
+  admin.mfaBackupCodes = [];
+  admin.updatedAtUtc = new Date().toISOString();
+  adminAudit(admin, 'ADMIN_MFA_DISABLED', 'SUCCESS', 'admin', admin.id, 'MFA désactivée');
   saveStore();
   res.json({ ok: true });
 });
@@ -7801,6 +7909,42 @@ app.get('/api/admin/users', requireAdmin('users.view'), (req: AdminRequest, res:
     lastActiveByUser,
   });
   res.json(result);
+});
+
+app.get('/api/admin/export/users.csv', requireAdmin('users.view'), (req: AdminRequest, res: Response) => {
+  const lastActiveByUser: Record<string, string | null> = {};
+  for (const session of store.sessions) {
+    const prev = lastActiveByUser[session.userId];
+    if (!prev || Date.parse(session.lastActiveAtUtc) > Date.parse(prev)) {
+      lastActiveByUser[session.userId] = session.lastActiveAtUtc;
+    }
+  }
+  const all: ReturnType<typeof filterAdminUsers>['rows'] = [];
+  for (let page = 1; page <= 10000; page += 1) {
+    const result = filterAdminUsers({
+      users: store.users,
+      subscriptions: store.subscriptions,
+      grants: store.planGrants,
+      search: queryString(req.query.q),
+      plan: queryString(req.query.plan),
+      status: queryString(req.query.status),
+      page,
+      pageSize: 100,
+      lastActiveByUser,
+    });
+    all.push(...result.rows);
+    if (all.length >= result.total || result.rows.length === 0) break;
+  }
+  const csv = buildCsv(
+    ['id', 'email', 'displayName', 'isDemo', 'emailVerified', 'plan', 'subscriptionStatus', 'suspended', 'suspensionReason', 'createdAtUtc', 'currentPeriodEndUtc', 'lastActiveAtUtc'],
+    all.map((r) => [r.id, r.email, r.displayName, r.isDemo ? 'oui' : 'non', r.emailVerified ? 'oui' : 'non', r.plan, r.subscriptionStatus, r.suspended ? 'oui' : 'non', r.suspensionReason ?? '', r.createdAtUtc, r.currentPeriodEndUtc ?? '', r.lastActiveAtUtc ?? ''])
+  );
+  const filename = `utilisateurs-${new Date().toISOString().slice(0, 10)}.csv`;
+  adminAudit(req.admin!, 'ADMIN_EXPORT_CSV', 'SUCCESS', 'export', 'users', `${all.length} ligne(s) exportée(s) (utilisateurs)`);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(`\uFEFF${csv}`);
 });
 
 app.get('/api/admin/users/:id', requireAdmin('users.view'), (req: AdminRequest, res: Response) => {
@@ -7998,6 +8142,34 @@ app.get('/api/admin/payments', requireAdmin('payments.view'), (req: AdminRequest
     pageSize: queryInt(req.query.pageSize, 20, 1, 100),
   });
   res.json(data);
+});
+
+app.get('/api/admin/export/payments.csv', requireAdmin('payments.view'), (req: AdminRequest, res: Response) => {
+  const all: ReturnType<typeof filterAdminPayments>['rows'] = [];
+  for (let page = 1; page <= 10000; page += 1) {
+    const result = filterAdminPayments({
+      payments: store.payments,
+      users: store.users,
+      fromUtc: queryString(req.query.from) || null,
+      toUtc: queryString(req.query.to) || null,
+      plan: queryString(req.query.plan) || null,
+      status: queryString(req.query.status) || null,
+      page,
+      pageSize: 100,
+    });
+    all.push(...result.rows);
+    if (all.length >= result.total || result.rows.length === 0) break;
+  }
+  const csv = buildCsv(
+    ['id', 'userId', 'userEmail', 'plan', 'status', 'amountUsd', 'expectedAmountUsd', 'payCurrency', 'createdAtUtc', 'paidAtUtc', 'activatedAtUtc', 'providerPaymentId', 'activation', 'anomaly'],
+    all.map((r) => [r.payment.id, r.payment.userId, r.userEmail, r.payment.plan, r.payment.status, r.payment.amountUsd, r.expectedAmountUsd, r.payment.payCurrency ?? '', r.payment.createdAtUtc, r.payment.paidAtUtc ?? '', r.payment.activatedAtUtc ?? '', r.payment.providerPaymentId ?? '', r.activation, r.anomaly ?? ''])
+  );
+  const filename = `paiements-${new Date().toISOString().slice(0, 10)}.csv`;
+  adminAudit(req.admin!, 'ADMIN_EXPORT_CSV', 'SUCCESS', 'export', 'payments', `${all.length} ligne(s) exportée(s) (paiements)`);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(`\uFEFF${csv}`);
 });
 
 app.get('/api/admin/services', requireAdmin('services.view'), async (_req: AdminRequest, res: Response) => {
@@ -8258,6 +8430,9 @@ app.post('/api/admin/admins', requireAdmin('admins.manage'), (req: AdminRequest,
     createdAtUtc: nowIso,
     updatedAtUtc: nowIso,
     lastLoginAtUtc: null,
+    mfaEnabled: false,
+    mfaSecret: null,
+    mfaBackupCodes: [],
     passwordHash: hashPassword(password),
   };
   store.adminUsers.push(created);
@@ -8301,6 +8476,31 @@ app.patch('/api/admin/admins/:id', requireAdmin('admins.manage'), (req: AdminReq
     target.id,
     `Modification ${before} → ${nextRole}/${nextActive ? 'actif' : 'inactif'}${typeof req.body?.reason === 'string' ? ` · ${req.body.reason.slice(0, 120)}` : ''}`
   );
+  saveStore();
+  res.json({ admin: sanitizeAdmin(target) });
+});
+
+app.post('/api/admin/admins/:id/reset-mfa', requireAdmin('admins.manage'), (req: AdminRequest, res: Response) => {
+  const target = store.adminUsers.find((a) => a.id === req.params.id);
+  if (!target) {
+    res.status(404).json({ error: 'Administrateur introuvable.' });
+    return;
+  }
+  let reason = 'Réinitialisation MFA par un super administrateur';
+  if (req.body?.reason !== undefined && req.body.reason !== null && req.body.reason !== '') {
+    const parsed = validateAdminReason(req.body.reason);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    reason = parsed.value;
+  }
+  target.mfaEnabled = false;
+  target.mfaSecret = null;
+  target.mfaBackupCodes = [];
+  target.updatedAtUtc = new Date().toISOString();
+  store.adminSessions = store.adminSessions.filter((s) => s.adminId !== target.id);
+  adminAudit(req.admin!, 'ADMIN_MFA_RESET', 'SUCCESS', 'admin', target.id, `${reason} (${maskEmail(target.email)})`);
   saveStore();
   res.json({ admin: sanitizeAdmin(target) });
 });

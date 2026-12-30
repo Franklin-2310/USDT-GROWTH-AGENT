@@ -15,8 +15,10 @@ import {
   activeGrantFor,
   ADMIN_PERMISSIONS,
   ADMIN_ROLES,
+  buildCsv,
   buildPaymentsReport,
   buildPlanCatalog,
+  csvEscape,
   buildSubscriptionsData,
   computeAdminDashboard,
   computeMrrAt,
@@ -269,6 +271,20 @@ check('filtre par action', listAdminAuditEvents({ events, action: 'USER_SUSPEND'
 check('filtre par acteur', listAdminAuditEvents({ events, actor: 'b***' }).total === 1);
 check('filtre par période', listAdminAuditEvents({ events, fromUtc: iso(-1.5), toUtc: iso(1) }).total === 2);
 check('pagination journal', listAdminAuditEvents({ events, pageSize: 1, page: 2 }).events[0].id === 'e1');
+
+// 8. Exports CSV.
+console.log('--- 8. Exports CSV ---');
+check('CSV : cellule simple inchangée', csvEscape('abc') === 'abc');
+check('CSV : séparateur point-virgule protégé', csvEscape('a;b') === '"a;b"');
+check('CSV : guillemets doublés', csvEscape('a"b') === '"a""b"');
+check('CSV : saut de ligne protégé', csvEscape('a\nb') === '"a\nb"');
+check('CSV : formule = neutralisée', csvEscape('=SUM(A1)') === "'=SUM(A1)");
+check('CSV : formule + neutralisée', csvEscape('+1') === "'+1");
+check('CSV : formule - neutralisée', csvEscape('-1') === "'-1");
+check('CSV : formule @ neutralisée', csvEscape('@cmd') === "'@cmd");
+check('CSV : null et undefined deviennent vides', csvEscape(null) === '' && csvEscape(undefined) === '');
+const csv = buildCsv(['id', 'email'], [['u-1', 'a;b'], ['u-2', '=x']]);
+check('CSV : en-tête et lignes avec CRLF', csv === 'id;email\r\nu-1;"a;b"\r\nu-2;\'=x\r\n');
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) {

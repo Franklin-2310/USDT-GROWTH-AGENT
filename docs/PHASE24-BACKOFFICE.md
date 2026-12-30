@@ -77,17 +77,39 @@ Permissions : `dashboard.view`, `users.view`, `users.act`, `subscriptions.view`,
   Permission `audit.view` (Super administrateur, Auditeur). Aucune écriture,
   aucun secret, aucun jeton. Les analyses restent séparées du moteur de confiance.
 - **Paramètres** : création d'administrateurs (rôle, mot de passe), activation
-  / désactivation, changement de rôle.
+  / désactivation, changement de rôle, réinitialisation de la MFA d'un
+  administrateur, colonne MFA.
+- **Ma sécurité (2FA)** : MFA TOTP optionnelle par administrateur (setup avec
+  secret et lien `otpauth`, activation avec code à 6 chiffres, 10 codes de
+  secours à usage unique affichés une seule fois, désactivation avec mot de
+  passe et code). Le secret et les empreintes des codes ne sont jamais renvoyés
+  par l'API ni journalisés. À la connexion, si la MFA est activée, un code TOTP
+  (anti-rejeu par pas de temps) ou un code de secours est exigé ; sinon `403`
+  avec `mfaRequired: true`. Un super administrateur peut réinitialiser la MFA
+  d'un autre administrateur (`ADMIN_MFA_RESET`), ce qui révoque ses sessions.
+- **Exports CSV** : boutons « Exporter en CSV » dans Utilisateurs et Paiements.
+  `GET /api/admin/export/users.csv` (permission `users.view`) et
+  `GET /api/admin/export/payments.csv` (permission `payments.view`). Mêmes
+  filtres que les listes ; toutes les pages sont parcourues (100 lignes par
+  page). Format : séparateur `;`, BOM UTF-8, en-tête et fins de ligne CRLF,
+  échappement RFC 4180, neutralisation des formules tableur (`=`, `+`, `-`,
+  `@`, tabulation, retour chariot). En-têtes `Content-Disposition:
+  attachment` et `Cache-Control: no-store`. Chaque export est journalisé
+  (`ADMIN_EXPORT_CSV`).
 
 ### Routes API admin
 
 `POST /api/admin/auth/login`, `GET /api/admin/auth/me`, `POST /api/admin/auth/logout`,
-`GET /api/admin/dashboard`, `GET /api/admin/users`, `GET /api/admin/users/:id`,
+`POST /api/admin/auth/mfa/setup`, `POST /api/admin/auth/mfa/enable`,
+`POST /api/admin/auth/mfa/disable`, `GET /api/admin/dashboard`,
+`GET /api/admin/users`, `GET /api/admin/users/:id`,
+`GET /api/admin/export/users.csv`, `GET /api/admin/export/payments.csv`,
 `POST /api/admin/users/:id/suspend`, `POST /api/admin/users/:id/reactivate`,
 `POST /api/admin/users/:id/grant-plan`, `POST /api/admin/grants/:id/revoke`,
 `GET /api/admin/subscriptions`, `GET /api/admin/payments`,
 `GET /api/admin/services`, `GET /api/admin/audit`, `GET /api/admin/settings`,
-`POST /api/admin/admins`, `PATCH /api/admin/admins/:id`.
+`POST /api/admin/admins`, `PATCH /api/admin/admins/:id`,
+`POST /api/admin/admins/:id/reset-mfa`.
 
 ## 4. Fichiers
 
@@ -106,14 +128,21 @@ Permissions : `dashboard.view`, `users.view`, `users.act`, `subscriptions.view`,
 - `npx tsc --noEmit` : OK.
 - `npm run build` : OK, `dist/admin.html` produit ; le service worker client ne
   précache ni `admin.html` ni `assets/admin-*`.
-- `npm run test:phase24` : **68/68** (rôles, permissions, motifs, MRR, plan
-  effectif, accès offerts, filtres, rapports, anomalies, journal).
-- `npm run test:phase24:e2e` : **65/65** sur serveur local en mode production
+- `npm run test:phase24` : **78/78** (rôles, permissions, motifs, MRR, plan
+  effectif, accès offerts, filtres, rapports, anomalies, journal, échappement
+  CSV et neutralisation des formules).
+- `npm run test:phase24:e2e` : **99/99** sur serveur local en mode production
   mémoire (port 4362), scénarios : refus anonyme et client, connexion super
   administrateur, suspension / réactivation avec effet réel sur la session
   client, accès offert VIP sans encaissement puis révocation, matrice des rôles
   (Support, Auditeur, Technique), protection du dernier super administrateur,
-  journal, services, en-têtes SEO, séparation des bundles, déconnexion.
+  journal, services, en-têtes SEO, séparation des bundles, exports CSV
+  (permissions, en-tête, BOM, filtres, journalisation), 2FA administrateur
+  (setup, activation, connexion TOTP, anti-rejeu, code de secours à usage
+  unique, désactivation, réinitialisation par le super administrateur),
+  déconnexion. Lancer le serveur local avec `UPSTASH_REDIS_REST_URL=` et
+  `UPSTASH_REDIS_REST_TOKEN=` vides pour obtenir le statut `NOT_CONFIGURED`
+  attendu par le contrôle des services.
 
 Commande e2e (serveur local) :
 
@@ -178,7 +207,8 @@ Limites et points à vérifier manuellement (non vérifiés dans un navigateur) 
 ## 8. Limites connues
 
 - Maquette V1 : pas d'interface de gestion fine des rôles au-delà de
-  création / activation / rôle, pas de 2FA administrateur, pas d'export CSV.
+  création / activation / rôle (2FA et export CSV livrés en étape 6,
+  améliorations produit).
 - La sonde des services dépend des variables d'environnement ; sans clés, les
   services restent `NOT_CONFIGURED` ou `UNKNOWN` (comportement voulu).
 - Les paiements affichés sont ceux de NOWPayments enregistrés localement ; les
